@@ -26,7 +26,14 @@ MAX_SOURCE_BYTES = 512_000
 MAX_AUDITS = 24
 MAX_CORE_UNITS = 8
 MAX_BEATS = 128
-CONSTRAINED_REASON_CHARS = 300
+CONSTRAINED_REASONS = (
+    "This supports the main argument.",
+    "This adds an important qualification.",
+    "This provides a useful example.",
+    "This challenges the main argument.",
+    "This repeats an earlier point.",
+    "This is peripheral to the argument.",
+)
 CONSTRAINED_MAX_LINKS = 4
 MAX_ARGUMENT_LINKS = 24
 MAX_ARGUMENT_BATCHES = 32
@@ -38,6 +45,7 @@ CHAT_TEMPLATE_CONTRACT = "pinned-qwen-chat-enable-thinking-false-v1"
 MAX_REQUEST_BYTES = 280_000
 SPAN_ROLES = frozenset({"ASSERTION", "AUTHOR_EXAMPLE", "COUNTEREXAMPLE", "QUALIFICATION"})
 DECISIONS = frozenset({"keep", "compress", "omit"})
+MAX_SPAN_CHARS = 700
 
 
 class HybridStop(ValueError):
@@ -336,7 +344,18 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
         f"This request is for the {stage} step. "
         "No conclusions are approved without human review."
     )
-    if isinstance(contract, dict):
+    constrained_audit = stage == "audit" and model_profile.active().constrain_audit_json
+    if constrained_audit:
+        shape = (
+            "Reply with one JSON object in this key order: audit_id, core_ids, decisions, "
+            "disagreements. Copy audit_id and core_ids from the window. "
+            "For text rows, choose the best reason from these exact sentences: "
+            f"{_json(CONSTRAINED_REASONS)}. For gap rows, use this exact reason: "
+            f"{_json(GAP_REASON)}. Set disagreements to []. "
+            f"Use at most {CONSTRAINED_MAX_LINKS} evidence links per row, with keys id and role "
+            f"in that order. Cite only nonblank core text of at most {MAX_SPAN_CHARS} characters."
+        )
+    elif isinstance(contract, dict):
         keys = ", ".join(sorted(contract))
         shape = (
             f"Reply with ONE JSON object whose top-level keys are exactly: {keys}. "
@@ -401,7 +420,8 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
             guidance += (
                 f" Write exactly {len(core_ids)} decisions rows, one for each id in core_ids, in "
                 "that order. Each row has all four fields: id (copied from core_ids), decision, "
-                "reason (a short sentence) and evidence (a list; empty for a gap)."
+                + ("reason" if constrained_audit else "reason (a short sentence)")
+                + " and evidence (a list; empty for a gap)."
             )
     user = (
         f"{_INPUT_MARK}{_json(data)}{_TASK_MARK} write the {stage} answer for the input above.\n"
@@ -499,7 +519,10 @@ def audit_reply_schema(window: dict[str, object]) -> dict[str, Any]:
         or not all(isinstance(sid, str) for sid in core)
         or not isinstance(projection_rows, list)
         or not all(
-            isinstance(row, list) and len(row) >= 2 and row[1] in ("text", "gap")
+            isinstance(row, list)
+            and len(row) == 6
+            and row[1] in ("text", "gap")
+            and isinstance(row[5], str)
             for row in projection_rows
         )
         or [row[0] for row in projection_rows] != core
@@ -517,9 +540,6 @@ def audit_reply_schema(window: dict[str, object]) -> dict[str, Any]:
     def literal(value: str) -> dict[str, Any]:
         return {"type": "string", "enum": [value]}
 
-    def bounded_text(maximum: int) -> dict[str, Any]:
-        return {"type": "string", "minLength": 1, "maxLength": maximum}
-
     def positions(items: list[dict[str, Any]]) -> dict[str, Any]:
         return {
             "type": "array",
@@ -529,13 +549,25 @@ def audit_reply_schema(window: dict[str, object]) -> dict[str, Any]:
             "additionalItems": False,
         }
 
-    link = obj(
-        id={"type": "string", "enum": list(core)},
-        role={"type": "string", "enum": sorted(SPAN_ROLES)},
+    # ID-only evidence resolves to the whole unit, which must satisfy the span bounds.
+    evidence_ids = [
+        row[0]
+        for row in projection_rows
+        if row[1] == "text" and len(row[5]) <= MAX_SPAN_CHARS and row[5].strip()
+    ]
+    empty_array = {"type": "array", "maxItems": 0}
+    evidence = (
+        {
+            "type": "array",
+            "items": obj(
+                id={"type": "string", "enum": evidence_ids},
+                role={"type": "string", "enum": sorted(SPAN_ROLES)},
+            ),
+            "maxItems": CONSTRAINED_MAX_LINKS,
+        }
+        if evidence_ids
+        else empty_array
     )
-    # Tighter than the validator on purpose: a full constrained reply must fit the output
-    # reservation (a long free-text reason and 12 links per row did not).
-    evidence = {"type": "array", "items": link, "maxItems": CONSTRAINED_MAX_LINKS}
     decisions = [
         obj(
             id=literal(sid),
@@ -544,8 +576,12 @@ def audit_reply_schema(window: dict[str, object]) -> dict[str, Any]:
                 if row[1] == "gap"
                 else {"type": "string", "enum": sorted(DECISIONS)}
             ),
-            reason=bounded_text(CONSTRAINED_REASON_CHARS),
-            evidence={"type": "array", "maxItems": 0} if row[1] == "gap" else evidence,
+            reason=(
+                literal(GAP_REASON)
+                if row[1] == "gap"
+                else {"type": "string", "enum": list(CONSTRAINED_REASONS)}
+            ),
+            evidence=empty_array if row[1] == "gap" else evidence,
         )
         for sid, row in zip(core, projection_rows, strict=True)
     ]
@@ -553,16 +589,7 @@ def audit_reply_schema(window: dict[str, object]) -> dict[str, Any]:
         audit_id=literal(window["audit_id"]),
         core_ids=positions([literal(sid) for sid in core]),
         decisions=positions(decisions),
-        disagreements={
-            "type": "array",
-            "maxItems": 24,
-            "items": obj(
-                id=bounded_text(64),
-                issue=bounded_text(800),
-                proposed_change=bounded_text(1000),
-                evidence={**evidence, "minItems": 1},
-            ),
-        },
+        disagreements=empty_array,
     )
 
     return {"$schema": "http://json-schema.org/draft-07/schema#", **schema}
@@ -795,7 +822,7 @@ def _span(
     ):
         raise _stop(invalid, "BAD_OFFSETS")
     # One bound for every citation form: whole-unit, quote and legacy offsets.
-    if end - start > 700:
+    if end - start > MAX_SPAN_CHARS:
         raise _stop(invalid, "SPAN_TOO_LONG")
     return {
         **item,

@@ -229,7 +229,7 @@ def _minimal_audit(ledger: dict[str, object], window: dict[str, object]) -> dict
         "decisions": [
             {
                 **row,
-                "reason": "Synthetic judgment",
+                "reason": hybrid.CONSTRAINED_REASONS[0] if row["evidence"] else hybrid.GAP_REASON,
                 "decision": "keep" if row["evidence"] else "omit",
                 "evidence": [{"id": row["id"], "role": "ASSERTION"}] if row["evidence"] else [],
             }
@@ -256,17 +256,40 @@ def test_audit_schema_tracks_each_window_and_gap(count: int) -> None:
         reply = _minimal_audit(ledger, window)
         schema = hybrid.audit_reply_schema(window)
         properties = schema["properties"]
+        assert list(properties) == ["audit_id", "core_ids", "decisions", "disagreements"]
+        assert properties["disagreements"] == {"type": "array", "maxItems": 0}
         assert properties["core_ids"]["maxItems"] == len(reply["core_ids"])
         for row, decision_schema in zip(
             reply["decisions"], properties["decisions"]["items"], strict=True
         ):
             row_properties = decision_schema["properties"]
+            assert list(row_properties) == ["id", "decision", "reason", "evidence"]
             assert row_properties["id"]["enum"] == [row["id"]]
             if row["decision"] == "omit":
                 assert row_properties["decision"]["enum"] == ["omit"]
+                assert row_properties["reason"]["enum"] == [hybrid.GAP_REASON]
                 assert row_properties["evidence"]["maxItems"] == 0
         assert _audit_parser_accepts(schema, reply)
         hybrid.validate_audit(copy.deepcopy(reply), ledger, window, constrained_json=True)
+
+
+def test_audit_parser_rejects_free_text_reason_and_single_disagreement() -> None:
+    ledger = _ledger(2)
+    (window,) = hybrid.audit_windows(ledger)
+    schema = hybrid.audit_reply_schema(window)
+    reply = _minimal_audit(ledger, window)
+    reply["decisions"][0]["reason"] = "This is a different reason."
+    assert not _audit_parser_accepts(schema, reply)
+    reply = _minimal_audit(ledger, window)
+    reply["disagreements"] = [
+        {
+            "id": "a001-d01",
+            "issue": "Issue",
+            "proposed_change": "Change",
+            "evidence": reply["decisions"][0]["evidence"],
+        }
+    ]
+    assert not _audit_parser_accepts(schema, reply)
 
 
 @pytest.mark.parametrize(
@@ -351,6 +374,8 @@ def test_audit_constrained_request_is_opt_in_and_retry_identity_is_stable() -> N
     with model_profile.use(replace(default, constrain_audit_json=True)):
         enabled = request("audit")
         assert enabled[0]["audit_json_schema"] == hybrid.audit_reply_schema(window)
+        assert "Set disagreements to []." in str(enabled[0]["messages"])
+        assert all(reason in str(enabled[0]["messages"]) for reason in hybrid.CONSTRAINED_REASONS)
         assert enabled[1] != baseline[1]
         assert enabled == request("audit")
         retry = request("audit", hybrid.RETRY_ATTEMPT_SEED)
@@ -3999,7 +4024,7 @@ def test_gap_settlement_does_not_hide_placeholder_reason_or_bad_citation_content
         hybrid.audit_decision_rows(ledger, {**window, "core_ids": ["nope"]})
 
 
-def test_constrained_audit_rejects_lone_surrogates_and_keeps_replies_small() -> None:
+def test_constrained_audit_rejects_lone_surrogates() -> None:
     ledger = _ledger(2)
     window = hybrid.audit_windows(ledger)[0]
     reply = _minimal_audit(ledger, window)
@@ -4007,21 +4032,55 @@ def test_constrained_audit_rejects_lone_surrogates_and_keeps_replies_small() -> 
     row["reason"] = "bad \ud800 text"
     with pytest.raises(hybrid.HybridStop):
         hybrid.validate_audit(copy.deepcopy(reply), ledger, window, constrained_json=True)
-    schema = hybrid.audit_reply_schema(window)
-    item = schema["properties"]["decisions"]["items"][-1]["properties"]
-    assert item["reason"]["maxLength"] == hybrid.CONSTRAINED_REASON_CHARS
-    assert item["evidence"].get("maxItems") in (0, hybrid.CONSTRAINED_MAX_LINKS)
 
 
-def test_constrained_audit_schema_limits_evidence_ids_to_the_window() -> None:
-    ledger = _ledger(2)
-    window = hybrid.audit_windows(ledger)[0]
+def test_constrained_audit_schema_has_only_enum_strings() -> None:
+    (window,) = hybrid.audit_windows(_ledger(2))
+
+    def check(node: object) -> None:
+        if isinstance(node, dict):
+            if node.get("type") == "string":
+                assert node["enum"]
+            for value in node.values():
+                check(value)
+        elif isinstance(node, list):
+            for value in node:
+                check(value)
+
+    check(hybrid.audit_reply_schema(window))
+
+
+@pytest.mark.parametrize("eligible_text", ["x" * hybrid.MAX_SPAN_CHARS, ""])
+def test_constrained_audit_schema_choices_pass_validation(eligible_text: str) -> None:
+    units, gaps, ordered = _original(3)
+    for unit, source_text in zip(units, [eligible_text, "x" * 701, " "], strict=True):
+        unit.update(text=source_text, text_sha256=hashlib.sha256(source_text.encode()).hexdigest())
+    ledger = hybrid.freeze(units, gaps, ordered, {"chapter": 1})
+    (window,) = hybrid.audit_windows(ledger)
     schema = hybrid.audit_reply_schema(window)
-    row = next(
-        r
-        for r in schema["properties"]["decisions"]["items"]
-        if r["properties"]["evidence"].get("maxItems") != 0
+    rows = schema["properties"]["decisions"]["items"]
+    evidence = rows[0]["properties"]["evidence"]
+    links = []
+    if eligible_text:
+        properties = evidence["items"]["properties"]
+        assert properties["id"]["enum"] == [window["core_ids"][0]]
+        links = [{"id": window["core_ids"][0], "role": role} for role in properties["role"]["enum"]]
+        assert evidence["maxItems"] == len(links) == hybrid.CONSTRAINED_MAX_LINKS
+    else:
+        assert evidence == {"type": "array", "maxItems": 0}
+    reply = _minimal_audit(ledger, window)
+    reasons = rows[0]["properties"]["reason"]["enum"]
+    assert len(set(reasons)) == 6
+    assert {hybrid.GAP_REASON, hybrid.NO_REASON_GIVEN, hybrid.REASON_PLACEHOLDER}.isdisjoint(
+        reasons
     )
-    assert row["properties"]["evidence"]["items"]["properties"]["id"]["enum"] == list(
-        window["core_ids"]
+    assert all(
+        reason.endswith(".") and "<" not in reason and ">" not in reason for reason in reasons
     )
+    for reason in reasons:
+        for decision in rows[0]["properties"]["decision"]["enum"]:
+            for evidence_links in ([], links):
+                for row in reply["decisions"][:-1]:
+                    row.update(reason=reason, decision=decision, evidence=list(evidence_links))
+                assert _audit_parser_accepts(schema, reply)
+                hybrid.validate_audit(copy.deepcopy(reply), ledger, window, constrained_json=True)

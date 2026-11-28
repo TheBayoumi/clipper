@@ -881,8 +881,7 @@ def audit_parser(schema: dict[str, Any], module: Any, *, config: Any = None) -> 
 def audit_prefix_for(schema: dict[str, Any], tokenizer: Any, revision: str) -> Any:
     module, integration = _decoder()
     tokenizer_data = _tokenizer_data(tokenizer, revision)
-    # LMFE configures the root parser only. Give its JSON children the tokenizer
-    # alphabet at construction so free-text judgments can contain Unicode.
+    # LMFE configures the root parser only. Pass the tokenizer alphabet to its JSON children.
     config = module.CharacterLevelParserConfig(alphabet=tokenizer_data.tokenizer_alphabet)
     parser = audit_parser(schema, module, config=config)
     return integration.build_transformers_prefix_allowed_tokens_fn(tokenizer_data, parser)
