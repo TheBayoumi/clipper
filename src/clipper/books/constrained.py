@@ -835,6 +835,59 @@ def prefix_for(request: dict[str, object], tokenizer: Any, revision: str) -> Any
     return _BlankSafePrefixFn(base, parser, tokenizer_data)
 
 
+def audit_parser(schema: dict[str, Any], module: Any, *, config: Any = None) -> Any:
+    """Compose fixed arrays around LMFE 0.11.3's homogeneous JSON parsers."""
+    parts: list[Any] = []
+    after_json = False
+
+    def punctuation(value: str) -> None:
+        nonlocal after_json
+        # A completed JSON parser already consumes whitespace before the separator.
+        prefix = "" if after_json else r"[ \t\r\n]{0,12}"
+        parts.append(module.RegexParser(prefix + re.escape(value)))
+        after_json = False
+
+    def needs_composition(node: dict[str, Any]) -> bool:
+        return isinstance(node.get("items"), list) or node.get("maxItems") == 0
+
+    def append(node: dict[str, Any]) -> None:
+        nonlocal after_json
+        if node["type"] == "object" and any(
+            needs_composition(child) for child in node["properties"].values()
+        ):
+            punctuation("{")
+            for index, key in enumerate(node["required"]):
+                if index:
+                    punctuation(",")
+                punctuation(json.dumps(key))
+                punctuation(":")
+                append(node["properties"][key])
+            punctuation("}")
+        elif needs_composition(node):
+            punctuation("[")
+            for index, item in enumerate(node.get("items", [])):
+                if index:
+                    punctuation(",")
+                append(item)
+            punctuation("]")
+        else:
+            parts.append(module.JsonSchemaParser(node, config=config))
+            after_json = True
+
+    append(schema)
+    return module.SequenceParser(parts)
+
+
+def audit_prefix_for(schema: dict[str, Any], tokenizer: Any, revision: str) -> Any:
+    module, integration = _decoder()
+    tokenizer_data = _tokenizer_data(tokenizer, revision)
+    # LMFE configures the root parser only. Give its JSON children the tokenizer
+    # alphabet at construction so free-text judgments can contain Unicode.
+    config = module.CharacterLevelParserConfig(alphabet=tokenizer_data.tokenizer_alphabet)
+    parser = audit_parser(schema, module, config=config)
+    return integration.build_transformers_prefix_allowed_tokens_fn(tokenizer_data, parser)
+
+
 def __getattr__(name: str) -> str:
     """Historical name for the active profile's pinned tokenizer hash."""
     if name == "PINNED_TOKENIZER_SHA256":

@@ -97,6 +97,8 @@ class ModelProfile:
     # Public files fetched and checked before any weight is loaded (names in the snapshot).
     tokenizer_files: tuple[str, ...] = DEFAULT_TOKENIZER_FILES
 
+    constrain_audit_json: bool = False
+
     def __post_init__(self) -> None:
         if not all(
             isinstance(value, str)
@@ -153,6 +155,8 @@ class ModelProfile:
             raise ModelProfileError("profile tokenizer files invalid")
         if not isinstance(self.model_class, str) or self.model_class not in MODEL_CLASSES:
             raise ModelProfileError("profile model class unsupported")
+        if type(self.constrain_audit_json) is not bool:
+            raise ModelProfileError("profile audit constraint switch must be boolean")
         object.__setattr__(self, "chat_template_kwargs", _freeze(self.chat_template_kwargs))
         object.__setattr__(self, "generation_settings", _freeze(self.generation_settings))
 
@@ -195,6 +199,8 @@ class ModelProfile:
                 "model_class": self.model_class,
                 "tokenizer_files": list(self.tokenizer_files),
             }
+        if self.constrain_audit_json:
+            material["constrain_audit_json"] = True
         return hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()
 
     def auto_output_tokens(self, prompt_tokens: int) -> int:

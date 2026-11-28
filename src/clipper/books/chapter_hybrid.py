@@ -26,6 +26,8 @@ MAX_SOURCE_BYTES = 512_000
 MAX_AUDITS = 24
 MAX_CORE_UNITS = 8
 MAX_BEATS = 128
+CONSTRAINED_REASON_CHARS = 300
+CONSTRAINED_MAX_LINKS = 4
 MAX_ARGUMENT_LINKS = 24
 MAX_ARGUMENT_BATCHES = 32
 MAX_BATCH_POINTS = 8
@@ -470,6 +472,102 @@ def retry_feedback(error: BaseException) -> dict[str, object] | None:
     return feedback
 
 
+def _reject_unencodable_text(value: object) -> None:
+    """A lone surrogate survives JSON parsing but cannot be stored as UTF-8."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise HybridStop("hybrid audit text is not valid unicode") from None
+    elif isinstance(value, list):
+        for item in value:
+            _reject_unencodable_text(item)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _reject_unencodable_text(key)
+            _reject_unencodable_text(item)
+
+
+def audit_reply_schema(window: dict[str, object]) -> dict[str, Any]:
+    """Draft 7 tuple schemas bind every position to the ledger-derived window."""
+    core = window["core_ids"]
+    projection_rows = window["core"]
+    if (
+        not isinstance(window["audit_id"], str)
+        or not isinstance(core, list)
+        or not core
+        or not all(isinstance(sid, str) for sid in core)
+        or not isinstance(projection_rows, list)
+        or not all(
+            isinstance(row, list) and len(row) >= 2 and row[1] in ("text", "gap")
+            for row in projection_rows
+        )
+        or [row[0] for row in projection_rows] != core
+    ):
+        raise HybridStop("hybrid audit schema window identity malformed")
+
+    def obj(**properties: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": properties,
+            "required": list(properties),
+            "additionalProperties": False,
+        }
+
+    def literal(value: str) -> dict[str, Any]:
+        return {"type": "string", "enum": [value]}
+
+    def bounded_text(maximum: int) -> dict[str, Any]:
+        return {"type": "string", "minLength": 1, "maxLength": maximum}
+
+    def positions(items: list[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "type": "array",
+            "items": items,
+            "minItems": len(items),
+            "maxItems": len(items),
+            "additionalItems": False,
+        }
+
+    link = obj(
+        id={"type": "string", "enum": list(core)},
+        role={"type": "string", "enum": sorted(SPAN_ROLES)},
+    )
+    # Tighter than the validator on purpose: a full constrained reply must fit the output
+    # reservation (a long free-text reason and 12 links per row did not).
+    evidence = {"type": "array", "items": link, "maxItems": CONSTRAINED_MAX_LINKS}
+    decisions = [
+        obj(
+            id=literal(sid),
+            decision=(
+                literal("omit")
+                if row[1] == "gap"
+                else {"type": "string", "enum": sorted(DECISIONS)}
+            ),
+            reason=bounded_text(CONSTRAINED_REASON_CHARS),
+            evidence={"type": "array", "maxItems": 0} if row[1] == "gap" else evidence,
+        )
+        for sid, row in zip(core, projection_rows, strict=True)
+    ]
+    schema = obj(
+        audit_id=literal(window["audit_id"]),
+        core_ids=positions([literal(sid) for sid in core]),
+        decisions=positions(decisions),
+        disagreements={
+            "type": "array",
+            "maxItems": 24,
+            "items": obj(
+                id=bounded_text(64),
+                issue=bounded_text(800),
+                proposed_change=bounded_text(1000),
+                evidence={**evidence, "minItems": 1},
+            ),
+        },
+    )
+
+    return {"$schema": "http://json-schema.org/draft-07/schema#", **schema}
+
+
 def request(
     stage: str,
     payload: dict[str, object],
@@ -569,6 +667,11 @@ def request(
         "messages": messages,
         **({"verified_input_encoding": encoding} if encoding is not None else {}),
     }
+    if stage == "audit" and model_profile.active().constrain_audit_json:
+        window = payload.get("window")
+        if not isinstance(window, dict):
+            raise HybridStop("hybrid audit schema requires a window")
+        result["audit_json_schema"] = audit_reply_schema(window)
     key = digest(
         {
             "contract": f"hybrid-{stage}-v1",
@@ -1149,7 +1252,11 @@ def audit_decision_rows(ledger: dict[str, Any], window: dict[str, object]) -> li
 
 
 def validate_audit(
-    raw: object, ledger: dict[str, Any], window: dict[str, object]
+    raw: object,
+    ledger: dict[str, Any],
+    window: dict[str, object],
+    *,
+    constrained_json: bool = False,
 ) -> dict[str, Any]:
     source = {entry["id"]: entry for entry in validate_ledger(ledger)}
     core = window["core_ids"]
@@ -1159,8 +1266,23 @@ def validate_audit(
     data = _object(raw, {"audit_id", "core_ids", "decisions", "disagreements"})
     if data["audit_id"] != window["audit_id"] or data["core_ids"] != core:
         raise HybridStop("hybrid audit identity or core order changed")
-    _settle_audit_decisions(data, core, source)
+    if constrained_json:
+        _reject_unencodable_text(data)
+    else:
+        _settle_audit_decisions(data, core, source)
     decisions = _list(data["decisions"], len(core))
+    if (
+        constrained_json
+        and [_object(row, {"id", "decision", "reason", "evidence"})["id"] for row in decisions]
+        != core
+    ):
+        raise HybridStop("hybrid audit decision order or coverage changed")
+
+    def check_links(links: list[Any]) -> None:
+        if constrained_json:
+            for link in links:
+                _object(link, {"id", "role"})
+
     seen: set[str] = set()
     for value in decisions:
         item = _object(value, {"id", "decision", "reason", "evidence"})
@@ -1179,6 +1301,9 @@ def validate_audit(
         if source[sid]["kind"] != "CANONICAL_WORK_UNIT" and item["decision"] != "omit":
             raise HybridStop("hybrid unresolved original gap cannot be retained")
         evidence = _list(item["evidence"], 12)
+        if constrained_json and source[sid]["kind"] != "CANONICAL_WORK_UNIT" and evidence:
+            raise HybridStop("hybrid unresolved original gap cannot have evidence")
+        check_links(evidence)
         evidence[:] = _canonical_spans(evidence, source, f"decision:{sid}", core=expected)
     if seen != expected:
         raise HybridStop("hybrid audit silently omitted original units")
@@ -1191,6 +1316,7 @@ def validate_audit(
         _text(item["proposed_change"], 1000)
         if not _list(item["evidence"], 12):
             raise HybridStop("hybrid disagreement has no source support")
+        check_links(item["evidence"])
         item["evidence"][:] = _canonical_spans(
             item["evidence"], source, f"disagreement:{index}", core=expected
         )

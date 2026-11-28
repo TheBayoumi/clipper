@@ -9,7 +9,11 @@ import json
 import subprocess
 import sys
 import tarfile
+from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -23,7 +27,16 @@ from public_book_fixture_support import (
 )
 from test_books_chapter_host import _call, _locked, _private_setup
 
-from clipper.books import chapter, chapter_host, evaluation, scripting, selected_scope, whole_book
+from clipper.books import (
+    chapter,
+    chapter_host,
+    constrained,
+    evaluation,
+    model_profile,
+    scripting,
+    selected_scope,
+    whole_book,
+)
 from clipper.books import chapter_hybrid as hybrid
 from clipper.books.orchestrator import BookOrchestrator
 
@@ -207,6 +220,194 @@ def test_middle_qualifier_and_contrary_example_are_not_auto_reconciled() -> None
         }
     ]
     assert len(hybrid.reconcile(response, ledger, _argument(ledger), audits)["resolutions"]) == 1
+
+
+def _minimal_audit(ledger: dict[str, object], window: dict[str, object]) -> dict[str, Any]:
+    return {
+        "audit_id": window["audit_id"],
+        "core_ids": window["core_ids"],
+        "decisions": [
+            {
+                **row,
+                "reason": "Synthetic judgment",
+                "decision": "keep" if row["evidence"] else "omit",
+                "evidence": [{"id": row["id"], "role": "ASSERTION"}] if row["evidence"] else [],
+            }
+            for row in hybrid.audit_decision_rows(ledger, window)
+        ],
+        "disagreements": [],
+    }
+
+
+def _audit_parser_accepts(schema: dict[str, Any], reply: dict[str, Any]) -> bool:
+    decoder = pytest.importorskip("lmformatenforcer")
+    parser = constrained.audit_parser(schema, decoder)
+    for char in json.dumps(reply, indent=2):
+        if char not in parser.get_allowed_characters():
+            return False
+        parser = parser.add_character(char)
+    return bool(parser.can_end())
+
+
+@pytest.mark.parametrize("count", [2, 9])
+def test_audit_schema_tracks_each_window_and_gap(count: int) -> None:
+    ledger = _ledger(count)
+    for window in hybrid.audit_windows(ledger):
+        reply = _minimal_audit(ledger, window)
+        schema = hybrid.audit_reply_schema(window)
+        properties = schema["properties"]
+        assert properties["core_ids"]["maxItems"] == len(reply["core_ids"])
+        for row, decision_schema in zip(
+            reply["decisions"], properties["decisions"]["items"], strict=True
+        ):
+            row_properties = decision_schema["properties"]
+            assert row_properties["id"]["enum"] == [row["id"]]
+            if row["decision"] == "omit":
+                assert row_properties["decision"]["enum"] == ["omit"]
+                assert row_properties["evidence"]["maxItems"] == 0
+        assert _audit_parser_accepts(schema, reply)
+        hybrid.validate_audit(copy.deepcopy(reply), ledger, window, constrained_json=True)
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "missing_id",
+        "missing_reason",
+        "missing_row",
+        "row_order",
+        "core_order",
+        "gap_keep",
+        "gap_evidence",
+        "extra_field",
+        "oversized_reason",
+        "oversized_evidence",
+        "oversized_disagreements",
+        "bad_role",
+    ],
+)
+def test_audit_parser_and_validator_reject_off_schema_replies(defect: str) -> None:
+    ledger = _ledger(2)
+    (window,) = hybrid.audit_windows(ledger)
+    reply = _minimal_audit(ledger, window)
+    first, second, gap = reply["decisions"]
+    if defect == "missing_id":
+        del first["id"]
+    elif defect == "missing_reason":
+        del first["reason"]
+    elif defect == "missing_row":
+        reply["decisions"].pop()
+    elif defect == "row_order":
+        reply["decisions"][:2] = [second, first]
+    elif defect == "core_order":
+        reply["core_ids"] = list(reversed(reply["core_ids"]))
+    elif defect == "gap_keep":
+        gap["decision"] = "keep"
+    elif defect == "gap_evidence":
+        gap["evidence"] = first["evidence"]
+    elif defect == "extra_field":
+        first["extra"] = True
+    elif defect == "oversized_reason":
+        first["reason"] = "x" * 801
+    elif defect == "oversized_evidence":
+        first["evidence"] *= 13
+    elif defect == "oversized_disagreements":
+        reply["disagreements"] = [
+            {
+                "id": f"{reply['audit_id']}-d{index:02d}",
+                "issue": "Issue",
+                "proposed_change": "Change",
+                "evidence": first["evidence"],
+            }
+            for index in range(1, 26)
+        ]
+    else:
+        first["evidence"][0]["role"] = "OTHER"
+    assert not _audit_parser_accepts(hybrid.audit_reply_schema(window), reply)
+    with pytest.raises(hybrid.HybridStop):
+        hybrid.validate_audit(reply, ledger, window, constrained_json=True)
+
+
+def test_audit_constrained_request_is_opt_in_and_retry_identity_is_stable() -> None:
+    (window,) = hybrid.audit_windows(_ledger(2))
+
+    def request(
+        stage: str, seed: int = hybrid.FIRST_ATTEMPT_SEED
+    ) -> tuple[dict[str, object], str, int]:
+        return hybrid.request(
+            stage,
+            {"window": window},
+            output_tokens=4096,
+            token_count=lambda _: 100,
+            producer_identity={"test": True},
+            seed=seed,
+        )
+
+    default = model_profile.active()
+    assert default.constrain_audit_json is False
+    baseline = request("audit")
+    argument = request("argument")
+    assert "audit_json_schema" not in baseline[0]
+    with model_profile.use(replace(default, constrain_audit_json=True)):
+        enabled = request("audit")
+        assert enabled[0]["audit_json_schema"] == hybrid.audit_reply_schema(window)
+        assert enabled[1] != baseline[1]
+        assert enabled == request("audit")
+        retry = request("audit", hybrid.RETRY_ATTEMPT_SEED)
+        assert retry[0]["audit_json_schema"] == enabled[0]["audit_json_schema"]
+        assert retry[1] != enabled[1]
+        assert retry == request("audit", hybrid.RETRY_ATTEMPT_SEED)
+        assert request("argument") == argument
+    assert request("audit") == baseline
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("terminal", [7, 8])
+def test_local_chapter_audit_prefix_preserves_eos_check(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool, terminal: int
+) -> None:
+    tokenizer = Mock(eos_token_id=7)
+    tokenizer.apply_chat_template.return_value = {"input_ids": SimpleNamespace(shape=(1, 1))}
+    tokenizer.decode.return_value = "{}"
+    model = SimpleNamespace(
+        device="cpu",
+        generate=Mock(return_value=[[1, terminal]]),
+        generation_config=SimpleNamespace(eos_token_id=[7, 9]),
+    )
+    fake_torch = SimpleNamespace(manual_seed=Mock(), inference_mode=nullcontext)
+    original_import = scripting.importlib.import_module
+    monkeypatch.setattr(
+        scripting.importlib,
+        "import_module",
+        lambda name: fake_torch if name == "torch" else original_import(name),
+    )
+    monkeypatch.setattr(scripting, "_chapter_context_tokens", lambda _: 1)
+    monkeypatch.setattr(scripting, "_script_pipeline", lambda: (model, tokenizer))
+    monkeypatch.setattr(scripting, "_qwen_device", lambda: "cpu")
+    prefix = Mock()
+    make_prefix = Mock(return_value=prefix)
+    monkeypatch.setattr(constrained, "audit_prefix_for", make_prefix)
+    request: dict[str, object] = {"seed": 42, "messages": [], "max_new_tokens": 4096}
+    if enabled:
+        (window,) = hybrid.audit_windows(_ledger(2))
+        request["audit_json_schema"] = hybrid.audit_reply_schema(window)
+
+    if terminal == 7:
+        receipt = scripting._local_chapter_completion(request)
+        assert receipt.eos_decision == "EOS_VERIFIED"
+        assert receipt.terminal_token_id == terminal
+    else:
+        with pytest.raises(scripting.IncompleteConstrainedResponse):
+            scripting._local_chapter_completion(request)
+    used_kwargs = model.generate.call_args.kwargs
+    if enabled:
+        make_prefix.assert_called_once_with(
+            request["audit_json_schema"], tokenizer, model_profile.active().revision
+        )
+        assert used_kwargs["prefix_allowed_tokens_fn"] is prefix
+    else:
+        make_prefix.assert_not_called()
+        assert "prefix_allowed_tokens_fn" not in used_kwargs
 
 
 def test_missing_duplicate_and_conflicting_decisions_fail_closed() -> None:
@@ -768,6 +969,54 @@ def test_model_free_hybrid_argument_audits_reconciliation_review_gate_and_replay
     assert after_review["human_attested_beat_count"] == 2
     assert call_counts == frozen
     miner.assert_not_called()
+
+
+def test_constrained_audit_receipt_replays_only_under_matching_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, selected, section = _selected_hybrid_source(tmp_path)
+    completions = Mock()
+
+    def audit_completion(request: dict[str, object]) -> str:
+        completions(request)
+        reply = json.loads(_injected_hybrid_response("audit", request))
+        for row in reply["decisions"]:
+            row["evidence"] = [{"id": link["id"], "role": link["role"]} for link in row["evidence"]]
+        return json.dumps(reply)
+
+    args = {
+        "plan": chapter.ChapterPlan(brief_cpu=True),
+        "argument_completion": lambda request: _injected_hybrid_response("argument", request),
+        "audit_completion": audit_completion,
+        "reconcile_completion": lambda request: _injected_hybrid_response("reconcile", request),
+        "token_counter": lambda _messages: 1000,
+    }
+    audit_root = runner.root / "book-candidates" / "hybrid_audit"
+    baseline = chapter.evaluate_hybrid_chapter(runner, selected, section, **args)
+    baseline_paths = set(audit_root.glob("*/validated.json"))
+    assert baseline_paths
+    assert all("audit_json_schema" not in call.args[0] for call in completions.call_args_list)
+    completions.reset_mock()
+
+    enabled = replace(model_profile.active(), constrain_audit_json=True)
+    monkeypatch.setitem(model_profile._PROFILES, enabled.name, enabled)
+    constrained_run = chapter.evaluate_hybrid_chapter(runner, selected, section, **args)
+    constrained_paths = set(audit_root.glob("*/validated.json")) - baseline_paths
+    assert constrained_run["audit_identities"] != baseline["audit_identities"]
+    assert len(constrained_paths) == len(baseline_paths) == completions.call_count
+    assert all("audit_json_schema" in call.args[0] for call in completions.call_args_list)
+    for receipt in constrained_paths:
+        assert json.loads(receipt.read_bytes())["request_key"] == receipt.parent.name
+    completions.reset_mock()
+    replayed = chapter.evaluate_hybrid_chapter(
+        runner,
+        selected,
+        section,
+        expected_brief_identity=constrained_run["brief_identity"],
+        **args,
+    )
+    assert replayed["brief_identity"] == constrained_run["brief_identity"]
+    completions.assert_not_called()
 
 
 @pytest.mark.parametrize("script_only,configured", [(False, False), (True, False), (True, True)])
@@ -3748,3 +3997,31 @@ def test_gap_settlement_does_not_hide_placeholder_reason_or_bad_citation_content
             hybrid.validate_audit(copy.deepcopy(good), ledger, window)
     with pytest.raises(hybrid.HybridStop):
         hybrid.audit_decision_rows(ledger, {**window, "core_ids": ["nope"]})
+
+
+def test_constrained_audit_rejects_lone_surrogates_and_keeps_replies_small() -> None:
+    ledger = _ledger(2)
+    window = hybrid.audit_windows(ledger)[0]
+    reply = _minimal_audit(ledger, window)
+    row = next(r for r in reply["decisions"] if r["decision"] != "omit")
+    row["reason"] = "bad \ud800 text"
+    with pytest.raises(hybrid.HybridStop):
+        hybrid.validate_audit(copy.deepcopy(reply), ledger, window, constrained_json=True)
+    schema = hybrid.audit_reply_schema(window)
+    item = schema["properties"]["decisions"]["items"][-1]["properties"]
+    assert item["reason"]["maxLength"] == hybrid.CONSTRAINED_REASON_CHARS
+    assert item["evidence"].get("maxItems") in (0, hybrid.CONSTRAINED_MAX_LINKS)
+
+
+def test_constrained_audit_schema_limits_evidence_ids_to_the_window() -> None:
+    ledger = _ledger(2)
+    window = hybrid.audit_windows(ledger)[0]
+    schema = hybrid.audit_reply_schema(window)
+    row = next(
+        r
+        for r in schema["properties"]["decisions"]["items"]
+        if r["properties"]["evidence"].get("maxItems") != 0
+    )
+    assert row["properties"]["evidence"]["items"]["properties"]["id"]["enum"] == list(
+        window["core_ids"]
+    )

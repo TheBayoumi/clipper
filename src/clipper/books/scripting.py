@@ -888,6 +888,13 @@ def _local_chapter_completion(request: dict[str, object]) -> PinnedQwenRawReceip
         > model_profile.active().context_window
     ):
         raise NicheVideoError("chapter final token context differs from preflight")
+    kwargs: dict[str, Any] = {}
+    if "audit_json_schema" in request:
+        kwargs["prefix_allowed_tokens_fn"] = constrained.audit_prefix_for(
+            cast(dict[str, Any], request["audit_json_schema"]),
+            tokenizer,
+            model_profile.active().revision,
+        )
     inputs = _to_model_device(inputs, model)
     with torch.inference_mode():
         output = model.generate(
@@ -895,6 +902,7 @@ def _local_chapter_completion(request: dict[str, object]) -> PinnedQwenRawReceip
             max_new_tokens=cast(int, request["max_new_tokens"]),
             **model_profile.active().sampling,
             pad_token_id=tokenizer.eos_token_id,
+            **kwargs,
         )
     ids = output[0][inputs["input_ids"].shape[-1] :]
     raw: str = tokenizer.decode(ids, skip_special_tokens=True)

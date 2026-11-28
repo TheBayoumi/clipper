@@ -2867,10 +2867,13 @@ def _evaluate_hybrid_chapter(
     audits: list[dict[str, Any]] = []
     audit_keys: list[str] = []
     audit_attempts = 0
+    constrain_audit_json = model_profile.active().constrain_audit_json
     for window in chapter_hybrid.audit_windows(ledger):
 
         def validate_local(raw: object, scoped: dict[str, object] = window) -> dict[str, Any]:
-            return chapter_hybrid.validate_audit(raw, ledger, scoped)
+            return chapter_hybrid.validate_audit(
+                raw, ledger, scoped, constrained_json=constrain_audit_json
+            )
 
         audit, identity, origin, attempts = stage(
             "hybrid_audit",
