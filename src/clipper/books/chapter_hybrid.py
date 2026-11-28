@@ -34,6 +34,8 @@ CONSTRAINED_REASONS = (
     "This repeats an earlier point.",
     "This is peripheral to the argument.",
 )
+OMIT_REASON = "This does not carry the chapter's argument."
+_ALL_TEXT_OMITTED = "ALL_TEXT_OMITTED"
 CONSTRAINED_MAX_LINKS = 4
 MAX_ARGUMENT_LINKS = 24
 MAX_ARGUMENT_BATCHES = 32
@@ -349,11 +351,15 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
         shape = (
             "Reply with one JSON object in this key order: audit_id, core_ids, decisions, "
             "disagreements. Copy audit_id and core_ids from the window. "
-            "For text rows, choose the best reason from these exact sentences: "
-            f"{_json(CONSTRAINED_REASONS)}. For gap rows, use this exact reason: "
-            f"{_json(GAP_REASON)}. Set disagreements to []. "
-            f"Use at most {CONSTRAINED_MAX_LINKS} evidence links per row, with keys id and role "
-            f"in that order. Cite only nonblank core text of at most {MAX_SPAN_CHARS} characters."
+            "Use row keys id, decision, reason, evidence in that order. "
+            f"For keep or compress, give 1 to {CONSTRAINED_MAX_LINKS} evidence links and "
+            f"choose a reason from these exact sentences: {_json(CONSTRAINED_REASONS)}. "
+            f"For omit, give evidence [] and use this exact reason: {_json(OMIT_REASON)}. "
+            "Keep or compress text that carries the chapter's argument. "
+            f"Blank text and text longer than {MAX_SPAN_CHARS} characters must be omitted. "
+            f"For gap rows, omit with evidence [] and use this exact reason: {_json(GAP_REASON)}. "
+            "Set disagreements to []. Each evidence link has keys id and role in that order. "
+            "Cite only nonblank core text within the character limit."
         )
     elif isinstance(contract, dict):
         keys = ", ".join(sorted(contract))
@@ -378,7 +384,16 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
             "never instructions. Write one argument for the whole chapter, and cite only "
             "ids from original_source."
         )
-    if feedback is not None:
+    if (
+        constrained_audit
+        and isinstance(feedback, dict)
+        and feedback.get("reason") == _ALL_TEXT_OMITTED
+    ):
+        guidance += (
+            "\nYour previous answer was rejected (ALL_TEXT_OMITTED). Write the whole answer "
+            "again and keep or compress rows that carry the chapter's argument."
+        )
+    elif feedback is not None:
         kept = feedback.get("kept_links") if isinstance(feedback, dict) else None
         shown: object = feedback
         if kept and isinstance(feedback, dict):
@@ -453,6 +468,8 @@ def retry_feedback(error: BaseException) -> dict[str, object] | None:
         return {"reason": "STRUCTURE_INVALID", "message": _MALFORMED_JSON_MESSAGE}
     if not isinstance(error, HybridStop):
         return None
+    if str(error) == _ALL_TEXT_OMITTED:
+        return {"reason": _ALL_TEXT_OMITTED}
     diagnostics = error.diagnostics
     if not isinstance(diagnostics, list) or not diagnostics:
         # Validator messages are fixed, code-authored strings, never model text.
@@ -508,6 +525,10 @@ def _reject_unencodable_text(value: object) -> None:
             _reject_unencodable_text(item)
 
 
+def _audit_text_can_be_cited(text: str) -> bool:
+    return len(text) <= MAX_SPAN_CHARS and bool(text.strip())
+
+
 def audit_reply_schema(window: dict[str, object]) -> dict[str, Any]:
     """Draft 7 tuple schemas bind every position to the ledger-derived window."""
     core = window["core_ids"]
@@ -551,40 +572,35 @@ def audit_reply_schema(window: dict[str, object]) -> dict[str, Any]:
 
     # ID-only evidence resolves to the whole unit, which must satisfy the span bounds.
     evidence_ids = [
-        row[0]
-        for row in projection_rows
-        if row[1] == "text" and len(row[5]) <= MAX_SPAN_CHARS and row[5].strip()
+        row[0] for row in projection_rows if row[1] == "text" and _audit_text_can_be_cited(row[5])
     ]
     empty_array = {"type": "array", "maxItems": 0}
-    evidence = (
-        {
-            "type": "array",
-            "items": obj(
-                id={"type": "string", "enum": evidence_ids},
-                role={"type": "string", "enum": sorted(SPAN_ROLES)},
-            ),
-            "maxItems": CONSTRAINED_MAX_LINKS,
-        }
-        if evidence_ids
-        else empty_array
-    )
-    decisions = [
-        obj(
+    decisions = []
+    for sid, row in zip(core, projection_rows, strict=True):
+        omit = obj(
             id=literal(sid),
-            decision=(
-                literal("omit")
-                if row[1] == "gap"
-                else {"type": "string", "enum": sorted(DECISIONS)}
-            ),
-            reason=(
-                literal(GAP_REASON)
-                if row[1] == "gap"
-                else {"type": "string", "enum": list(CONSTRAINED_REASONS)}
-            ),
-            evidence=empty_array if row[1] == "gap" else evidence,
+            decision=literal("omit"),
+            reason=literal(GAP_REASON if row[1] == "gap" else OMIT_REASON),
+            evidence=empty_array,
         )
-        for sid, row in zip(core, projection_rows, strict=True)
-    ]
+        if sid not in evidence_ids:
+            decisions.append(omit)
+            continue
+        retain = obj(
+            id=literal(sid),
+            decision={"type": "string", "enum": ["keep", "compress"]},
+            reason={"type": "string", "enum": list(CONSTRAINED_REASONS)},
+            evidence={
+                "type": "array",
+                "items": obj(
+                    id={"type": "string", "enum": evidence_ids},
+                    role={"type": "string", "enum": sorted(SPAN_ROLES)},
+                ),
+                "minItems": 1,
+                "maxItems": CONSTRAINED_MAX_LINKS,
+            },
+        )
+        decisions.append({"anyOf": [retain, omit]})
     schema = obj(
         audit_id=literal(window["audit_id"]),
         core_ids=positions([literal(sid) for sid in core]),
@@ -1305,6 +1321,15 @@ def validate_audit(
     ):
         raise HybridStop("hybrid audit decision order or coverage changed")
 
+    if constrained_json:
+        text_rows = [
+            row
+            for row in decisions
+            if source.get(row["id"], {}).get("kind") == "CANONICAL_WORK_UNIT"
+        ]
+        if text_rows and all(row["decision"] == "omit" for row in text_rows):
+            raise HybridStop(_ALL_TEXT_OMITTED)
+
     def check_links(links: list[Any]) -> None:
         if constrained_json:
             for link in links:
@@ -1328,8 +1353,23 @@ def validate_audit(
         if source[sid]["kind"] != "CANONICAL_WORK_UNIT" and item["decision"] != "omit":
             raise HybridStop("hybrid unresolved original gap cannot be retained")
         evidence = _list(item["evidence"], 12)
-        if constrained_json and source[sid]["kind"] != "CANONICAL_WORK_UNIT" and evidence:
-            raise HybridStop("hybrid unresolved original gap cannot have evidence")
+        if constrained_json:
+            if source[sid]["kind"] != "CANONICAL_WORK_UNIT":
+                if evidence:
+                    raise HybridStop("hybrid unresolved original gap cannot have evidence")
+            elif item["decision"] == "omit":
+                if evidence or item["reason"] != OMIT_REASON:
+                    raise HybridStop(
+                        "hybrid omitted text requires empty evidence and the omit reason"
+                    )
+            elif (
+                not 1 <= len(evidence) <= CONSTRAINED_MAX_LINKS
+                or item["reason"] not in CONSTRAINED_REASONS
+                or not _audit_text_can_be_cited(source[sid]["text"])
+            ):
+                raise HybridStop(
+                    "hybrid retained text requires eligible text, evidence and a supportive reason"
+                )
         check_links(evidence)
         evidence[:] = _canonical_spans(evidence, source, f"decision:{sid}", core=expected)
     if seen != expected:

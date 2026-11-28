@@ -249,7 +249,7 @@ def _audit_parser_accepts(schema: dict[str, Any], reply: dict[str, Any]) -> bool
     return bool(parser.can_end())
 
 
-@pytest.mark.parametrize("count", [2, 9])
+@pytest.mark.parametrize("count", [0, 2, 9])
 def test_audit_schema_tracks_each_window_and_gap(count: int) -> None:
     ledger = _ledger(count)
     for window in hybrid.audit_windows(ledger):
@@ -262,10 +262,12 @@ def test_audit_schema_tracks_each_window_and_gap(count: int) -> None:
         for row, decision_schema in zip(
             reply["decisions"], properties["decisions"]["items"], strict=True
         ):
-            row_properties = decision_schema["properties"]
-            assert list(row_properties) == ["id", "decision", "reason", "evidence"]
-            assert row_properties["id"]["enum"] == [row["id"]]
+            variants = decision_schema.get("anyOf", [decision_schema])
+            for variant in variants:
+                assert list(variant["properties"]) == ["id", "decision", "reason", "evidence"]
+                assert variant["properties"]["id"]["enum"] == [row["id"]]
             if row["decision"] == "omit":
+                row_properties = decision_schema["properties"]
                 assert row_properties["decision"]["enum"] == ["omit"]
                 assert row_properties["reason"]["enum"] == [hybrid.GAP_REASON]
                 assert row_properties["evidence"]["maxItems"] == 0
@@ -292,6 +294,21 @@ def test_audit_parser_rejects_free_text_reason_and_single_disagreement() -> None
     assert not _audit_parser_accepts(schema, reply)
 
 
+@pytest.mark.parametrize("omit", [False, True])
+def test_audit_parser_requires_row_key_order_for_both_variants(omit: bool) -> None:
+    ledger = _ledger(2)
+    (window,) = hybrid.audit_windows(ledger)
+    reply = _minimal_audit(ledger, window)
+    row = reply["decisions"][0]
+    if omit:
+        row.update(decision="omit", reason=hybrid.OMIT_REASON, evidence=[])
+    schema = hybrid.audit_reply_schema(window)
+    assert _audit_parser_accepts(schema, reply)
+    hybrid.validate_audit(copy.deepcopy(reply), ledger, window, constrained_json=True)
+    row["reason"] = row.pop("reason")
+    assert not _audit_parser_accepts(schema, reply)
+
+
 @pytest.mark.parametrize(
     "defect",
     [
@@ -307,6 +324,10 @@ def test_audit_parser_rejects_free_text_reason_and_single_disagreement() -> None
         "oversized_evidence",
         "oversized_disagreements",
         "bad_role",
+        "empty_keep_evidence",
+        "omit_with_evidence",
+        "omit_with_supportive_reason",
+        "keep_with_omit_reason",
     ],
 )
 def test_audit_parser_and_validator_reject_off_schema_replies(defect: str) -> None:
@@ -333,7 +354,15 @@ def test_audit_parser_and_validator_reject_off_schema_replies(defect: str) -> No
     elif defect == "oversized_reason":
         first["reason"] = "x" * 801
     elif defect == "oversized_evidence":
-        first["evidence"] *= 13
+        first["evidence"] *= hybrid.CONSTRAINED_MAX_LINKS + 1
+    elif defect == "empty_keep_evidence":
+        first["evidence"] = []
+    elif defect == "omit_with_evidence":
+        first.update(decision="omit", reason=hybrid.OMIT_REASON)
+    elif defect == "omit_with_supportive_reason":
+        first.update(decision="omit", evidence=[])
+    elif defect == "keep_with_omit_reason":
+        first["reason"] = hybrid.OMIT_REASON
     elif defect == "oversized_disagreements":
         reply["disagreements"] = [
             {
@@ -1007,6 +1036,8 @@ def test_constrained_audit_receipt_replays_only_under_matching_switch(
         reply = json.loads(_injected_hybrid_response("audit", request))
         for row in reply["decisions"]:
             row["evidence"] = [{"id": link["id"], "role": link["role"]} for link in row["evidence"]]
+            if "audit_json_schema" in request and row["decision"] != "omit":
+                row["reason"] = hybrid.CONSTRAINED_REASONS[0]
         return json.dumps(reply)
 
     args = {
@@ -4059,31 +4090,64 @@ def test_constrained_audit_schema_choices_pass_validation(eligible_text: str) ->
     (window,) = hybrid.audit_windows(ledger)
     schema = hybrid.audit_reply_schema(window)
     rows = schema["properties"]["decisions"]["items"]
-    evidence = rows[0]["properties"]["evidence"]
-    links = []
-    if eligible_text:
-        properties = evidence["items"]["properties"]
-        assert properties["id"]["enum"] == [window["core_ids"][0]]
-        links = [{"id": window["core_ids"][0], "role": role} for role in properties["role"]["enum"]]
-        assert evidence["maxItems"] == len(links) == hybrid.CONSTRAINED_MAX_LINKS
-    else:
-        assert evidence == {"type": "array", "maxItems": 0}
     reply = _minimal_audit(ledger, window)
-    reasons = rows[0]["properties"]["reason"]["enum"]
-    assert len(set(reasons)) == 6
-    assert {hybrid.GAP_REASON, hybrid.NO_REASON_GIVEN, hybrid.REASON_PLACEHOLDER}.isdisjoint(
-        reasons
-    )
-    assert all(
-        reason.endswith(".") and "<" not in reason and ">" not in reason for reason in reasons
-    )
-    for reason in reasons:
-        for decision in rows[0]["properties"]["decision"]["enum"]:
-            for evidence_links in ([], links):
-                for row in reply["decisions"][:-1]:
-                    row.update(reason=reason, decision=decision, evidence=list(evidence_links))
+    for row, row_schema in zip(reply["decisions"][:-1], rows[:-1], strict=True):
+        omit = row_schema["anyOf"][1] if "anyOf" in row_schema else row_schema
+        assert omit["properties"]["decision"]["enum"] == ["omit"]
+        assert omit["properties"]["reason"]["enum"] == [hybrid.OMIT_REASON]
+        assert omit["properties"]["evidence"] == {"type": "array", "maxItems": 0}
+        row.update(reason=hybrid.OMIT_REASON, decision="omit", evidence=[])
+    assert _audit_parser_accepts(schema, reply)
+    with pytest.raises(hybrid.HybridStop, match="ALL_TEXT_OMITTED"):
+        hybrid.validate_audit(copy.deepcopy(reply), ledger, window, constrained_json=True)
+    assert all("anyOf" not in row for row in rows[1:])
+    if not eligible_text:
+        assert "anyOf" not in rows[0]
+        return
+
+    retain = rows[0]["anyOf"][0]["properties"]
+    evidence = retain["evidence"]
+    properties = evidence["items"]["properties"]
+    sid = reply["decisions"][0]["id"]
+    assert properties["id"]["enum"] == [sid]
+    links = [{"id": sid, "role": role} for role in properties["role"]["enum"]]
+    assert evidence["minItems"] == 1
+    assert evidence["maxItems"] == len(links) == hybrid.CONSTRAINED_MAX_LINKS
+    for reason in retain["reason"]["enum"]:
+        for decision in retain["decision"]["enum"]:
+            for count in range(1, len(links) + 1):
+                reply["decisions"][0].update(
+                    reason=reason, decision=decision, evidence=links[:count]
+                )
                 assert _audit_parser_accepts(schema, reply)
                 hybrid.validate_audit(copy.deepcopy(reply), ledger, window, constrained_json=True)
+
+    reply["decisions"][1].update(reply["decisions"][0], id=reply["decisions"][1]["id"])
+    assert not _audit_parser_accepts(schema, reply)
+    with pytest.raises(hybrid.HybridStop, match="eligible text"):
+        hybrid.validate_audit(reply, ledger, window, constrained_json=True)
+
+
+def test_constrained_audit_rejects_real_run_all_omit_and_guides_retry() -> None:
+    units, gaps, ordered = _original(7)
+    ledger = hybrid.freeze(units, gaps, ordered[-1:] + ordered[:-1], {"chapter": 1})
+    (window,) = hybrid.audit_windows(ledger)
+    reply = _minimal_audit(ledger, window)
+    gap, *text_rows = reply["decisions"]
+    assert gap["reason"] == hybrid.GAP_REASON
+    assert len(text_rows) == 7
+    for row in text_rows:
+        row.update(decision="omit", evidence=[], reason="This supports the main argument.")
+    assert not _audit_parser_accepts(hybrid.audit_reply_schema(window), reply)
+    assert hybrid.validate_audit(copy.deepcopy(reply), ledger, window) == reply
+    with pytest.raises(hybrid.HybridStop, match="ALL_TEXT_OMITTED") as caught:
+        hybrid.validate_audit(reply, ledger, window, constrained_json=True)
+    feedback = hybrid.retry_feedback(caught.value)
+    assert feedback == {"reason": "ALL_TEXT_OMITTED"}
+    with model_profile.use(replace(model_profile.active(), constrain_audit_json=True)):
+        messages = hybrid._messages("audit", {"window": window, "retry_feedback": feedback})
+    assert hybrid.OMIT_REASON in messages[-1]["content"]
+    assert "keep or compress rows that carry the chapter's argument" in messages[-1]["content"]
 
 
 def test_audit_prefix_allows_generation_end_tokens_only_once_the_reply_is_complete(

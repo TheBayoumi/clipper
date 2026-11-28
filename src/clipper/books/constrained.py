@@ -852,9 +852,18 @@ def audit_parser(schema: dict[str, Any], module: Any, *, config: Any = None) -> 
 
     def append(node: dict[str, Any]) -> None:
         nonlocal after_json
-        if node["type"] == "object" and any(
-            needs_composition(child) for child in node["properties"].values()
-        ):
+        if "anyOf" in node:
+            # Compose each branch so fixed empty arrays keep their exact grammar.
+            branches = []
+            initial_after_json = after_json
+            for variant in node["anyOf"]:
+                start = len(parts)
+                after_json = initial_after_json
+                append(variant)
+                branches.append(module.SequenceParser(parts[start:]))
+                del parts[start:]
+            parts.append(module.UnionParser(branches))
+        elif node["type"] == "object":
             punctuation("{")
             for index, key in enumerate(node["required"]):
                 if index:
