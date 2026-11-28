@@ -5,8 +5,7 @@ from __future__ import annotations
 import json
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import ANY, MagicMock, Mock
 
 import pytest
 from test_books_private_phase import _brief
@@ -43,8 +42,7 @@ class FakeVolume:
 class FakeObjects:
     def __init__(self, store: dict[str, dict[str, bytes]]) -> None:
         self.store = store
-        self.deleted: list[str] = []
-        self.fail_delete = False
+        self.delete = Mock(side_effect=AssertionError("private volume deletion attempted"))
 
     def create(self, name, *, allow_existing, environment_name, client):
         assert allow_existing is False and environment_name == "main"
@@ -52,21 +50,12 @@ class FakeObjects:
             raise RuntimeError("exists")
         self.store[name] = {}
 
-    def delete(self, name, *, allow_missing, environment_name, client):
-        self.deleted.append(name)
-        if not self.fail_delete:
-            self.store.pop(name, None)
-
-    def list(self, *, environment_name, client):
-        return [SimpleNamespace(name=n) for n in self.store]
-
 
 class FakeModal:
     def __init__(self) -> None:
         self.store: dict[str, dict[str, bytes]] = {}
         self.Volume = Mock()
-        self.objects = FakeObjects(self.store)
-        self.Volume.objects = self.objects
+        self.Volume.objects = FakeObjects(self.store)
         self.Volume.from_name.side_effect = lambda n, **_: FakeVolume(self.store, n)
         self.FunctionCall = Mock()
 
@@ -124,6 +113,15 @@ def _start(tmp_path, ctx, **kw):
     )
 
 
+def _assert_volume_retained(tmp_path, ctx, *, events_expected=1):
+    name = private_modal.volume_name(ctx["manifest"])
+    ctx["modal"].Volume.objects.delete.assert_not_called()
+    assert ctx["modal"].store[name]["packet.bin"] == ctx["packet"]
+    records = [json.loads(p.read_bytes()) for p in tmp_path.glob("*/0*.json")]
+    retained = [record["volume"] for record in records if record["event"] == "VOLUME_RETAINED"]
+    assert retained == [name] * events_expected
+
+
 def test_start_uploads_packet_spawns_detached_and_journals_ids(tmp_path, monkeypatch):
     ctx = _setup(tmp_path, monkeypatch)
     result = _start(tmp_path, ctx, now=lambda: 1000.0)
@@ -137,7 +135,7 @@ def test_start_uploads_packet_spawns_detached_and_journals_ids(tmp_path, monkeyp
     assert ctx["scope"].kw["detach"] is True
     ctx["function"].spawn.assert_called_once_with(ctx["manifest"], name)
     ctx["cleanup"].assert_not_called()
-    assert ctx["modal"].objects.deleted == []
+    _assert_volume_retained(tmp_path, ctx)
     attach = json.loads(next(tmp_path.glob("*/ATTACH.json")).read_bytes())
     assert attach["call_id"] == CALL and attach["volume"] == name
     ctx["client"].__exit__.assert_called_once_with(None, None, None)
@@ -145,14 +143,13 @@ def test_start_uploads_packet_spawns_detached_and_journals_ids(tmp_path, monkeyp
         _start(tmp_path, ctx)
 
 
-def test_start_bad_call_id_cleans_app_and_deletes_volume(tmp_path, monkeypatch):
+def test_start_bad_call_id_cleans_app_and_retains_volume(tmp_path, monkeypatch):
     ctx = _setup(tmp_path, monkeypatch, spawn_ok=False)
     result = _start(tmp_path, ctx)
     assert result["status"] == "PRIVATE_PHASE_BLOCKED_NO_RETRY"
     assert result["call_id"] is None
     ctx["cleanup"].assert_called_once()
-    assert ctx["modal"].store == {}
-    assert ctx["modal"].objects.deleted == [private_modal.volume_name(ctx["manifest"])]
+    _assert_volume_retained(tmp_path, ctx)
 
 
 def test_preflight_only_does_not_authenticate(tmp_path, monkeypatch):
@@ -190,21 +187,34 @@ def test_poll_pending_keeps_app_and_volume(tmp_path, monkeypatch):
     result, out = _poll(tmp_path, ctx, monkeypatch, Mock(side_effect=TimeoutError()))
     assert result["status"] == "DETACHED_PENDING"
     ctx["cleanup"].assert_not_called()
-    assert ctx["modal"].objects.deleted == []
+    _assert_volume_retained(tmp_path, ctx)
     assert len(ctx["modal"].store) == 1
     assert not out.exists()
     assert ctx["modal"].FunctionCall.from_id.call_args.args[0] == CALL
 
 
-def test_poll_past_deadline_cleans_app_and_deletes_volume(tmp_path, monkeypatch):
+def test_poll_past_deadline_cleans_app_and_retains_volume(tmp_path, monkeypatch):
     ctx = _setup(tmp_path, monkeypatch)
     _start(tmp_path, ctx, now=lambda: 1000.0)
     late = 1000.0 + ctx["manifest"]["timeout_seconds"] + det.DEADLINE_MARGIN_SECONDS + 1
     result, out = _poll(tmp_path, ctx, monkeypatch, Mock(side_effect=TimeoutError()), now=late)
     assert result["status"] == "PRIVATE_PHASE_BLOCKED_NO_RETRY"
     ctx["cleanup"].assert_called_once()
-    assert ctx["modal"].store == {}
+    assert result["cleanup_verified"] is True
+    _assert_volume_retained(tmp_path, ctx, events_expected=2)
     assert not out.exists()
+
+
+def test_failed_function_call_cleans_app_and_retains_volume(tmp_path, monkeypatch):
+    ctx = _setup(tmp_path, monkeypatch)
+    _start(tmp_path, ctx, now=lambda: 1000.0)
+    get = Mock(side_effect=RuntimeError("function failed"))
+    result, out = _poll(tmp_path, ctx, monkeypatch, get)
+    assert result["status"] == "PRIVATE_PHASE_BLOCKED_NO_RETRY"
+    assert result["cleanup_verified"] is True
+    assert not out.exists()
+    ctx["cleanup"].assert_called_once_with(APP, ANY)
+    _assert_volume_retained(tmp_path, ctx, events_expected=2)
 
 
 def _report(ctx, raw):
@@ -227,7 +237,7 @@ def _raw():
     )
 
 
-def test_poll_success_reads_volume_persists_and_deletes(tmp_path, monkeypatch):
+def test_poll_success_reads_volume_persists_and_retains(tmp_path, monkeypatch):
     ctx = _setup(tmp_path, monkeypatch)
     _start(tmp_path, ctx, now=lambda: 1000.0)
     raw = _raw()
@@ -238,14 +248,15 @@ def test_poll_success_reads_volume_persists_and_deletes(tmp_path, monkeypatch):
     assert result["status"] == "BRIEF_READY_UNREVIEWED"
     assert result["checkpoint_saved"] is True and out.read_bytes() == raw
     ctx["cleanup"].assert_called_once()
-    assert ctx["modal"].store == {}
+    assert result["cleanup_verified"] is True
+    _assert_volume_retained(tmp_path, ctx, events_expected=2)
     events = [json.loads(p.read_bytes())["event"] for p in tmp_path.glob("*/0*.json")]
-    assert "VOLUME_DELETE_VERIFIED" in events and "DETACHED_FINISHED" in events
+    assert "DETACHED_FINISHED" in events
     again, _ = _poll(tmp_path, ctx, monkeypatch, get)
     assert again["status"] == "ALREADY_FINISHED"
 
 
-def test_poll_corrupt_volume_checkpoint_rejected_and_volume_deleted(tmp_path, monkeypatch):
+def test_poll_corrupt_volume_checkpoint_rejected_and_volume_retained(tmp_path, monkeypatch):
     ctx = _setup(tmp_path, monkeypatch)
     _start(tmp_path, ctx, now=lambda: 1000.0)
     raw = _raw()
@@ -259,20 +270,26 @@ def test_poll_corrupt_volume_checkpoint_rejected_and_volume_deleted(tmp_path, mo
     result, out = _poll(tmp_path, ctx, monkeypatch, Mock(return_value=(_report(ctx, raw), None)))
     assert result["status"] == "PRIVATE_PHASE_BLOCKED_NO_RETRY"
     assert not out.exists()
-    assert ctx["modal"].store == {}
+    assert result["cleanup_verified"] is True
+    _assert_volume_retained(tmp_path, ctx, events_expected=2)
 
 
-def test_unverified_volume_deletion_blocks_and_stays_retryable(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cleanup_failure", ["app_stop", "client_close"])
+def test_unverified_cleanup_blocks_and_stays_retryable(tmp_path, monkeypatch, cleanup_failure):
     ctx = _setup(tmp_path, monkeypatch)
     _start(tmp_path, ctx, now=lambda: 1000.0)
     raw = _raw()
     name = private_modal.volume_name(ctx["manifest"])
     ctx["modal"].store[name]["checkpoint.bin"] = private_modal.compress_checkpoint(raw)
-    ctx["modal"].objects.fail_delete = True
+    if cleanup_failure == "app_stop":
+        ctx["cleanup"].return_value = False
+    else:
+        ctx["client"].__exit__.side_effect = RuntimeError("client close failed")
     get = Mock(return_value=(_report(ctx, raw), None))
     result, _ = _poll(tmp_path, ctx, monkeypatch, get)
     assert result["status"] == "PRIVATE_PHASE_BLOCKED_NO_RETRY"
     assert result["cleanup_verified"] is False
+    _assert_volume_retained(tmp_path, ctx, events_expected=2)
     events = [json.loads(p.read_bytes())["event"] for p in tmp_path.glob("*/0*.json")]
     assert "DETACHED_FINISHED" not in events
 
@@ -289,7 +306,8 @@ def test_poll_owner_mismatch_rejected(tmp_path, monkeypatch):
     result, out = _poll(tmp_path, ctx, monkeypatch, Mock(return_value=(report, None)))
     assert result["status"] == "PRIVATE_PHASE_BLOCKED_NO_RETRY"
     assert not out.exists()
-    assert ctx["modal"].store == {}
+    assert result["cleanup_verified"] is True
+    _assert_volume_retained(tmp_path, ctx, events_expected=2)
 
 
 def test_poll_requires_matching_attach(tmp_path, monkeypatch):

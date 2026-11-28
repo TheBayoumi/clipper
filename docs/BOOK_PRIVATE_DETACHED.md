@@ -14,7 +14,7 @@ Commands (`python -m clipper.books.private_modal_detached`):
   `get(timeout=0)` and returns `DETACHED_PENDING` while the phase runs. When the result is
   present it reads `checkpoint.bin` from the Volume, runs the same identity, size and digest
   checks as the synchronous launcher, persists the checkpoint privately, stops the exact App,
-  deletes the Volume and verifies the deletion by exact-name inventory. A phase that passes
+  keeps the Volume (the launcher never deletes a private Volume). A phase that passes
   its manifest timeout plus a 15 minute margin is reported as blocked and cleaned up. If
   cleanup is not verified the journal stays open so a later poll retries it.
 

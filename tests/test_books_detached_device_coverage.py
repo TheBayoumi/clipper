@@ -1,4 +1,4 @@
-"""Edge paths of the detached launcher CLI, Volume cleanup and CUDA device selection."""
+"""Edge paths of the detached launcher CLI, Volume retention and CUDA device selection."""
 
 from __future__ import annotations
 
@@ -9,18 +9,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from test_books_private_modal_detached import _setup
+from test_books_private_modal_detached import _assert_volume_retained, _setup
 
 from clipper.books import constrained, private_modal, private_phase, scripting
 from clipper.books import private_modal_detached as det
-
-
-def test_delete_volume_failure_is_journaled_and_reported(tmp_path, monkeypatch):
-    ctx = _setup(tmp_path, monkeypatch)
-    ctx["modal"].objects.delete = Mock(side_effect=RuntimeError("boom"))
-    journal = Mock()
-    assert det.delete_volume(ctx["modal"], ctx["client"], "vol", journal) is False
-    assert journal.record.call_args.args[0] == "VOLUME_DELETE_FAILED"
 
 
 def test_start_uploads_prior_checkpoint_to_the_volume(tmp_path, monkeypatch):
@@ -229,7 +221,7 @@ def test_poll_keeps_volume_and_app_when_checkpoint_read_fails_before_deadline(
     ctx["modal"].Volume.from_name.side_effect = real_from_name
     again, out = _poll(tmp_path, ctx, monkeypatch, get)
     assert again["status"] == "BRIEF_READY_UNREVIEWED" and out.read_bytes() == raw
-    assert ctx["modal"].store == {}
+    _assert_volume_retained(tmp_path, ctx, events_expected=2)
 
 
 def test_poll_gives_up_and_cleans_when_checkpoint_read_fails_after_deadline(tmp_path, monkeypatch):
@@ -240,4 +232,4 @@ def test_poll_gives_up_and_cleans_when_checkpoint_read_fails_after_deadline(tmp_
     assert result["status"] == "PRIVATE_PHASE_BLOCKED_NO_RETRY"
     assert not out.exists()
     ctx["cleanup"].assert_called_once()
-    assert ctx["modal"].store == {}
+    _assert_volume_retained(tmp_path, ctx, events_expected=2)

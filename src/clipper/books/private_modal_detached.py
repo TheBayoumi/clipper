@@ -7,8 +7,7 @@ FunctionCall ID in a private attach record, and exits without stopping the App.
 either reports a pending run or verifies the result, persists the checkpoint and
 runs the same exact-App cleanup as the synchronous launcher. Network stays blocked
 in the container. The packet goes in and the compressed checkpoint comes out through a
-dedicated private Volume named from the manifest digest. The Volume is deleted, and its
-deletion verified, on every terminal path.
+dedicated private Volume named from the manifest digest. The Volume is retained on every path.
 """
 
 from __future__ import annotations
@@ -41,28 +40,6 @@ def _finished(directory: Path) -> bool:
         if json.loads(path.read_bytes()).get("event") == "DETACHED_FINISHED":
             return True
     return False
-
-
-def _volume_exists(modal: Any, client: Any, name: str) -> bool:
-    listed = modal.Volume.objects.list(environment_name="main", client=client)
-    return any(getattr(item, "name", None) == name for item in listed)
-
-
-def delete_volume(modal: Any, client: Any, name: str, journal: private_modal.Journal) -> bool:
-    """Delete the run's own Volume and verify by exact-name inventory."""
-    try:
-        journal.record("VOLUME_DELETE_BEGIN", volume=name)
-        modal.Volume.objects.delete(
-            name, allow_missing=True, environment_name="main", client=client
-        )
-        if _volume_exists(modal, client, name):
-            journal.record("VOLUME_DELETE_UNVERIFIED", volume=name)
-            return False
-        journal.record("VOLUME_DELETE_VERIFIED", volume=name)
-        return True
-    except Exception:
-        journal.record("VOLUME_DELETE_FAILED", volume=name)
-        return False
 
 
 def _read_volume_file(volume: Any, path: str) -> bytes:
@@ -100,7 +77,6 @@ def start(
     app_id: str | None = None
     spawned = False
     call_id: str | None = None
-    modal: Any = None
     name = private_modal.volume_name(run)
     volume_made = False
     try:
@@ -161,12 +137,14 @@ def start(
         spawned = False
         if app_id is not None:
             private_modal.cleanup(app_id, journal)
-        if volume_made:
-            delete_volume(modal, client, name, journal)
     finally:
-        if client is not None:
-            closed = private_modal.close_client(client)
-            journal.record("CLIENT_CLOSED" if closed else "CLIENT_CLOSE_FAILED")
+        try:
+            if volume_made:
+                journal.record("VOLUME_RETAINED", volume=name)
+        finally:
+            if client is not None:
+                closed = private_modal.close_client(client)
+                journal.record("CLIENT_CLOSED" if closed else "CLIENT_CLOSE_FAILED")
     return {
         "status": "DETACHED_RUNNING" if spawned else "PRIVATE_PHASE_BLOCKED_NO_RETRY",
         "app_id": app_id,
@@ -218,13 +196,11 @@ def poll(
     run: dict[str, Any] = record["run"]
     app_id: str = record["app_id"]
     name: str = record["volume"]
-    volume_gone = False
     identity = approved_manifest_sha256
     expected = (
         "BRIEF_READY_UNREVIEWED" if run["phase"] == "brief" else "CHAPTER_SCRIPT_READY_UNREVIEWED"
     )
     client = None
-    modal: Any = None
     saved = False
     result: dict[str, Any] = {}
     cleaned = False
@@ -278,9 +254,7 @@ def poll(
                 journal.record("POLL_RELEASED_APP_KEPT", app_id=app_id)
             else:
                 cleaned = private_modal.cleanup(app_id, journal)
-                if client is not None:
-                    volume_gone = delete_volume(modal, client, name, journal)
-                cleaned = cleaned and volume_gone
+                journal.record("VOLUME_RETAINED", volume=name)
         finally:
             if client is not None:
                 closed = private_modal.close_client(client)
