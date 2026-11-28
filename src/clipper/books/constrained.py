@@ -878,13 +878,35 @@ def audit_parser(schema: dict[str, Any], module: Any, *, config: Any = None) -> 
     return module.SequenceParser(parts)
 
 
-def audit_prefix_for(schema: dict[str, Any], tokenizer: Any, revision: str) -> Any:
+def audit_prefix_for(
+    schema: dict[str, Any],
+    tokenizer: Any,
+    revision: str,
+    terminal_ids: tuple[int, ...] = (),
+) -> Any:
+    """Prefix function for the audit reply.
+
+    When the reply is complete the enforcer allows only tokenizer.eos_token_id. The model's
+    generation config can name a different end token (Qwen3.5-4B: config eos 248044, tokenizer
+    eos 248046), so generation would never stop and the host would reject the reply for a
+    missing end token. terminal_ids are the generation end tokens; they are allowed in
+    addition once, and only once, the reply is complete.
+    """
     module, integration = _decoder()
     tokenizer_data = _tokenizer_data(tokenizer, revision)
     # LMFE configures the root parser only. Pass the tokenizer alphabet to its JSON children.
     config = module.CharacterLevelParserConfig(alphabet=tokenizer_data.tokenizer_alphabet)
     parser = audit_parser(schema, module, config=config)
-    return integration.build_transformers_prefix_allowed_tokens_fn(tokenizer_data, parser)
+    base = integration.build_transformers_prefix_allowed_tokens_fn(tokenizer_data, parser)
+    finish = tokenizer.eos_token_id
+
+    def allowed(batch_id: int, input_ids: Any) -> list[int]:
+        tokens = list(base(batch_id, input_ids))
+        if tokens == [finish] and terminal_ids:
+            return sorted({finish, *terminal_ids})
+        return tokens
+
+    return allowed
 
 
 def __getattr__(name: str) -> str:

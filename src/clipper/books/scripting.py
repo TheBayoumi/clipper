@@ -890,10 +890,19 @@ def _local_chapter_completion(request: dict[str, object]) -> PinnedQwenRawReceip
         raise NicheVideoError("chapter final token context differs from preflight")
     kwargs: dict[str, Any] = {}
     if "audit_json_schema" in request:
+        generation_eos = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
         kwargs["prefix_allowed_tokens_fn"] = constrained.audit_prefix_for(
             cast(dict[str, Any], request["audit_json_schema"]),
             tokenizer,
             model_profile.active().revision,
+            tuple(
+                int(i)
+                for i in (
+                    [generation_eos]
+                    if type(generation_eos) is int
+                    else (generation_eos if isinstance(generation_eos, (list, tuple)) else [])
+                )
+            ),
         )
     inputs = _to_model_device(inputs, model)
     with torch.inference_mode():

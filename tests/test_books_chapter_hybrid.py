@@ -427,7 +427,7 @@ def test_local_chapter_audit_prefix_preserves_eos_check(
     used_kwargs = model.generate.call_args.kwargs
     if enabled:
         make_prefix.assert_called_once_with(
-            request["audit_json_schema"], tokenizer, model_profile.active().revision
+            request["audit_json_schema"], tokenizer, model_profile.active().revision, (7, 9)
         )
         assert used_kwargs["prefix_allowed_tokens_fn"] is prefix
     else:
@@ -4084,3 +4084,27 @@ def test_constrained_audit_schema_choices_pass_validation(eligible_text: str) ->
                     row.update(reason=reason, decision=decision, evidence=list(evidence_links))
                 assert _audit_parser_accepts(schema, reply)
                 hybrid.validate_audit(copy.deepcopy(reply), ledger, window, constrained_json=True)
+
+
+def test_audit_prefix_allows_generation_end_tokens_only_once_the_reply_is_complete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    states = {"open": [5, 6], "done": [3]}
+    state = {"now": "open"}
+    integration = SimpleNamespace(
+        build_transformers_prefix_allowed_tokens_fn=lambda _data, _parser: (
+            lambda _batch, _ids: list(states[state["now"]])
+        )
+    )
+    module = SimpleNamespace(CharacterLevelParserConfig=lambda alphabet: None)
+    monkeypatch.setattr(constrained, "_decoder", lambda: (module, integration))
+    monkeypatch.setattr(
+        constrained, "_tokenizer_data", lambda *_: SimpleNamespace(tokenizer_alphabet="a")
+    )
+    monkeypatch.setattr(constrained, "audit_parser", lambda *_a, **_k: object())
+    tokenizer = SimpleNamespace(eos_token_id=3)
+    fn = constrained.audit_prefix_for({}, tokenizer, "rev", (9,))
+    assert fn(0, []) == [5, 6]
+    state["now"] = "done"
+    assert fn(0, []) == [3, 9]
+    assert constrained.audit_prefix_for({}, tokenizer, "rev")(0, []) == [3]
