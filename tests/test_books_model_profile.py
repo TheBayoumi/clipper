@@ -655,3 +655,11 @@ def test_producer_identity_records_the_hub_version_only_for_non_default_profiles
     with model_profile.use("qwen3.5-4b"):
         other = whole_book.local_producer_material()["runtime"]
     assert "huggingface_hub" in other  # type: ignore[operator]
+
+
+def test_constrained_audit_profile_differs_from_the_plain_4b_only_by_the_switch() -> None:
+    plain = model_profile.get("qwen3.5-4b")
+    forced = model_profile.get("qwen3.5-4b-constrained-audit")
+    assert forced.constrain_audit_json is True
+    assert plain.constrain_audit_json is False
+    assert dataclasses.replace(forced, name=plain.name, constrain_audit_json=False) == plain

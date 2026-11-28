@@ -12,6 +12,7 @@ tokenizer hash is pinned and the tokenizer-only tests pass for it.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import re
@@ -263,10 +264,16 @@ QWEN3_5_4B = ModelProfile(
     ),
 )
 
+# Same weights and settings as qwen3.5-4b, with the audit reply forced into the audit JSON shape.
+QWEN3_5_4B_CONSTRAINED = dataclasses.replace(
+    QWEN3_5_4B, name="qwen3.5-4b-constrained-audit", constrain_audit_json=True
+)
+
 DEFAULT_PROFILE = QWEN3_1_7B.name
 _PROFILES: dict[str, ModelProfile] = {
     QWEN3_1_7B.name: QWEN3_1_7B,
     QWEN3_5_4B.name: QWEN3_5_4B,
+    QWEN3_5_4B_CONSTRAINED.name: QWEN3_5_4B_CONSTRAINED,
 }
 _active: ContextVar[ModelProfile] = ContextVar("clipper_active_model_profile", default=QWEN3_1_7B)
 
