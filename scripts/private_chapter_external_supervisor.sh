@@ -963,6 +963,7 @@ with tarfile.open(archive_path, mode="r:") as source:
                                "spans", "essential", "unit_id"}
                 if constrained:
                     beat_fields |= {"narrative_role", "loop_ending"}
+                    beats = brief["beats"]
                     brief_digest = hashlib.sha256(
                         (json.dumps({k:v for k,v in brief.items() if k != "brief_sha256"},
                                     ensure_ascii=False,sort_keys=True,separators=(",", ":"))
@@ -975,7 +976,15 @@ with tarfile.open(archive_path, mode="r:") as source:
                         or packet.get("beats") != brief.get("beats")
                         or any(beat.get("narrative_role") not in ("hook","setup","lesson","payoff")
                                or type(beat.get("loop_ending")) is not bool
-                               for beat in brief["beats"])):
+                               for beat in beats)
+                        or not beats
+                        or any(beat["loop_ending"] for beat in beats[:-1])
+                        or brief["loop_in_final"] != beats[-1]["loop_ending"]
+                        or any(beat["narrative_role"] == "hook" for beat in beats[1:])
+                        or (brief["narrative_complete"] and (
+                            beats[0]["narrative_role"] != "hook"
+                            or beats[-1]["narrative_role"] != "payoff"
+                            or not brief["loop_in_final"]))):
                         raise ValueError("hybrid review narrative metadata differs")
                 elif flags.intersection(brief) or flags.intersection(packet):
                     raise ValueError("unexpected hybrid review narrative flags")

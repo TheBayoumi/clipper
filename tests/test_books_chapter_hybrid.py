@@ -726,7 +726,7 @@ def test_constrained_scattered_roles_keep_source_order() -> None:
     assert report["role_boundaries"] + report["size_boundaries"] == len(groups) - 1
 
 
-@pytest.mark.parametrize(("count", "max_beats"), [(0, 20), (1, 20), (40, 3)])
+@pytest.mark.parametrize(("count", "max_beats"), [(0, 20), (1, 20), (40, 3), (2, 1)])
 def test_constrained_retained_unit_count_outside_capacity_raises(
     count: int, max_beats: int
 ) -> None:
@@ -775,6 +775,7 @@ def test_constrained_beat_grouping_normalizes_to_capacity(
     assert [group["boundary"] for group in groups] == boundaries
     assert hybrid.beat_grouping_report(entries, decisions, max_beats) == {
         "beats": len(sizes),
+        "opening": 1,
         "role_boundaries": boundaries.count("role"),
         "size_boundaries": boundaries.count("size"),
         "fallback": fallback,
@@ -807,8 +808,11 @@ def test_constrained_beat_grouping_normalizes_to_capacity(
             False,
             False,
         ),
-        (["hook"] + ["setup"] * 14 + ["loop"], ["hook", "setup"], True, True),
-        (["hook"] + ["setup"] * 14 + ["payoff"], ["hook", "payoff"], False, True),
+        (["hook"] + ["setup"] * 14 + ["loop"], ["hook", "setup"], True, False),
+        (["hook"] + ["setup"] * 14 + ["payoff"], ["hook", "payoff"], False, False),
+        (["hook"] + ["setup"] * 13 + ["payoff", "loop"], ["hook", "payoff"], True, True),
+        (["hook"] * 16, ["hook", "setup"], False, False),
+        (["setup"] * 8 + ["loop"] * 8, ["setup", "setup"], True, False),
         (
             [
                 "example",
@@ -830,7 +834,7 @@ def test_constrained_beat_grouping_normalizes_to_capacity(
                 "hook",
                 "hook",
             ],
-            ["lesson", "lesson", "lesson"],
+            ["lesson", "setup", "setup"],
             False,
             False,
         ),
@@ -875,6 +879,35 @@ def test_constrained_narrative_flags_follow_chronological_roles(
     assert {key: brief[key] for key in expected} == expected
     assert {key: packet[key] for key in expected} == expected
     assert packet["beats"] == brief["beats"]
+
+
+@pytest.mark.parametrize("defect", ["early_loop", "loop_mismatch", "late_hook", "all_setup"])
+def test_constrained_review_rejects_rehashed_narrative_inconsistency(defect: str) -> None:
+    ledger = _ledger(16)
+    audits = _stored_audits(ledger, {"s0001": "hook", "s0015": "payoff", "s0016": "loop"}, set())
+    groups = hybrid.constrained_beat_plan(ledger, audits, 20)
+    response = {**_prose(groups), "amendments": [], "resolutions": []}
+    with model_profile.use(replace(model_profile.active(), constrain_audit_json=True)):
+        brief = hybrid.reconcile(response, ledger, _argument(ledger), audits)
+        assert brief["narrative_complete"] is True
+        if defect == "early_loop":
+            brief["beats"][0]["loop_ending"] = True
+            brief["beats"][-1]["loop_ending"] = False
+            brief["loop_in_final"] = False
+            brief["narrative_complete"] = False
+        elif defect == "loop_mismatch":
+            brief["loop_in_final"] = False
+            brief["narrative_complete"] = False
+        elif defect == "late_hook":
+            brief["beats"][-1]["narrative_role"] = "hook"
+            brief["narrative_complete"] = False
+        else:
+            for beat in brief["beats"]:
+                beat["narrative_role"] = "setup"
+        del brief["brief_sha256"]
+        brief["brief_sha256"] = hybrid.digest(brief)
+        with pytest.raises(hybrid.HybridStop, match="narrative flags invalid"):
+            hybrid.human_review_packet(brief, ledger)
 
 
 @pytest.mark.parametrize("own_amendment_link", [True, False])

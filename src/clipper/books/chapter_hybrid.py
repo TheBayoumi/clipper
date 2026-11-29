@@ -1518,12 +1518,15 @@ def _build_beats(
     entries: list[dict[str, Any]], decisions: dict[str, dict[str, Any]], max_beats: int
 ) -> tuple[list[dict[str, Any]], bool]:
     """Group retained units in source order using smoothed narrative classes."""
+    if max_beats < 2:
+        raise HybridStop("hybrid planned beat capacity requires at least two beats")
     retained = [entry["id"] for entry in entries if decisions[entry["id"]]["decision"] != "omit"]
     if not 2 <= len(retained) <= CONSTRAINED_BEAT_SIZE * max_beats:
         raise HybridStop("hybrid retained unit count falls outside the planned beat capacity")
 
     raw_roles = [decisions[sid]["beat_role"] for sid in retained]
-    smoothed = _smooth_beat_classes([BEAT_ROLES[role][0] for role in raw_roles])
+    raw_classes = [BEAT_ROLES[role][0] for role in raw_roles]
+    smoothed = _smooth_beat_classes(raw_classes)
     slices = []
     start = 0
     for _, run in groupby(smoothed):
@@ -1538,16 +1541,16 @@ def _build_beats(
     groups: list[dict[str, Any]] = []
     for index, (start, end, boundary) in enumerate(slices):
         roles = raw_roles[start:end]
-        classes = Counter(smoothed[start:end])
         final = index == len(slices) - 1
         if index == 0 and roles[0] == "hook":
             narrative_role = "hook"
         elif final and "payoff" in roles:
             narrative_role = "payoff"
         else:
-            ordered_roles = (
-                ("setup", "lesson", "payoff", "hook") if index else ("setup", "lesson", "payoff")
-            )
+            classes = Counter(raw_classes[start:end])
+            if index:
+                classes["setup"] += classes["hook"]
+            ordered_roles = ("setup", "lesson") if final else ("setup", "lesson", "payoff")
             narrative_role = max(ordered_roles, key=classes.__getitem__)
         groups.append(
             {
@@ -1568,6 +1571,7 @@ def beat_grouping_report(
     groups, fallback = _build_beats(entries, decisions, max_beats)
     return {
         "beats": len(groups),
+        "opening": 1,
         "role_boundaries": sum(group["boundary"] == "role" for group in groups),
         "size_boundaries": sum(group["boundary"] == "size" for group in groups),
         "fallback": fallback,
@@ -1800,7 +1804,8 @@ def reconcile(
             "narrative_complete": (
                 not grouping_fallback
                 and groups[0]["role"] == "hook"
-                and (groups[-1]["role"] == "payoff" or loop_in_final)
+                and groups[-1]["role"] == "payoff"
+                and loop_in_final
             ),
         }
         for group in groups:
@@ -1913,6 +1918,23 @@ def human_review_packet(brief: dict[str, Any], ledger: dict[str, Any]) -> dict[s
             or type(beat["loop_ending"]) is not bool
         ):
             raise HybridStop("hybrid brief beat narrative fields invalid")
+    if constrained:
+        beats = brief["beats"]
+        if (
+            not beats
+            or any(beat["loop_ending"] for beat in beats[:-1])
+            or narrative["loop_in_final"] != beats[-1]["loop_ending"]
+            or any(beat["narrative_role"] == "hook" for beat in beats[1:])
+            or (
+                narrative["narrative_complete"]
+                and (
+                    beats[0]["narrative_role"] != "hook"
+                    or beats[-1]["narrative_role"] != "payoff"
+                    or not narrative["loop_in_final"]
+                )
+            )
+        ):
+            raise HybridStop("hybrid brief narrative flags invalid")
     return {
         "schema": REVIEW_SCHEMA,
         "brief_sha256": brief["brief_sha256"],
