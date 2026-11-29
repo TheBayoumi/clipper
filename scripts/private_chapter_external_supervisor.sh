@@ -857,15 +857,37 @@ with tarfile.open(archive_path, mode="r:") as source:
                         raise ValueError("hybrid recovered stage winning rejection missing")
                     receipt = artifact["token_receipt"]
                     if artifact["provenance"] == "ACTUAL_CPU_QWEN":
+                        def valid_token_receipt(item):
+                            return (isinstance(item,dict) and
+                                    set(item) == {"raw_sha256","generated_token_count",
+                                                  "terminal_token_id","eos_decision"} and
+                                    isinstance(item["raw_sha256"], str) and
+                                    dig.fullmatch(item["raw_sha256"]) and
+                                    type(item["generated_token_count"]) is int and
+                                    1 <= item["generated_token_count"] <= 8192 and
+                                    type(item["terminal_token_id"]) is int and
+                                    item["terminal_token_id"] >= 0 and
+                                    item["eos_decision"] == "EOS_VERIFIED")
+
+                        # Matches RECONCILE_CHUNK_SIZE and RECONCILE_CHUNK_ATTEMPTS.
+                        chunk_size, chunk_attempts = 3, 3
+                        chunks = receipt.get("chunks") if isinstance(receipt,dict) else None
+                        beats = artifact["payload"].get("beats")
+                        merged = (
+                            stage == "hybrid_reconcile" and
+                            "reconciliation_proposal_identity" in artifact["payload"] and
+                            isinstance(receipt,dict) and set(receipt) == {"raw_sha256","chunks"} and
+                            isinstance(chunks,list) and isinstance(beats,list) and
+                            len(chunks) == (len(beats) + chunk_size - 1) // chunk_size > 0 and
+                            all(isinstance(chunk,dict) and
+                                set(chunk) == {"attempts","token_receipt"} and
+                                type(chunk["attempts"]) is int and
+                                1 <= chunk["attempts"] <= chunk_attempts and
+                                valid_token_receipt(chunk["token_receipt"]) for chunk in chunks)
+                        )
                         if (not isinstance(receipt,dict) or
-                            set(receipt) != {"raw_sha256","generated_token_count",
-                                             "terminal_token_id","eos_decision"} or
-                            receipt["raw_sha256"] != artifact["raw_sha256"] or
-                            type(receipt["generated_token_count"]) is not int or
-                            not 1 <= receipt["generated_token_count"] <= 8192 or
-                            type(receipt["terminal_token_id"]) is not int or
-                            receipt["terminal_token_id"] < 0 or
-                            receipt["eos_decision"] != "EOS_VERIFIED"):
+                            receipt.get("raw_sha256") != artifact["raw_sha256"] or
+                            not (valid_token_receipt(receipt) or merged)):
                             raise ValueError("hybrid actual token receipt invalid")
                     elif receipt is not None:
                         raise ValueError("hybrid injected-stage token receipt forged")
@@ -925,6 +947,29 @@ with tarfile.open(archive_path, mode="r:") as source:
                     proposal = stage_artifact("hybrid_reconcile", proposal_id)
                     if set(proposal["payload"]) != {"proposal", "revised_host_beats"}:
                         raise ValueError("hybrid reconciliation proposal payload differs")
+                    proposed = proposal["payload"]["proposal"]
+                    if isinstance(proposed,dict) and "beats" not in proposed:
+                        raw_path = (
+                            "book-candidates/hybrid_reconcile/"+reconcile["request_key"]+
+                            "/raw-"+str(reconcile["attempt"])+".json"
+                        )
+                        raw = member_json(raw_path, 250_000)
+                        if (not isinstance(raw,dict) or
+                            set(raw) != {"attempt","owner","raw","sha256"} or
+                            raw["attempt"] != reconcile["attempt"] or
+                            raw["owner"] != reconcile["owner"] or
+                            raw["sha256"] != reconcile["raw_sha256"] or
+                            not isinstance(raw["raw"],str) or
+                            hashlib.sha256(raw["raw"].encode("utf-8")).hexdigest()
+                                != reconcile["raw_sha256"]):
+                            raise ValueError("hybrid merged reconcile raw identity differs")
+                        prose_fields = ("beat_id","meaning","qualification","causal_link")
+                        if json.loads(raw["raw"]) != {
+                            "argument": proposed["argument"],
+                            "beats": [{key: beat[key] for key in prose_fields}
+                                      for beat in reconcile["payload"]["beats"]],
+                        }:
+                            raise ValueError("hybrid merged reconcile content differs")
                 scope_key = saved["chapter_scope_identity"]
                 ledger_path = "book-candidates/chapter-evaluations/"+scope_key+"/source-ledger.json"
                 ledger_row = paths.get(ledger_path)

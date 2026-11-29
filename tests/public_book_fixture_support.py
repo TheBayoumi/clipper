@@ -14,7 +14,14 @@ import zipfile
 from dataclasses import replace
 from pathlib import Path
 
-from clipper.books import acquisition, chapter_hybrid, evaluation, selected_scope, whole_book
+from clipper.books import (
+    acquisition,
+    chapter_hybrid,
+    evaluation,
+    model_profile,
+    selected_scope,
+    whole_book,
+)
 from clipper.books.orchestrator import BookOrchestrator
 
 BASE = Path(__file__).resolve().parents[1] / "niches/book-source-candidates-v1.json"
@@ -194,15 +201,9 @@ def _injected_hybrid_response(kind: str, request: dict[str, object]) -> str:
             }
         )
     if kind == "reconcile":
-        if "host_beats" in context:
+        if "argument" in context and "host_beats" in context:
             return json.dumps(
                 {
-                    "argument": "The whole source is preserved as one revisable causal argument.",
-                    **(
-                        {"amendments": [], "resolutions": []}
-                        if "accepted_amendments" not in context
-                        else {}
-                    ),
                     "beats": [
                         {
                             "beat_id": beat["beat_id"],
@@ -212,6 +213,14 @@ def _injected_hybrid_response(kind: str, request: dict[str, object]) -> str:
                         }
                         for beat in context["host_beats"]
                     ],
+                }
+            )
+        if model_profile.active().constrain_audit_json:
+            return json.dumps(
+                {
+                    "argument": "The whole source is preserved as one revisable causal argument.",
+                    "amendments": [],
+                    "resolutions": [],
                 }
             )
         entries = [item for item in context["complete_original_source"] if item[1] == "text"]

@@ -1207,6 +1207,54 @@ def _text_artifact_identity(
     )
 
 
+def _valid_token_receipt(receipt: object, budget: int) -> bool:
+    return (
+        isinstance(receipt, dict)
+        and set(receipt)
+        == {"raw_sha256", "generated_token_count", "terminal_token_id", "eos_decision"}
+        and isinstance(receipt["raw_sha256"], str)
+        and re.fullmatch(r"[0-9a-f]{64}", receipt["raw_sha256"]) is not None
+        and type(receipt["generated_token_count"]) is int
+        and 1 <= receipt["generated_token_count"] <= budget
+        and type(receipt["terminal_token_id"]) is int
+        and receipt["terminal_token_id"] >= 0
+        and receipt["eos_decision"] == "EOS_VERIFIED"
+    )
+
+
+def _merged_token_receipt_valid(
+    receipt: dict[str, object], stage: str, result: dict[str, Any], budget: int
+) -> bool:
+    chunks = receipt.get("chunks")
+    beats = result.get("beats")
+    size = chapter_hybrid.RECONCILE_CHUNK_SIZE
+    return (
+        stage == "hybrid_reconcile"
+        and "reconciliation_proposal_identity" in result
+        and set(receipt) == {"raw_sha256", "chunks"}
+        and isinstance(beats, list)
+        and isinstance(chunks, list)
+        and len(chunks) == (len(beats) + size - 1) // size > 0
+        and all(
+            isinstance(chunk, dict)
+            and set(chunk) == {"attempts", "token_receipt"}
+            and type(chunk["attempts"]) is int
+            and 1 <= chunk["attempts"] <= chapter_hybrid.RECONCILE_CHUNK_ATTEMPTS
+            and _valid_token_receipt(chunk["token_receipt"], budget)
+            for chunk in chunks
+        )
+    )
+
+
+def _token_receipt(response: scripting.PinnedQwenRawReceipt) -> dict[str, object]:
+    return {
+        "raw_sha256": response.raw_sha256,
+        "generated_token_count": response.generated_token_count,
+        "terminal_token_id": response.terminal_token_id,
+        "eos_decision": response.eos_decision,
+    }
+
+
 def _verified_text_artifact(
     root: Path,
     directory: Path,
@@ -1388,14 +1436,11 @@ def _verified_text_artifact(
         if provenance == "ACTUAL_CPU_QWEN":
             if (
                 not isinstance(receipt, dict)
-                or set(receipt)
-                != {"raw_sha256", "generated_token_count", "terminal_token_id", "eos_decision"}
-                or receipt["raw_sha256"] != saved["raw_sha256"]
-                or type(receipt["generated_token_count"]) is not int
-                or not 1 <= receipt["generated_token_count"] <= resolved_budget
-                or type(receipt["terminal_token_id"]) is not int
-                or receipt["terminal_token_id"] < 0
-                or receipt["eos_decision"] != "EOS_VERIFIED"
+                or receipt.get("raw_sha256") != saved["raw_sha256"]
+                or not (
+                    _valid_token_receipt(receipt, resolved_budget)
+                    or _merged_token_receipt_valid(receipt, stage, result, resolved_budget)
+                )
             ):
                 raise ChapterStop("real chapter model token/EOS receipt invalid")
         elif receipt is not None:
@@ -1419,6 +1464,119 @@ def _verified_text_artifact(
         ) from None
 
 
+def _complete_reconcile_chunks(
+    groups: list[dict[str, Any]],
+    argument: str,
+    source_text: dict[str, str],
+    beat_contract: object,
+    request: dict[str, object],
+    completion: Callable[[dict[str, object]], str | scripting.PinnedQwenRawReceipt],
+    token_count: Callable[[list[dict[str, str]]], int | dict[str, object]],
+    producer: dict[str, object],
+    *,
+    real_qwen: bool,
+    verify_owner: Callable[[], None],
+) -> tuple[str, list[dict[str, object]], int]:
+    size = chapter_hybrid.RECONCILE_CHUNK_SIZE
+    budget = cast(int, request["max_new_tokens"])
+    merged: list[dict[str, Any]] = []
+    receipts: list[dict[str, object]] = []
+    model_calls = 0
+    for offset in range(0, len(groups), size):
+        chunk = groups[offset : offset + size]
+        ids = [group["beat_id"] for group in chunk]
+        payload: dict[str, object] = {
+            "argument": argument,
+            "host_beats": [
+                {
+                    **group,
+                    "source_units": {sid: source_text[sid] for sid in group["unit_ids"]},
+                }
+                for group in chunk
+            ],
+            "response_contract": {"beats": beat_contract},
+        }
+        for attempt in range(1, chapter_hybrid.RECONCILE_CHUNK_ATTEMPTS + 1):
+            chunk_request, _, _ = chapter_hybrid.request(
+                "reconcile",
+                payload,
+                output_tokens=budget,
+                token_count=token_count,
+                producer_identity=producer,
+                seed=(
+                    chapter_hybrid.FIRST_ATTEMPT_SEED
+                    if attempt == 1
+                    else chapter_hybrid.RETRY_ATTEMPT_SEED
+                ),
+            )
+            verify_owner()
+            model_calls += 1
+            response = completion(chunk_request)
+            receipt = None
+            if real_qwen:
+                if not isinstance(response, scripting.PinnedQwenRawReceipt):
+                    raise ChapterStop("actual chapter chunk token/EOS receipt unavailable")
+                receipt = _token_receipt(response)
+                if (
+                    not _valid_token_receipt(receipt, budget)
+                    or response.raw_sha256
+                    != hashlib.sha256(response.raw.encode("utf-8")).hexdigest()
+                ):
+                    raise ChapterStop("actual chapter chunk token/EOS receipt invalid")
+                response = response.raw
+            missing = list(ids)
+            extras = 0
+            extra_ids: set[str] = set()
+            try:
+                if not isinstance(response, str) or len(response.encode("utf-8")) > MAX_RAW_BYTES:
+                    raise chapter_hybrid.HybridStop("chapter chunk output is invalid or oversized")
+                reply = chapter_hybrid._object(whole_book.load_strict_reply(response), {"beats"})
+                rows = reply["beats"]
+                if not isinstance(rows, list):
+                    raise chapter_hybrid.HybridStop("hybrid reconcile beats must be a list")
+                selected: dict[str, dict[str, Any]] = {}
+                for row in rows:
+                    sid = row.get("beat_id") if isinstance(row, dict) else None
+                    if isinstance(sid, str) and sid in ids:
+                        selected.setdefault(sid, row)
+                    else:
+                        extras += 1
+                        if (
+                            isinstance(sid, str)
+                            and re.fullmatch(r"beat-[0-9]{3}", sid)
+                            and len(extra_ids) < size
+                        ):
+                            extra_ids.add(sid)
+                missing = [sid for sid in ids if sid not in selected]
+                if missing:
+                    raise chapter_hybrid.HybridStop("hybrid reconcile chunk omitted expected beats")
+                normalized = chapter_hybrid._beat_prose([selected[sid] for sid in ids], chunk)
+                chapter_hybrid._reject_unencodable_text(normalized)
+            except (ValueError, RecursionError) as error:
+                if attempt == chapter_hybrid.RECONCILE_CHUNK_ATTEMPTS:
+                    raise chapter_hybrid.HybridStop(
+                        "hybrid reconcile chunk exhausted all attempts", expected_ids=ids
+                    ) from None
+                feedback = chapter_hybrid.retry_feedback(error) or {
+                    "message": "The reply was invalid."
+                }
+                payload["retry_feedback"] = {
+                    **feedback,
+                    "expected_ids": ids,
+                    "expected_count": len(ids),
+                    "missing_ids": missing,
+                    "extra_entries": extras,
+                    "extra_ids": sorted(extra_ids),
+                    "next_attempt": attempt + 1,
+                }
+                continue
+            merged.extend(normalized)
+            if receipt is not None:
+                receipts.append({"attempts": attempt, "token_receipt": receipt})
+            break
+    return chapter_hybrid._json({"argument": argument, "beats": merged}), receipts, model_calls
+
+
 def _stage(
     root: Path,
     stage: str,
@@ -1435,6 +1593,10 @@ def _stage(
     configured_stage_limits: dict[str, object] | None = None,
     tokenizer_context: tuple[Any, int] | None = None,
     retry_builder: Callable[[dict[str, object]], tuple[dict[str, object], str]] | None = None,
+    merged_completion: Callable[
+        [dict[str, object], bool, Callable[[], None]], tuple[str, list[dict[str, object]], int]
+    ]
+    | None = None,
 ) -> tuple[dict[str, Any], str, str, int]:
     """Reserve each irreversible provider attempt before calling any producer."""
     plan.validate()
@@ -1609,10 +1771,26 @@ def _stage(
             }
         marker = directory / f"started-{index}.json"
         owner = _claim(root, marker, stage_key, index)
+        # The merged refresh keeps one artifact attempt and one raw response.
+        # Its completion accounts for the bounded model calls inside that reservation.
+        chunk_receipts: list[dict[str, object]] = []
+        model_calls = index
         try:
-            response = evaluation._capture_private_generator(
-                root, directory, functools.partial(completion, attempt_request)
-            )
+            if merged_completion is None:
+                response = evaluation._capture_private_generator(
+                    root, directory, functools.partial(completion, attempt_request)
+                )
+            else:
+                response, chunk_receipts, model_calls = evaluation._capture_private_generator(
+                    root,
+                    directory,
+                    functools.partial(
+                        merged_completion,
+                        attempt_request,
+                        real_qwen,
+                        functools.partial(_verified_owner, root, marker, stage_key, index, owner),
+                    ),
+                )
         except scripting.IncompleteConstrainedResponse as exc:
             if isinstance(exc.raw, str) and len(exc.raw.encode("utf-8")) <= MAX_RAW_BYTES:
                 evaluation._store(
@@ -1637,7 +1815,7 @@ def _stage(
             )
             _verified_owner(root, marker, stage_key, index, owner)
             raise ChapterStop("chapter generation ended without EOS; no retry") from None
-        except Exception:
+        except Exception as error:
             evaluation._store(
                 root,
                 directory / f"failed-{index}.json",
@@ -1649,16 +1827,18 @@ def _stage(
                 },
             )
             _verified_owner(root, marker, stage_key, index, owner)
+            if merged_completion is not None and isinstance(error, chapter_hybrid.HybridStop):
+                raise
             raise ChapterStop("private chapter producer failed; no automatic retry") from None
         token_receipt: dict[str, object] | None = None
         if real_qwen and isinstance(response, scripting.PinnedQwenRawReceipt):
-            token_receipt = {
-                "raw_sha256": response.raw_sha256,
-                "generated_token_count": response.generated_token_count,
-                "terminal_token_id": response.terminal_token_id,
-                "eos_decision": response.eos_decision,
-            }
+            token_receipt = _token_receipt(response)
             response = response.raw
+        elif real_qwen and merged_completion is not None and isinstance(response, str):
+            token_receipt = {
+                "raw_sha256": hashlib.sha256(response.encode("utf-8")).hexdigest(),
+                "chunks": chunk_receipts,
+            }
         if not isinstance(response, str) or len(response.encode("utf-8")) > MAX_RAW_BYTES:
             evaluation._store(
                 root,
@@ -1688,13 +1868,12 @@ def _stage(
         if real_qwen and (
             not isinstance(token_receipt, dict)
             or token_receipt["raw_sha256"] != hashlib.sha256(response.encode("utf-8")).hexdigest()
-            or type(token_receipt["generated_token_count"]) is not int
-            or not 1
-            <= token_receipt["generated_token_count"]
-            <= cast(int, attempt_request["max_new_tokens"])
-            or type(token_receipt["terminal_token_id"]) is not int
-            or token_receipt["terminal_token_id"] < 0
-            or token_receipt["eos_decision"] != "EOS_VERIFIED"
+            or (
+                merged_completion is None
+                and not _valid_token_receipt(
+                    token_receipt, cast(int, attempt_request["max_new_tokens"])
+                )
+            )
         ):
             evaluation._store(
                 root,
@@ -1709,6 +1888,17 @@ def _stage(
             raise ChapterStop("actual chapter generation token/EOS receipt unavailable")
         try:
             result = validate(whole_book.load_strict_reply(response))
+            if (
+                real_qwen
+                and merged_completion is not None
+                and (
+                    token_receipt is None
+                    or not _merged_token_receipt_valid(
+                        token_receipt, stage, result, cast(int, attempt_request["max_new_tokens"])
+                    )
+                )
+            ):
+                raise ChapterStop("merged chapter generation token/EOS receipts unavailable")
         except (ValueError, TypeError, KeyError, RecursionError) as error:
             evaluation._store(
                 root,
@@ -1728,7 +1918,7 @@ def _stage(
                 },
             )
             _verified_owner(root, marker, stage_key, index, owner)
-            if index == plan.max_attempts_per_stage:
+            if merged_completion is not None or index == plan.max_attempts_per_stage:
                 raise ChapterStop("chapter stage exhausted all recorded attempts") from None
             previous_owner = owner
             if retry_builder is not None:
@@ -1788,7 +1978,7 @@ def _stage(
             plan.max_new_tokens,
             retry_builder=retry_builder,
         )
-        return verified, verified_key, provenance, index
+        return verified, verified_key, provenance, model_calls
     raise ChapterStop("chapter stage exhausted bounded attempts")
 
 
@@ -2654,6 +2844,10 @@ def _evaluate_hybrid_chapter(
         completion: Callable[[dict[str, object]], str | scripting.PinnedQwenRawReceipt] | None,
         *,
         replay_only: bool = False,
+        merged_completion: Callable[
+            [dict[str, object], bool, Callable[[], None]], tuple[str, list[dict[str, object]], int]
+        ]
+        | None = None,
     ) -> tuple[dict[str, Any], str, str, int]:
         config_name = {
             "audit": "audits",
@@ -2735,6 +2929,7 @@ def _evaluate_hybrid_chapter(
             configured_stage_limits=local_limits,
             tokenizer_context=retained_context,
             retry_builder=retry_builder,
+            merged_completion=merged_completion,
         )
         if configured is not None:
             if result[3] or configured_results.get(config_name) == "RAN":
@@ -2912,6 +3107,8 @@ def _evaluate_hybrid_chapter(
     beat_limit = stage_plan("reconcile").max_beats
 
     def validated_brief(raw: object) -> dict[str, Any]:
+        if constrain_audit_json:
+            chapter_hybrid._object(raw, {"argument", "amendments", "resolutions"})
         result = chapter_hybrid.reconcile(
             raw,
             ledger,
@@ -2961,16 +3158,16 @@ def _evaluate_hybrid_chapter(
             ],
         },
     }
+    refresh_contract: dict[str, object] = {}
     if constrain_audit_json:
-        reconcile_payload["host_beats"] = chapter_hybrid.constrained_beat_plan(
-            ledger, audits, beat_limit
-        )
-        for field in ("spans", "essential"):
-            del reconcile_payload["response_contract"]["beats"][0][field]
         contract = reconcile_payload["response_contract"]
         contract["argument"] = f"<{contract['argument']}>"
+        beat_contract = contract.pop("beats")
+        for field in ("spans", "essential"):
+            del beat_contract[0][field]
         for field in ("meaning", "qualification", "causal_link"):
-            contract["beats"][0][field] = f"<{contract['beats'][0][field]}>"
+            beat_contract[0][field] = f"<{beat_contract[0][field]}>"
+        refresh_contract = {"argument": contract["argument"], "beats": beat_contract}
     brief, brief_key, brief_origin, brief_attempts = stage(
         "hybrid_reconcile",
         "reconcile",
@@ -2989,12 +3186,26 @@ def _evaluate_hybrid_chapter(
             "host_beats": brief["revised_host_beats"],
             "accepted_amendments": proposal["amendments"],
             "reconciliation_proposal_identity": proposal_key,
-            "response_contract": {
-                key: value
-                for key, value in reconcile_payload["response_contract"].items()
-                if key in ("argument", "beats")
-            },
+            "response_contract": refresh_contract,
         }
+        if reconcile_completion is None:
+            raise ChapterHostBlocked("chapter reconciliation completion unavailable")
+        complete_chunks = functools.partial(
+            _complete_reconcile_chunks,
+            brief["revised_host_beats"],
+            proposal["argument"],
+            {entry["id"]: entry["text"] for entry in ledger_entries},
+            refresh_contract["beats"],
+            completion=reconcile_completion,
+            token_count=tokens,
+            producer=producer,
+        )
+
+        def merged_completion(
+            request: dict[str, object], real_qwen: bool, verify_owner: Callable[[], None]
+        ) -> tuple[str, list[dict[str, object]], int]:
+            return complete_chunks(request, real_qwen=real_qwen, verify_owner=verify_owner)
+
         brief, brief_key, brief_origin, refresh_attempts = stage(
             "hybrid_reconcile",
             "reconcile",
@@ -3010,6 +3221,7 @@ def _evaluate_hybrid_chapter(
             ),
             reconcile_completion,
             replay_only=replay,
+            merged_completion=merged_completion,
         )
         brief_attempts += refresh_attempts
         summary["reconciliation_proposal_identity"] = proposal_key

@@ -27,6 +27,8 @@ MAX_SOURCE_BYTES = 512_000
 MAX_AUDITS = 24
 MAX_CORE_UNITS = 8
 MAX_BEATS = 128
+RECONCILE_CHUNK_SIZE = 3
+RECONCILE_CHUNK_ATTEMPTS = 3
 CONSTRAINED_REASONS = (
     "This supports the main argument.",
     "This adds an important qualification.",
@@ -87,9 +89,11 @@ class HybridStop(ValueError):
         *,
         diagnostics: list[dict[str, object]] | None = None,
         kept_links: list[dict[str, object]] | None = None,
+        expected_ids: list[str] | None = None,
     ):
         super().__init__(message)
         self.diagnostics = diagnostics or []
+        self.expected_ids = expected_ids
         # Argument links that passed the source check, as bare id and role (no quote),
         # so a retry can keep them. Computed from the rejected response only.
         self.kept_links = kept_links or []
@@ -419,31 +423,29 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
                 "again. Use only row IDs from the local audits. "
             )
             feedback = None
-        guidance += (
-            (
+        groups = data.get("host_beats")
+        if isinstance(groups, list):
+            ids = [group["beat_id"] for group in groups]
+            guidance += (
+                f"Write exactly {len(ids)} beat prose entries. Expected beat_ids in order: "
+                f"{_json(ids)}. "
+                "Use each beat's source units to write meaning, preserve author qualifications, "
+                "and connect the beat to the argument. A loop ending should return to the "
+                "opening idea. Keep each field to a short sentence. "
+                "The host owns beat membership, span roles, and essential flags."
+            )
+        else:
+            guidance += (
+                "Reconcile the argument using the complete original source and local audits. "
                 "The local audit decisions are final unless changed by an amendment. "
                 "Propose only amendments that change a row's decision and "
-                "give supporting evidence. Leave omitted rows omitted. They have no beat role. "
+                "give supporting evidence. Leave omitted rows omitted. "
                 "Give at most one target decision per row. "
-                "Do not list rows you leave as they are. An empty amendments list is correct when "
-                "nothing changes. Copy the audit decision into each amendment's from field. "
-                "The host uses the audit decision as the previous decision. "
+                "Do not list rows you leave as they are. "
+                "An empty amendments list is correct when nothing changes. "
+                "Copy the audit decision into each amendment's from field. "
                 "Set resolutions to [] unless the audits list disagreements."
             )
-            if "accepted_amendments" not in data
-            else (
-                "The host has applied the accepted amendments. Write the final argument and "
-                "beat prose for this revised grouping."
-            )
-        )
-        guidance += (
-            "Write one prose entry for each host_beats entry, in the same order, keyed by "
-            "beat_id. Use its listed units to write meaning, preserve author qualifications, "
-            "and explain how the beat connects to the neighboring argument. "
-            "Use existing source qualifications or describe their scope. A loop ending "
-            "should return to the opening idea. Keep each field to a short sentence. "
-            "The host owns beat membership, span roles, and essential flags."
-        )
     if stage == "argument" and "batch_points" in data:
         guidance += (
             " original_source here is a selection of units picked from the whole chapter, "
@@ -461,6 +463,8 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
             "\nYour previous answer was rejected (ALL_TEXT_OMITTED). Write the whole answer "
             "again and keep or compress rows that carry the chapter's argument."
         )
+    elif constrained_reconcile and isinstance(feedback, dict) and "expected_ids" in feedback:
+        guidance += f"\nPrevious reply was rejected: {_json(feedback)}. Rewrite the full answer."
     elif feedback is not None:
         kept = feedback.get("kept_links") if isinstance(feedback, dict) else None
         shown: object = feedback
@@ -542,6 +546,13 @@ def retry_feedback(error: BaseException) -> dict[str, object] | None:
         return None
     if str(error) == _ALL_TEXT_OMITTED:
         return {"reason": _ALL_TEXT_OMITTED}
+    if error.expected_ids is not None:
+        return {
+            "reason": "STRUCTURE_INVALID",
+            "message": str(error),
+            "expected_ids": error.expected_ids,
+            "expected_count": len(error.expected_ids),
+        }
     diagnostics = error.diagnostics
     if not isinstance(diagnostics, list) or not diagnostics:
         # Validator messages are fixed, code-authored strings, never model text.
@@ -1591,9 +1602,14 @@ def constrained_beat_plan(
 
 
 def _beat_prose(raw: object, groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    prose = _list(raw, len(groups))
-    if len(prose) != len(groups):
-        raise HybridStop("hybrid reconcile must describe exactly the host beats")
+    if not isinstance(raw, list):
+        raise HybridStop("hybrid response exceeds bounded list contract")
+    if len(raw) != len(groups):
+        raise HybridStop(
+            "hybrid reconcile must describe exactly the host beats",
+            expected_ids=[group["beat_id"] for group in groups],
+        )
+    prose = raw
     for value, group in zip(prose, groups, strict=True):
         beat = _object(value, {"beat_id", "meaning", "qualification", "causal_link"})
         if beat["beat_id"] != group["beat_id"]:
@@ -1689,7 +1705,10 @@ def reconcile(
         disputes.update(disagreement["id"] for disagreement in checked["disagreements"])
     if set(original) != set(source):
         raise HybridStop("hybrid original source decisions incomplete")
-    data = _object(raw, {"argument", "amendments", "resolutions", "beats"})
+    fields = {"argument", "amendments", "resolutions"}
+    # Historical proposal and single-stage receipts carried the initial beat prose.
+    legacy_prose = not constrained_reconcile or (isinstance(raw, dict) and "beats" in raw)
+    data = _object(raw, fields | {"beats"} if legacy_prose else fields)
     _text(data["argument"], 3500)
     if _is_placeholder(data["argument"]):
         raise HybridStop("hybrid response repeated a contract placeholder")
@@ -1776,20 +1795,23 @@ def reconcile(
     beat_links: dict[str, list[str]] = {sid: [] for sid in source}
     narrative: dict[str, bool] = {}
     if constrained_reconcile:
-        initial_groups, initial_fallback = _build_beats(entries, original, beat_limit)
-        prose = _beat_prose(data["beats"], initial_groups)
-        groups, grouping_fallback = (
-            _build_beats(entries, decisions, beat_limit)
-            if normalized
-            else (initial_groups, initial_fallback)
-        )
-        if groups != initial_groups:
-            if defer_regrouped_prose:
+        groups, grouping_fallback = _build_beats(entries, decisions, beat_limit)
+        if not legacy_prose and revised_prose is None and proposal_identity is None:
+            return {"proposal": data, "revised_host_beats": groups}
+        needs_refresh = True
+        if legacy_prose:
+            initial_groups, _ = _build_beats(entries, original, beat_limit)
+            prose = _beat_prose(data["beats"], initial_groups)
+            needs_refresh = groups != initial_groups
+            if needs_refresh and defer_regrouped_prose:
                 return {"proposal": data, "revised_host_beats": groups}
+        if needs_refresh:
             revised = _object(revised_prose, {"argument", "beats"})
             _reject_unencodable_text(revised)
             if _is_placeholder(_text(revised["argument"], 3500)):
                 raise HybridStop("hybrid response repeated a contract placeholder")
+            if not legacy_prose and revised["argument"] != data["argument"]:
+                raise HybridStop("hybrid refreshed argument differs from the proposal")
             prose = _beat_prose(revised["beats"], groups)
             data = {**data, **revised}
         beats = _materialize_beats(groups, prose, source, original, decisions)

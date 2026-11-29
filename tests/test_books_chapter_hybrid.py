@@ -1498,7 +1498,7 @@ def test_constrained_audit_receipt_replays_only_under_matching_switch(
         context = hybrid.input_payload(request["messages"])
         reply = json.loads(_injected_hybrid_response("reconcile", request))
         reconcile_calls(context)
-        if with_amendment and "host_beats" in context and "accepted_amendments" not in context:
+        if with_amendment and model_profile.active().constrain_audit_json and "amendments" in reply:
             reply["amendments"] = [
                 {
                     "id": "s0002",
@@ -1529,11 +1529,11 @@ def test_constrained_audit_receipt_replays_only_under_matching_switch(
     enabled = replace(model_profile.active(), constrain_audit_json=True)
     monkeypatch.setitem(model_profile._PROFILES, enabled.name, enabled)
     constrained_run = chapter.evaluate_hybrid_chapter(runner, selected, section, **args)
-    assert reconcile_calls.call_count == (2 if with_amendment else 1)
-    assert ("reconciliation_proposal_identity" in constrained_run) is with_amendment
+    assert reconcile_calls.call_count >= 2
+    assert constrained_run["brief_attempts"] == reconcile_calls.call_count
+    assert "reconciliation_proposal_identity" in constrained_run
     if with_amendment:
         refresh = reconcile_calls.call_args.args[0]
-        assert refresh["accepted_amendments"][0]["id"] == "s0002"
         assert all("s0002" not in group["unit_ids"] for group in refresh["host_beats"])
     reconcile_calls.reset_mock()
     constrained_paths = set(audit_root.glob("*/validated.json")) - baseline_paths
@@ -1561,6 +1561,136 @@ def test_constrained_audit_receipt_replays_only_under_matching_switch(
     assert {path: path.read_bytes() for path in baseline_paths} == baseline_bytes
     completions.assert_not_called()
     reconcile_calls.assert_not_called()
+
+
+@pytest.mark.parametrize("scenario", ["clean", "normalize_and_retry", "invalid_field", "exhaust"])
+def test_constrained_reconcile_refreshes_fourteen_beats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    runner, selected, section = _selected_hybrid_source(tmp_path, paragraphs=315)
+    proposal_calls = Mock()
+    chunk_calls: list[list[str]] = []
+    expected = [f"beat-{index:03d}" for index in range(1, 15)]
+
+    def audit_completion(request: dict[str, object]) -> str:
+        reply = json.loads(_injected_hybrid_response("audit", request))
+        for row in reply["decisions"]:
+            if row["decision"] == "omit":
+                row["reason"] = hybrid.GAP_REASON
+            else:
+                row["reason"] = hybrid.CONSTRAINED_REASONS[0]
+                row["beat_role"] = "setup"
+                row["evidence"] = [{"id": row["id"], "role": "ASSERTION"}]
+        return json.dumps(reply)
+
+    def reconcile_completion(request: dict[str, Any]) -> str:
+        messages = request["messages"]
+        payload = hybrid.input_payload(messages)
+        reply = json.loads(_injected_hybrid_response("reconcile", request))
+        if "host_beats" not in payload:
+            proposal_calls()
+            assert "exactly: amendments, argument, resolutions." in messages[-1]["content"]
+            assert set(reply) == {"argument", "amendments", "resolutions"}
+            assert reply["amendments"] == []
+            return json.dumps(reply)
+        ids = [group["beat_id"] for group in payload["host_beats"]]
+        chunk_calls.append(ids)
+        prompt = messages[-1]["content"]
+        if len(ids) == 14:
+            # The observed 4B failure shape had valid keys and eleven entries.
+            full_reply = _prose(payload["host_beats"][:11])
+            if "local_audits" in payload:
+                full_reply.update(amendments=[], resolutions=[])
+            return json.dumps(full_reply)
+        assert set(payload) == {"argument", "host_beats"}
+        assert len(ids) <= 3
+        assert f"Write exactly {len(ids)} beat prose entries" in prompt
+        assert f"Expected beat_ids in order: {hybrid._json(ids)}" in prompt
+        occurrence = chunk_calls.count(ids)
+        if ids[0] == expected[0] and scenario == "invalid_field":
+            if occurrence == 1:
+                reply["beats"][0]["meaning"] = ""
+            else:
+                assert '"missing_ids":[]' in prompt
+                assert "missing or oversized editorial text" in prompt
+        if ids[0] == expected[0] and scenario in {"normalize_and_retry", "exhaust"}:
+            rows = reply["beats"]
+            if occurrence > 1:
+                assert f'"expected_ids":{hybrid._json(ids)}' in prompt
+                assert f'"expected_count":{len(ids)}' in prompt
+                assert f'"missing_ids":["{ids[0]}"]' in prompt
+                assert '"extra_entries":1' in prompt
+                assert '"extra_ids":["beat-099"]' in prompt
+                assert f'"next_attempt":{occurrence}' in prompt
+            if occurrence == 1 or scenario == "exhaust":
+                reply["beats"] = [*rows[1:], {"beat_id": "beat-099"}]
+            else:
+                reply["beats"] = [
+                    *reversed(rows),
+                    {**rows[0], "meaning": "This later duplicate must be ignored."},
+                    {"beat_id": "beat-099"},
+                ]
+        return json.dumps(reply)
+
+    args = {
+        "plan": chapter.ChapterPlan(brief_cpu=True),
+        "argument_completion": lambda req: _injected_hybrid_response("argument", req),
+        "audit_completion": audit_completion,
+        "reconcile_completion": reconcile_completion,
+        "token_counter": lambda _messages: 1000,
+    }
+    enabled = replace(model_profile.active(), constrain_audit_json=True)
+    monkeypatch.setitem(model_profile._PROFILES, enabled.name, enabled)
+    if scenario == "exhaust":
+        with pytest.raises(hybrid.HybridStop, match="chunk exhausted") as caught:
+            chapter.evaluate_hybrid_chapter(runner, selected, section, **args)
+        assert chunk_calls == [expected[:3]] * 3
+        assert hybrid.retry_feedback(caught.value)["expected_ids"] == expected[:3]
+        reconcile_root = runner.root / "book-candidates" / "hybrid_reconcile"
+        assert len(list(reconcile_root.glob("*/validated.json"))) == 1
+        assert len(list(reconcile_root.glob("*/raw-*.json"))) == 1
+        return
+
+    summary = chapter.evaluate_hybrid_chapter(runner, selected, section, **args)
+    proposal_calls.assert_called_once()
+    chunks = [expected[i : i + 3] for i in range(0, len(expected), 3)]
+    retried = scenario in {"normalize_and_retry", "invalid_field"}
+    assert chunk_calls == ([chunks[0]] if retried else []) + chunks
+    assert summary["brief_attempts"] == 1 + len(chunk_calls)
+    directory = next(
+        result.parent
+        for result in (runner.root / "book-candidates" / "hybrid_reconcile").glob(
+            "*/validated.json"
+        )
+        if json.loads(result.read_bytes())["artifact_identity"] == summary["brief_identity"]
+    )
+    raw = json.loads(json.loads((directory / "raw-1.json").read_bytes())["raw"])
+    assert [row["beat_id"] for row in raw["beats"]] == expected
+    assert "later duplicate" not in json.dumps(raw)
+    with pytest.raises(hybrid.HybridStop, match="exactly the host beats") as wrong_count:
+        hybrid._beat_prose(raw["beats"][:11], [{"beat_id": sid} for sid in expected])
+    assert hybrid.retry_feedback(wrong_count.value) == {
+        "reason": "STRUCTURE_INVALID",
+        "message": "hybrid reconcile must describe exactly the host beats",
+        "expected_count": 14,
+        "expected_ids": expected,
+    }
+    no_model = Mock(side_effect=AssertionError("stored merged raw must replay without inference"))
+    replay = chapter.evaluate_hybrid_chapter(
+        runner,
+        selected,
+        section,
+        expected_brief_identity=summary["brief_identity"],
+        **{
+            **args,
+            "argument_completion": no_model,
+            "audit_completion": no_model,
+            "reconcile_completion": no_model,
+        },
+    )
+    assert replay["brief_attempts"] == 0
+    assert replay["brief_identity"] == summary["brief_identity"]
+    no_model.assert_not_called()
 
 
 @pytest.mark.parametrize("script_only,configured", [(False, False), (True, False), (True, True)])
@@ -2158,6 +2288,32 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
 
         return call
 
+    def synthetic_token_producer(request: dict[str, object]) -> scripting.PinnedQwenRawReceipt:
+        messages = request["messages"]
+        stage = messages[0]["content"].split("This request is for the ")[1].split(" step.")[0]
+        raw = fake(stage)(request) if stage in calls else _hybrid_creative_output(stage, request)
+        return scripting.PinnedQwenRawReceipt(
+            raw, hashlib.sha256(raw.encode("utf-8")).hexdigest(), 50, 7, "EOS_VERIFIED"
+        )
+
+    if constrained_json:
+        monkeypatch.setattr(scripting, "_local_chapter_completion", synthetic_token_producer)
+        monkeypatch.setattr(
+            scripting, "_ORIGINAL_LOCAL_CHAPTER_COMPLETION", synthetic_token_producer
+        )
+        monkeypatch.setattr(scripting, "_public_book_context", lambda **_: (None, 10000))
+        monkeypatch.setattr(scripting, "_chapter_context_tokens", lambda *_a, **_kw: 1000)
+        monkeypatch.setattr(
+            scripting,
+            "_chapter_prompt_encoding",
+            lambda *_a, **_kw: {
+                "token_ids": [1, 2, 3],
+                "tokenizer_config_sha256": "a" * 64,
+                "chat_template_sha256": "b" * 64,
+                "tokenizer_json_sha256": constrained.PINNED_TOKENIZER_SHA256,
+            },
+        )
+
     def injected(*args: object, **kwargs: object) -> dict[str, object]:
         kwargs.update(
             argument_completion=fake("argument"),
@@ -2169,6 +2325,9 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
             narration_producer=_hybrid_wav,
             token_counter=lambda _messages: 1000,
         )
+        if constrained_json:
+            for name in ("argument", "audit", "reconcile", "adaptation", "script", "direction"):
+                kwargs[f"{name}_completion"] = synthetic_token_producer
         outcome = evaluate(*args, **kwargs)
         if kwargs.get("review_file") is not None:
             assert outcome["status"] == "TEST_DOUBLE_HYBRID_CHAPTER_TEXT_READY_UNREVIEWED"
@@ -2211,6 +2370,19 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
             and row["relative_path"].endswith("/validated.json")
         ]
         assert len(reconcile_artifacts) == (2 if constrained_json else 1)
+        if constrained_json:
+            final_identity = inventory["verified_artifact_identities"]["brief_identity"]
+            stage_records = [
+                json.loads((runner.root / row["relative_path"]).read_bytes())
+                for row in reconcile_artifacts
+            ]
+            final = next(row for row in stage_records if row["artifact_identity"] == final_identity)
+            assert final["provenance"] == "ACTUAL_CPU_QWEN"
+            assert final["token_receipt"]["raw_sha256"] == final["raw_sha256"]
+            (chunk,) = final["token_receipt"]["chunks"]
+            assert chunk["attempts"] == 1
+            assert chunk["token_receipt"]["raw_sha256"] != final["raw_sha256"]
+
     frozen = dict(calls)
     awaiting_review = _call(runner, manifest, "hybrid-resume")
     assert all(
@@ -2404,6 +2576,28 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
         ).hexdigest()
         changed["private-recovery-manifest.json"] = evaluation._json_bytes(listing)
         return changed
+
+    if constrained_json:
+        changed = dict(original_members)
+        identity = original_listing["chapters"][0]["verified_artifact_identities"]["brief_identity"]
+        validated_path = next(
+            path
+            for path, content in original_members.items()
+            if "/hybrid_reconcile/" in path
+            and path.endswith("/validated.json")
+            and json.loads(content)["artifact_identity"] == identity
+        )
+        raw_path = validated_path.replace("/validated.json", "/raw-1.json")
+        raw_envelope = json.loads(changed[raw_path])
+        raw_envelope["raw"] = raw_envelope["raw"].replace("faithful paraphrase", "altered prose")
+        changed[raw_path] = evaluation._json_bytes(raw_envelope)
+        exit_code, rejected = owner_accepts(fully_rebind_metadata(changed))
+        assert exit_code == 0 and rejected is not None
+        assert rejected["output_scope"] == "PARTIAL"
+        assert rejected["chapters"] == {
+            "1": "INCOMPLETE",
+            "7": "READY_OUTPUTS_VERIFIED",
+        }
 
     missing = dict(original_members)
     missing.pop("book-candidates/private-host/chapter-1-brief-record.json")
