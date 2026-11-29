@@ -47,6 +47,20 @@ MAX_BATCH_POINTS = 8
 MAX_BATCH_POINT_CHARS = 12_000
 MAX_SPANS_PER_BEAT = 24
 CONSTRAINED_BEAT_SIZE = 8
+MIN_WEIGHTED_BEAT_SIZE = 4
+MAX_LABEL_CHARS = 2
+MAX_CAPS_HEADING_WORDS = 20
+MAX_TITLE_HEADING_CHARS = 60
+MAX_TITLE_HEADING_WORDS = 8
+HEADING_CASE_SHARE = 0.70
+MAX_FRAGMENT_CHARS = 20
+MAX_FRAGMENT_WORDS = 2
+_HOST_OMIT_PREFIX = "host: non-narratable "
+_CAPTION_START = re.compile(
+    r"^(?:(?:figure|fig\.|table|chart|exhibit|plate|diagram)\s*\d+"
+    r"|(?:source|sources|credit|credits)\s*[:.])",
+    re.IGNORECASE,
+)
 NARRATIVE_FLAGS = frozenset(
     {
         "hook_present",
@@ -429,6 +443,10 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
             guidance += (
                 f"Write exactly {len(ids)} beat prose entries. Expected beat_ids in order: "
                 f"{_json(ids)}. "
+                "The narrator of the source is the author. Write 'the author', never "
+                "'the host' or 'the speaker' unless the source text itself names such a person. "
+                "The meaning, qualification, and causal_link of each beat must all describe "
+                "the same listed source units. Do not mix in another beat's content. "
                 "Use each beat's source units to write meaning, preserve author qualifications, "
                 "and connect the beat to the argument. A loop ending should return to the "
                 "opening idea. Keep each field to a short sentence. "
@@ -437,7 +455,8 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
         else:
             guidance += (
                 "Reconcile the argument using the complete original source and local audits. "
-                "The local audit decisions are final unless changed by an amendment. "
+                "The local audit decisions are final unless changed by an amendment or "
+                "overridden by the host for non-narratable units. "
                 "Propose only amendments that change a row's decision and "
                 "give supporting evidence. Leave omitted rows omitted. "
                 "Give at most one target decision per row. "
@@ -1525,34 +1544,81 @@ def _beat_slices(
     return slices
 
 
+def _is_fragment(text: str) -> bool:
+    text = text.strip()
+    return (
+        len(text) <= MAX_FRAGMENT_CHARS
+        and len(text.split()) <= MAX_FRAGMENT_WORDS
+        and text.endswith(".")
+    )
+
+
+def _merge_tiny_beats(slices: list[tuple[int, int, str]]) -> None:
+    """Repair undersized beats in weight coordinates, preferring the earlier tie."""
+    index = 0
+    while index < len(slices) and len(slices) > 1:
+        start, end, _ = slices[index]
+        if end - start >= MIN_WEIGHTED_BEAT_SIZE:
+            index += 1
+            continue
+        left = index
+        if index > 0 and (
+            index + 1 == len(slices) or start - slices[index - 1][0] <= slices[index + 1][1] - end
+        ):
+            left -= 1
+        first, _, boundary = slices[left]
+        _, last, _ = slices[left + 1]
+        slices[left : left + 2] = _beat_slices(first, last - first, boundary)
+        index = left
+
+
 def _build_beats(
     entries: list[dict[str, Any]], decisions: dict[str, dict[str, Any]], max_beats: int
 ) -> tuple[list[dict[str, Any]], bool]:
     """Group retained units in source order using smoothed narrative classes."""
     if max_beats < 2:
         raise HybridStop("hybrid planned beat capacity requires at least two beats")
-    retained = [entry["id"] for entry in entries if decisions[entry["id"]]["decision"] != "omit"]
-    if not 2 <= len(retained) <= CONSTRAINED_BEAT_SIZE * max_beats:
+    retained = [entry for entry in entries if decisions[entry["id"]]["decision"] != "omit"]
+    unit_ids = [entry["id"] for entry in retained]
+    weight_starts: list[int] = []
+    previous_fragment = False
+    previous_order = 0
+    for index, entry in enumerate(retained):
+        fragment = _is_fragment(entry["text"])
+        if not (fragment and previous_fragment and entry["order"] == previous_order + 1):
+            weight_starts.append(index)
+        previous_fragment = fragment
+        previous_order = entry["order"]
+    weight = len(weight_starts)
+    if len(retained) < 2 or weight > CONSTRAINED_BEAT_SIZE * max_beats:
         raise HybridStop("hybrid retained unit count falls outside the planned beat capacity")
+    weight_starts.append(len(retained))
 
-    raw_roles = [decisions[sid]["beat_role"] for sid in retained]
+    raw_roles = [decisions[sid]["beat_role"] for sid in unit_ids]
     raw_classes = [BEAT_ROLES[role][0] for role in raw_roles]
     smoothed = _smooth_beat_classes(raw_classes)
+    weighted_classes = [smoothed[start] for start in weight_starts[:-1]]
     slices = []
     start = 0
-    for _, run in groupby(smoothed):
+    for _, run in groupby(weighted_classes):
         length = len(list(run))
         slices.extend(_beat_slices(start, length, "role" if start else "start"))
         start += length
 
+    _merge_tiny_beats(slices)
     fallback = not 2 <= len(slices) <= max_beats
-    if fallback:
-        slices = _beat_slices(0, len(retained), "start", minimum=2)
+    if weight == 1:
+        # An all-fragment chapter needs one split to retain two nonempty beats.
+        unit_slices = _beat_slices(0, 2, "start", minimum=2)
+        weight_starts = [0, (len(retained) + 1) // 2, len(retained)]
+    else:
+        unit_slices = _beat_slices(0, weight, "start", minimum=2) if fallback else slices
 
     groups: list[dict[str, Any]] = []
-    for index, (start, end, boundary) in enumerate(slices):
+    for index, (first, last, boundary) in enumerate(unit_slices):
+        start, end = weight_starts[first], weight_starts[last]
         roles = raw_roles[start:end]
-        final = index == len(slices) - 1
+        final = index == len(unit_slices) - 1
         if index == 0 and roles[0] == "hook":
             narrative_role = "hook"
         elif final and "payoff" in roles:
@@ -1567,7 +1633,7 @@ def _build_beats(
             {
                 "beat_id": f"beat-{index + 1:03d}",
                 "role": narrative_role,
-                "unit_ids": retained[start:end],
+                "unit_ids": unit_ids[start:end],
                 "loop_ending": final and "loop" in roles,
                 "boundary": boundary,
             }
@@ -1579,7 +1645,7 @@ def beat_grouping_report(
     entries: list[dict[str, Any]], decisions: dict[str, dict[str, Any]], max_beats: int
 ) -> dict[str, int | bool]:
     """Summarize the final host grouping without modifying the audit decisions."""
-    groups, fallback = _build_beats(entries, decisions, max_beats)
+    groups, fallback = _build_beats(entries, _effective_decisions(entries, decisions), max_beats)
     return {
         "beats": len(groups),
         "opening": 1,
@@ -1593,11 +1659,74 @@ def _indexed_decisions(audits: list[dict[str, Any]]) -> dict[str, dict[str, Any]
     return {row["id"]: row for audit in audits for row in audit["decisions"]}
 
 
+def _anchor_spine(entry: dict[str, Any]) -> str:
+    anchor = entry.get("anchor")
+    return anchor.partition(":")[0] if isinstance(anchor, str) else ""
+
+
+def _non_narratable(entry: dict[str, Any], main_spine: str) -> str | None:
+    text = entry["text"].strip()
+    words = text.split()
+    letter_words = [word for word in words if any(char.isalpha() for char in word)]
+    if len(text) <= MAX_LABEL_CHARS or not letter_words:
+        return "label"
+    if _CAPTION_START.match(text):
+        return "caption"
+    if text.startswith(("*", "†", "‡")) or _anchor_spine(entry) != main_spine:
+        return "note"
+    if (
+        len(words) <= MAX_CAPS_HEADING_WORDS
+        and sum(word.isupper() for word in letter_words) / len(letter_words) >= HEADING_CASE_SHARE
+    ):
+        return "heading"
+    if (
+        len(text) <= MAX_TITLE_HEADING_CHARS
+        and len(words) <= MAX_TITLE_HEADING_WORDS
+        and text[-1] not in ".?!\"'\u201d\u2019)"
+        and sum(word[0].isupper() for word in letter_words) / len(letter_words)
+        >= HEADING_CASE_SHARE
+    ):
+        return "heading"
+    return None
+
+
+def _effective_decisions(
+    entries: list[dict[str, Any]], decisions: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """Apply host omissions while preserving the original audit receipts."""
+    if not entries:
+        return decisions
+    main_spine = Counter(map(_anchor_spine, entries)).most_common(1)[0][0]
+    excluded = {
+        entry["id"]: reason
+        for entry in entries
+        if entry["kind"] == "CANONICAL_WORK_UNIT"
+        and (reason := _non_narratable(entry, main_spine)) is not None
+    }
+    return {
+        sid: {
+            "id": sid,
+            "decision": "omit",
+            "reason": _HOST_OMIT_PREFIX + excluded[sid],
+            "evidence": [],
+        }
+        if sid in excluded
+        else {
+            **row,
+            "evidence": [link for link in row.get("evidence", []) if link["id"] not in excluded],
+        }
+        for sid, row in decisions.items()
+    }
+
+
 def constrained_beat_plan(
     ledger: dict[str, Any], audits: list[dict[str, Any]], max_beats: int
 ) -> list[dict[str, Any]]:
     """Plan reconcile input from the already validated audit receipts."""
-    groups, _ = _build_beats(validate_ledger(ledger), _indexed_decisions(audits), max_beats)
+    entries = validate_ledger(ledger)
+    groups, _ = _build_beats(
+        entries, _effective_decisions(entries, _indexed_decisions(audits)), max_beats
+    )
     return groups
 
 
@@ -1705,6 +1834,12 @@ def reconcile(
         disputes.update(disagreement["id"] for disagreement in checked["disagreements"])
     if set(original) != set(source):
         raise HybridStop("hybrid original source decisions incomplete")
+    host_omitted: set[str] = set()
+    if constrained_reconcile:
+        original = _effective_decisions(entries, original)
+        host_omitted = {
+            sid for sid, row in original.items() if row["reason"].startswith(_HOST_OMIT_PREFIX)
+        }
     fields = {"argument", "amendments", "resolutions"}
     # Historical proposal and single-stage receipts carried the initial beat prose.
     legacy_prose = not constrained_reconcile or (isinstance(raw, dict) and "beats" in raw)
@@ -1724,7 +1859,7 @@ def reconcile(
         if constrained_reconcile and isinstance(sid, str) and sid in original:
             actual = original[sid]["decision"]
             target = amendment["to"]
-            if target == actual:
+            if sid in host_omitted or target == actual:
                 continue
             if sid in edited and target == decisions[sid]["decision"]:
                 continue
@@ -1751,6 +1886,12 @@ def reconcile(
         amendment["evidence"][:] = _canonical_spans(
             amendment["evidence"], source, f"amendment:{sid}"
         )
+        if constrained_reconcile:
+            amendment["evidence"] = [
+                link for link in amendment["evidence"] if link["id"] not in host_omitted
+            ]
+            if not amendment["evidence"]:
+                raise HybridStop("hybrid amendment has no narratable supporting spans")
         decisions[sid] = {
             **decisions[sid],
             "decision": amendment["to"],
@@ -1875,7 +2016,9 @@ def reconcile(
     for sid, decision in decisions.items():
         if (decision["decision"] != "omit") != (sid in linked):
             raise HybridStop("hybrid final beat grouping contradicts complete source coverage")
-    canonical = [e for e in entries if e["kind"] == "CANONICAL_WORK_UNIT"]
+    canonical = [
+        e for e in entries if e["kind"] == "CANONICAL_WORK_UNIT" and e["id"] not in host_omitted
+    ]
     kept = sum(1 for e in canonical if decisions[e["id"]]["decision"] != "omit")
     if canonical and kept / len(canonical) < MIN_KEPT_SHARE:
         raise HybridStop("hybrid reconciliation omits nearly all source units")

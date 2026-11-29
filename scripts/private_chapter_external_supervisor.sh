@@ -1009,6 +1009,9 @@ with tarfile.open(archive_path, mode="r:") as source:
                 if constrained:
                     beat_fields |= {"narrative_role", "loop_ending"}
                     beats = brief["beats"]
+                    coverage = brief["coverage"]
+                    units = packet["units"]
+                    entries = ledger["entries"]
                     brief_digest = hashlib.sha256(
                         (json.dumps({k:v for k,v in brief.items() if k != "brief_sha256"},
                                     ensure_ascii=False,sort_keys=True,separators=(",", ":"))
@@ -1019,6 +1022,10 @@ with tarfile.open(archive_path, mode="r:") as source:
                                or packet[k] != brief[k] for k in flags)
                         or (brief["grouping_fallback"] and brief["narrative_complete"])
                         or packet.get("beats") != brief.get("beats")
+                        or len(units) != len(coverage) or len(coverage) != len(entries)
+                        or any(unit["decision"] != row or unit["id"] != entry["id"]
+                               or row["id"] != entry["id"]
+                               for unit, row, entry in zip(units, coverage, entries))
                         or any(beat.get("narrative_role") not in ("hook","setup","lesson","payoff")
                                or type(beat.get("loop_ending")) is not bool
                                for beat in beats)

@@ -558,6 +558,16 @@ def _prose(groups: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _constrained_ledger(count: int, texts: list[str] | None = None) -> dict[str, Any]:
+    units, gaps, ordered = _original(count)
+    for index, unit in enumerate(units):
+        unit["anchor"] = f"chapter:block-{index}"
+        if texts is not None:
+            unit["text"] = texts[index]
+            unit["text_sha256"] = hashlib.sha256(texts[index].encode()).hexdigest()
+    return hybrid.freeze(units, gaps, ordered, {"chapter": 1, "parent": "a" * 64})
+
+
 def _stored_audits(
     ledger: dict[str, Any],
     roles: dict[str, str],
@@ -585,7 +595,7 @@ def _stored_audits(
     "case", ["observed", "duplicate", "unknown", "no_evidence", "restore", "contradictory"]
 )
 def test_constrained_reconcile_normalizes_amendments(case: str) -> None:
-    ledger = _ledger(25)
+    ledger = _constrained_ledger(25)
     audits = _stored_audits(ledger, {}, {"s0002"})
     groups = hybrid.constrained_beat_plan(ledger, audits, 20)
     response = {**_prose(groups), "amendments": [], "resolutions": []}
@@ -635,7 +645,7 @@ def test_constrained_reconcile_normalizes_amendments(case: str) -> None:
 
 
 def test_constrained_reconcile_groups_run_16_shape_in_source_order() -> None:
-    ledger = _ledger(101)
+    ledger = _constrained_ledger(101)
     omitted = {f"s{index:04d}" for index in range(6, 96, 9)}
     compressed = {f"s{index:04d}" for index in range(20, 60) if f"s{index:04d}" not in omitted}
     compressed = set(sorted(compressed)[:16])
@@ -703,7 +713,7 @@ def test_constrained_reconcile_groups_run_16_shape_in_source_order() -> None:
 
 
 def test_constrained_scattered_roles_keep_source_order() -> None:
-    ledger = _ledger(101)
+    ledger = _constrained_ledger(101)
     shuffled = (
         ["hook"] * 6 + ["loop"] * 6 + ["payoff"] * 9 + ["setup", "example", "lesson", "turn"] * 19
     )
@@ -730,7 +740,7 @@ def test_constrained_scattered_roles_keep_source_order() -> None:
 def test_constrained_retained_unit_count_outside_capacity_raises(
     count: int, max_beats: int
 ) -> None:
-    entries = hybrid.validate_ledger(_ledger(40))
+    entries = hybrid.validate_ledger(_constrained_ledger(40))
     decisions = {
         entry["id"]: {"decision": "keep" if index < count else "omit", "beat_role": "setup"}
         for index, entry in enumerate(entries)
@@ -763,7 +773,7 @@ def test_constrained_retained_unit_count_outside_capacity_raises(
 def test_constrained_beat_grouping_normalizes_to_capacity(
     roles: list[str], max_beats: int, sizes: list[int], boundaries: list[str], fallback: bool
 ) -> None:
-    ledger = _ledger(max(3, len(roles)))
+    ledger = _constrained_ledger(max(3, len(roles)))
     omitted = {"s0003"} if len(roles) == 2 else set()
     audits = _stored_audits(
         ledger, {f"s{index:04d}": role for index, role in enumerate(roles, 1)}, omitted
@@ -844,7 +854,7 @@ def test_constrained_beat_grouping_normalizes_to_capacity(
 def test_constrained_narrative_flags_follow_chronological_roles(
     roles: list[str], group_roles: list[str], loop_in_final: bool, narrative_complete: bool
 ) -> None:
-    ledger = _ledger(len(roles))
+    ledger = _constrained_ledger(len(roles))
     audits = _stored_audits(
         ledger, {f"s{index:04d}": role for index, role in enumerate(roles, 1)}, set()
     )
@@ -883,7 +893,7 @@ def test_constrained_narrative_flags_follow_chronological_roles(
 
 @pytest.mark.parametrize("defect", ["early_loop", "loop_mismatch", "late_hook", "all_setup"])
 def test_constrained_review_rejects_rehashed_narrative_inconsistency(defect: str) -> None:
-    ledger = _ledger(16)
+    ledger = _constrained_ledger(16)
     audits = _stored_audits(ledger, {"s0001": "hook", "s0015": "payoff", "s0016": "loop"}, set())
     groups = hybrid.constrained_beat_plan(ledger, audits, 20)
     response = {**_prose(groups), "amendments": [], "resolutions": []}
@@ -914,7 +924,7 @@ def test_constrained_review_rejects_rehashed_narrative_inconsistency(defect: str
 def test_constrained_materialized_span_prefers_amended_then_audit_evidence(
     own_amendment_link: bool,
 ) -> None:
-    ledger = _ledger(25)
+    ledger = _constrained_ledger(25)
     audits = _stored_audits(ledger, {"s0001": "hook"}, set())
     groups = hybrid.constrained_beat_plan(ledger, audits, 20)
     original = audits[0]["decisions"][0]["evidence"][0]
@@ -944,6 +954,162 @@ def test_constrained_materialized_span_prefers_amended_then_audit_evidence(
     span = brief["beats"][0]["spans"][0]
     expected = link if own_amendment_link else original
     assert {key: span[key] for key in expected} == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "anchor", "classification"),
+    [
+        (" A ", "chapter:start", "label"),
+        (" A7 ", "chapter:start", "label"),
+        (" 123 — ", "chapter:start", "label"),
+        ("Figure 12 shows an axle.", "chapter:start", "caption"),
+        ("FIG.7 Rivets", "chapter:start", "caption"),
+        ("Chart 3 — Cycle Time", "chapter:start", "caption"),
+        ("Sources: Fabrication log", "chapter:start", "caption"),
+        ("Credits. The print shop", "chapter:start", "caption"),
+        ("* A print annotation.", "chapter:start", "note"),
+        ("† A print annotation.", "chapter:start", "note"),
+        ("‡ A print annotation.", "chapter:start", "note"),
+        ("The bolt was tightened.", "notes:print", "note"),
+        ("A SHORT TITLE for a SHOP MANUAL", "chapter:start", "heading"),
+        ("The Fabrication Log", "chapter:start", "heading"),
+        ("The jig needed a second clamp.", "chapter:start", None),
+        ("Could The Latch Move?", "chapter:start", None),
+        ("The Latch Closed.", "chapter:start", None),
+        ("The Latch Closed!", "chapter:start", None),
+    ],
+)
+def test_host_classifies_non_narratable_units(
+    text: str, anchor: str, classification: str | None
+) -> None:
+    assert hybrid._non_narratable({"text": text, "anchor": anchor}, "chapter") == classification
+
+
+def test_constrained_omissions_and_last_narratable_span_replay() -> None:
+    texts = [
+        "The Fabrication Log",
+        "The jig needed a second clamp.",
+        "Figure 2 shows the original jig.",
+        "The workers recorded the change.",
+        "Could The Latch Move?",
+        "A",
+        "The new clamp received a mark.",
+        "The batch passed the later check.",
+        "The crew repeated the earlier measurement.",
+        "The records agreed across both tests.",
+        "The clamp stayed on the jig.",
+        "† The editor inserted this print annotation.",
+        "A later reprint used the old diagram.",
+    ]
+    ledger = _constrained_ledger(len(texts), texts)
+    ledger["entries"].pop()  # This fixture ends with two appended notes.
+    ledger["entries"][-1]["anchor"] = "notes:reprint"
+    ledger["ledger_sha256"] = hybrid.digest(
+        {key: value for key, value in ledger.items() if key != "ledger_sha256"}
+    )
+    audits = _stored_audits(ledger, {"s0010": "payoff", "s0011": "loop"}, set())
+    audits[0]["decisions"][1]["evidence"] = audits[0]["decisions"][2]["evidence"][:]
+    before = copy.deepcopy(audits)
+    proposal = {
+        "argument": _prose([])["argument"],
+        "amendments": [
+            {
+                "id": "s0001",
+                "from": "keep",
+                "to": "compress",
+                "reason": "The draft tries to preserve the heading.",
+                "evidence": [{"id": "s0001", "role": "ASSERTION"}],
+            }
+        ],
+        "resolutions": [],
+    }
+    with model_profile.use(replace(model_profile.active(), constrain_audit_json=True)):
+        groups = hybrid.constrained_beat_plan(ledger, audits, 20)
+        pending = hybrid.reconcile(copy.deepcopy(proposal), ledger, _argument(ledger), audits)
+        assert pending["revised_host_beats"] == groups
+        assert pending["proposal"]["amendments"] == []
+        prose = _prose(groups)
+        brief = hybrid.reconcile(
+            pending["proposal"],
+            ledger,
+            _argument(ledger),
+            audits,
+            revised_prose=prose,
+            proposal_identity="a" * 64,
+        )
+        replay = hybrid.reconcile(
+            json.loads(json.dumps(proposal)),
+            ledger,
+            _argument(ledger),
+            copy.deepcopy(before),
+            revised_prose=json.loads(json.dumps(prose)),
+            proposal_identity="a" * 64,
+        )
+        packet = hybrid.human_review_packet(brief, ledger)
+    assert brief == replay
+    assert audits == before
+    reasons = {
+        "s0001": "heading",
+        "s0003": "caption",
+        "s0006": "label",
+        "s0012": "note",
+        "s0013": "note",
+    }
+    spans = [span["id"] for beat in brief["beats"] for span in beat["spans"]]
+    assert spans == ["s0002", "s0004", "s0005", "s0007", "s0008", "s0009", "s0010", "s0011"]
+    assert spans[-1] == "s0011"
+    for unit, row in zip(packet["units"], brief["coverage"], strict=True):
+        assert unit["decision"] == row
+        assert len(row["beat_ids"]) == int(row["id"] in spans)
+        assert all(link["id"] not in reasons for link in row["evidence"])
+        if row["id"] in reasons:
+            assert row["decision"] == "omit"
+            assert row["reason"] == f"host: non-narratable {reasons[row['id']]}"
+            assert "beat_role" not in row
+
+
+def test_constrained_tiny_beat_uses_weight_and_smaller_neighbor() -> None:
+    texts = (
+        ["The crew measures a full-length board."] * 6
+        + ["Oak.", "Pine.", "Birch.", "Beech.", "Ash.", "Elm.", "Maple.", "Cedar.", "Fir."]
+        + ["The boards must pass a separate check."] * 2
+        + ["The finished shelf held the books."] * 8
+    )
+    ledger = _constrained_ledger(len(texts), texts)
+    roles = ["setup"] * 6 + ["lesson"] * 11 + ["payoff"] * 8
+    audits = _stored_audits(
+        ledger, {f"s{index:04d}": role for index, role in enumerate(roles, 1)}, set()
+    )
+    groups = hybrid.constrained_beat_plan(ledger, audits, 3)
+    assert [len(group["unit_ids"]) for group in groups] == [5, 12, 8]
+    assert [group["boundary"] for group in groups] == ["start", "size", "role"]
+    response = {**_prose(groups), "amendments": [], "resolutions": []}
+    with model_profile.use(replace(model_profile.active(), constrain_audit_json=True)):
+        brief = hybrid.reconcile(response, ledger, _argument(ledger), audits, max_beats=3)
+    assert brief["grouping_fallback"] is False
+    assert [span["id"] for beat in brief["beats"] for span in beat["spans"]] == [
+        f"s{index:04d}" for index in range(1, len(texts) + 1)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("texts", "expected_sizes"),
+    [
+        (["The crew measures another board."] * 7, [4, 3]),
+        (["Oak.", "Pine.", "Birch.", "Beech.", "Ash."], [3, 2]),
+    ],
+)
+def test_constrained_short_chapter_keeps_two_nonempty_beats(
+    texts: list[str], expected_sizes: list[int]
+) -> None:
+    ledger = _constrained_ledger(len(texts), texts)
+    audits = _stored_audits(ledger, {}, set())
+    groups = hybrid.constrained_beat_plan(ledger, audits, 2)
+    assert [len(group["unit_ids"]) for group in groups] == expected_sizes
+    report = hybrid.beat_grouping_report(
+        hybrid.validate_ledger(ledger), hybrid._indexed_decisions(audits), 2
+    )
+    assert report["fallback"] is True
 
 
 def test_gap_cannot_be_cited_or_retained() -> None:
@@ -1606,6 +1772,8 @@ def test_constrained_reconcile_refreshes_fourteen_beats(
         assert len(ids) <= 3
         assert f"Write exactly {len(ids)} beat prose entries" in prompt
         assert f"Expected beat_ids in order: {hybrid._json(ids)}" in prompt
+        assert "The narrator of the source is the author." in prompt
+        assert "the same listed source units" in prompt
         occurrence = chunk_calls.count(ids)
         if ids[0] == expected[0] and scenario == "invalid_field":
             if occurrence == 1:
@@ -2273,6 +2441,7 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
                             "s0001": "hook",
                             "s0003": "lesson",
                             "s0004": "lesson",
+                            "s0005": "loop",
                         }.get(row["id"], "setup")
             elif "amendments" in reply:
                 reply["amendments"] = [
@@ -2292,6 +2461,20 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
         messages = request["messages"]
         stage = messages[0]["content"].split("This request is for the ")[1].split(" step.")[0]
         raw = fake(stage)(request) if stage in calls else _hybrid_creative_output(stage, request)
+        if stage == "adaptation":
+            context = hybrid.input_payload(messages)
+            assert context["brief"]["hook_present"] is True
+            assert context["brief"]["loop_present"] is True
+            assert context["brief"]["narrative_complete"] is False
+            adaptation = json.loads(raw)
+            adaptation["beats"].reverse()
+            raw = json.dumps(adaptation)
+        elif stage == "chapter_script":
+            context = hybrid.input_payload(messages)
+            brief_order = [beat["beat_id"] for beat in context["brief"]["beats"]]
+            adapted_order = [beat["beat_id"] for beat in context["adaptation"]["beats"]]
+            assert adapted_order == brief_order[::-1]
+            assert json.loads(raw)["scenes"][0]["beat_ids"] == [brief_order[-1]]
         return scripting.PinnedQwenRawReceipt(
             raw, hashlib.sha256(raw.encode("utf-8")).hexdigest(), 50, 7, "EOS_VERIFIED"
         )
@@ -2417,18 +2600,23 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
         if constrained_json:
             assert packet["narrative_complete"] is False
             assert packet["hook_present"] is True
+            assert packet["loop_present"] is True
             original_packet = packet_path.read_bytes()
-            packet["grouping_fallback"] = not packet["grouping_fallback"]
-            packet_path.write_bytes(evaluation._json_bytes(packet))
-            try:
-                block = inputs[f"chapter_{number}"]
-                with pytest.raises(chapter_host.PrivateHostStop, match="review packet changed"):
-                    chapter_host._hybrid_output_manifest(
-                        runner.root, number, block["bundle_sha256"], block["scope_sha256"]
-                    )
-            finally:
-                packet_path.write_bytes(original_packet)
-            packet["grouping_fallback"] = not packet["grouping_fallback"]
+            for change_units in (False, True):
+                forged = copy.deepcopy(packet)
+                if change_units:
+                    forged["units"][0]["decision"]["reason"] = "A different review decision."
+                else:
+                    forged["grouping_fallback"] = not forged["grouping_fallback"]
+                packet_path.write_bytes(evaluation._json_bytes(forged))
+                try:
+                    block = inputs[f"chapter_{number}"]
+                    with pytest.raises(chapter_host.PrivateHostStop, match="review packet changed"):
+                        chapter_host._hybrid_output_manifest(
+                            runner.root, number, block["bundle_sha256"], block["scope_sha256"]
+                        )
+                finally:
+                    packet_path.write_bytes(original_packet)
         else:
             assert hybrid.NARRATIVE_FLAGS.isdisjoint(packet)
             assert all("narrative_role" not in beat for beat in packet["beats"])
