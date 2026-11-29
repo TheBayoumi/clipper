@@ -36,6 +36,7 @@ CONSTRAINED_REASONS = (
 )
 OMIT_REASON = "This does not carry the chapter's argument."
 _ALL_TEXT_OMITTED = "ALL_TEXT_OMITTED"
+_UNGROUNDED_AMENDMENT = "hybrid amendment not an explicit grounded change"
 CONSTRAINED_MAX_LINKS = 4
 MAX_ARGUMENT_LINKS = 24
 MAX_ARGUMENT_BATCHES = 32
@@ -376,6 +377,24 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
             f"these instructions. Required content: {contract}"
         )
     guidance = _STAGE_GUIDANCE.get(stage, "")
+    constrained_reconcile = stage == "reconcile" and model_profile.active().constrain_audit_json
+    if constrained_reconcile:
+        if isinstance(feedback, dict) and feedback.get("message") == _UNGROUNDED_AMENDMENT:
+            guidance += (
+                "Your previous answer contained an invalid amendment. Write the whole answer "
+                "again. Use only row IDs from the local audits. "
+            )
+            feedback = None
+        guidance += (
+            "The local audit decisions are final unless changed by an amendment. "
+            "Propose only amendments that change a row's decision and give supporting evidence. "
+            "Do not list rows you leave as they are. An empty amendments list is correct when "
+            "nothing changes. Copy the audit decision into each amendment's from field. "
+            "The host uses the audit decision as the previous decision. "
+            "The host will group every kept unit you do not list, so list only the units "
+            "that anchor each beat. Do not write resolutions unless the audits list "
+            "disagreements."
+        )
     if stage == "argument" and "batch_points" in data:
         guidance += (
             " original_source here is a selection of units picked from the whole chapter, "
@@ -1421,9 +1440,17 @@ def reconcile(
         raise HybridStop("hybrid response repeated a contract placeholder")
     decisions = {sid: dict(value) for sid, value in original.items()}
     edited: set[str] = set()
-    for value in _list(data["amendments"], MAX_ENTRIES):
+    amendments = _list(data["amendments"], MAX_ENTRIES)
+    constrained_reconcile = model_profile.active().constrain_audit_json
+    normalized: list[dict[str, Any]] = []
+    for value in amendments:
         amendment = _object(value, {"id", "from", "to", "reason", "evidence"})
         sid = amendment["id"]
+        if constrained_reconcile and isinstance(sid, str) and sid in original:
+            actual = original[sid]["decision"]
+            if amendment["to"] == actual or sid in edited:
+                continue
+            amendment = {**amendment, "from": actual}
         if (
             not isinstance(sid, str)
             or not isinstance(amendment["from"], str)
@@ -1434,7 +1461,7 @@ def reconcile(
             or amendment["to"] not in DECISIONS
             or amendment["to"] == amendment["from"]
         ):
-            raise HybridStop("hybrid amendment not an explicit grounded change")
+            raise HybridStop(_UNGROUNDED_AMENDMENT)
         if source[sid]["kind"] != "CANONICAL_WORK_UNIT" and amendment["to"] != "omit":
             raise HybridStop("hybrid amendment cannot reintroduce unresolved source")
         edited.add(sid)
@@ -1450,12 +1477,22 @@ def reconcile(
             "reason": amendment["reason"],
             "evidence": amendment["evidence"],
         }
+        if constrained_reconcile:
+            normalized.append(amendment)
+    if constrained_reconcile:
+        data["amendments"] = normalized
     resolved: set[str] = set()
+    resolutions: list[dict[str, Any]] = []
     for value in _list(data["resolutions"], MAX_AUDITS * 24):
         item = _object(value, {"id", "resolution", "reason", "evidence"})
-        if not isinstance(item["id"], str) or item["id"] not in disputes or item["id"] in resolved:
+        sid = item["id"]
+        if not isinstance(sid, str):
             raise HybridStop("hybrid duplicate or unknown audit disagreement")
-        resolved.add(item["id"])
+        if sid not in disputes or sid in resolved:
+            if constrained_reconcile:
+                continue
+            raise HybridStop("hybrid duplicate or unknown audit disagreement")
+        resolved.add(sid)
         if not isinstance(item["resolution"], str) or item["resolution"] not in {
             "accepted",
             "rejected",
@@ -1466,8 +1503,11 @@ def reconcile(
         if not _list(item["evidence"], 12):
             raise HybridStop("hybrid disagreement was resolved without original evidence")
         item["evidence"][:] = _canonical_spans(item["evidence"], source, f"resolution:{item['id']}")
+        resolutions.append(item)
     if resolved != disputes:
         raise HybridStop("hybrid global reconciliation left audit disagreements unresolved")
+    if constrained_reconcile:
+        data["resolutions"] = resolutions
     beats: list[dict[str, Any]] = []
     linked: set[str] = set()
     beat_links: dict[str, list[str]] = {sid: [] for sid in source}
@@ -1508,6 +1548,39 @@ def reconcile(
         beats.append({**beat, "spans": expanded, "unit_id": expanded[0]["original_source_id"]})
     if len(beats) < 2:
         raise HybridStop("hybrid coherent chapter requires multiple source-linked beats")
+    if constrained_reconcile:
+        beat_indexes = {beat["beat_id"]: index for index, beat in enumerate(beats)}
+        anchor = 0
+        for sid, entry in source.items():
+            if sid in linked:
+                anchor = beat_indexes[beat_links[sid][0]]
+                continue
+            if decisions[sid]["decision"] == "omit":
+                continue
+            # Use the closest earlier model anchor. Wrap around to use available capacity.
+            for offset in range(len(beats)):
+                beat = beats[(anchor + offset) % len(beats)]
+                if len(beat["spans"]) < MAX_SPANS_PER_BEAT:
+                    break
+            else:
+                raise HybridStop("hybrid cannot attach kept source units: all beats are full")
+            source_text = entry["text"]
+            start = 0
+            if len(source_text) > MAX_SPAN_CHARS:
+                start = len(source_text) - len(source_text.lstrip())
+                start = min(start, len(source_text) - MAX_SPAN_CHARS)
+            span = _span(
+                {
+                    "id": sid,
+                    "start": start,
+                    "end": min(start + MAX_SPAN_CHARS, len(source_text)),
+                    "role": "ASSERTION",
+                },
+                source,
+            )
+            beat["spans"].append({**span, "host_attached": True})
+            linked.add(sid)
+            beat_links[sid].append(beat["beat_id"])
     for sid, decision in decisions.items():
         if (decision["decision"] != "omit") != (sid in linked):
             raise HybridStop("hybrid final beat grouping contradicts complete source coverage")

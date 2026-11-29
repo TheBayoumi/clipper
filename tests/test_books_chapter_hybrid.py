@@ -415,6 +415,30 @@ def test_audit_constrained_request_is_opt_in_and_retry_identity_is_stable() -> N
     assert request("audit") == baseline
 
 
+@pytest.mark.parametrize("retry", [False, True])
+def test_constrained_reconcile_prompt_guides_changes_without_a_schema(retry: bool) -> None:
+    payload: dict[str, object] = {}
+    if retry:
+        payload["retry_feedback"] = hybrid.retry_feedback(
+            hybrid.HybridStop("hybrid amendment not an explicit grounded change")
+        )
+    with model_profile.use(replace(model_profile.active(), constrain_audit_json=True)):
+        request, _, _ = hybrid.request(
+            "reconcile",
+            payload,
+            output_tokens=4096,
+            token_count=lambda _: 100,
+            producer_identity={"test": True},
+        )
+    assert "audit_json_schema" not in request
+    prompt = str(request["messages"])
+    assert "The local audit decisions are final unless changed" in prompt
+    assert "Propose only amendments that change a row" in prompt
+    assert "Do not list rows you leave as they are" in prompt
+    assert "An empty amendments list is correct when nothing changes" in prompt
+    assert ("Your previous answer contained an invalid amendment" in prompt) is retry
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("terminal", [7, 8])
 def test_local_chapter_audit_prefix_preserves_eos_check(
@@ -497,6 +521,159 @@ def test_explicit_amendment_requires_spans_and_final_beat_reconciliation() -> No
     brief = hybrid.reconcile(response, ledger, _argument(ledger), audits)
     assert brief["coverage"][1]["decision"] == "omit"
     assert brief["coverage"][1]["reason"] == "Superseded by an explicit counterexample."
+
+
+@pytest.mark.parametrize("case", ["observed", "duplicate", "unknown", "no_evidence"])
+def test_constrained_reconcile_normalizes_amendments(case: str) -> None:
+    ledger = _ledger(25)
+    audits = _audit_outputs(ledger)
+    response = _reconciliation(ledger)
+    omitted = {"s0001", "s0002"}
+    for decision in audits[0]["decisions"]:
+        if decision["id"] in omitted:
+            decision.update(decision="omit", evidence=[])
+    response["beats"][0]["spans"] = [
+        span for span in response["beats"][0]["spans"] if span["id"] not in omitted
+    ]
+    change = {
+        "id": "s0004",
+        "from": "keep",
+        "to": "compress",
+        "reason": "Preserve the counterexample in a shorter form.",
+        "evidence": [{"id": "s0004", "start": 0, "end": 20, "role": "COUNTEREXAMPLE"}],
+    }
+    response["amendments"] = [
+        {**change, "id": "s0001", "to": "omit"},
+        {**change, "id": "s0002", "to": "omit"},
+        {**change, "id": "s0003", "to": "keep"},
+        {**change, "from": "omit"},
+    ]
+    if case == "duplicate":
+        first = response["amendments"][-1]
+        response["amendments"].extend([copy.deepcopy(first), {**first, "to": "omit"}])
+    elif case == "unknown":
+        response["amendments"].append({**change, "id": "s9999", "to": "keep"})
+    elif case == "no_evidence":
+        response["amendments"][-1]["evidence"] = []
+
+    argument = _argument(ledger)
+    rejection = "hybrid amendment not an explicit grounded change"
+    with pytest.raises(hybrid.HybridStop, match=rejection):
+        hybrid.reconcile(copy.deepcopy(response), ledger, argument, audits)
+
+    with model_profile.use(replace(model_profile.active(), constrain_audit_json=True)):
+        if case in {"unknown", "no_evidence"}:
+            message = rejection if case == "unknown" else "no exact supporting spans"
+            with pytest.raises(hybrid.HybridStop, match=message):
+                hybrid.reconcile(response, ledger, argument, audits)
+            return
+        brief = hybrid.reconcile(response, ledger, argument, audits)
+
+    assert response["amendments"] == [change]
+    assert brief["reconciliation_sha256"] == hybrid.digest(response)
+    assert [row["decision"] for row in brief["coverage"][:4]] == [
+        "omit",
+        "omit",
+        "keep",
+        "compress",
+    ]
+    assert brief["coverage"][3]["reason"] == change["reason"]
+    assert brief["coverage"][3]["evidence"] == change["evidence"]
+
+
+def test_constrained_reconcile_groups_missing_units_and_discards_invented_resolutions() -> None:
+    ledger = _ledger(92)
+    audits = _audit_outputs(ledger)
+    for decision in audits[0]["decisions"]:
+        if decision["id"] == "s0006":
+            decision.update(decision="omit", evidence=[])
+    response = _reconciliation(ledger)
+    for beat in response["beats"]:
+        beat["spans"] = beat["spans"][1:5]
+    response["resolutions"] = [
+        {"id": "a001-d01", "resolution": "accepted", "reason": "invented", "evidence": []}
+    ]
+    argument = _argument(ledger)
+    with pytest.raises(hybrid.HybridStop, match="unknown audit disagreement"):
+        hybrid.reconcile(copy.deepcopy(response), ledger, argument, audits)
+    with pytest.raises(hybrid.HybridStop, match="complete source coverage"):
+        hybrid.reconcile({**copy.deepcopy(response), "resolutions": []}, ledger, argument, audits)
+
+    with model_profile.use(replace(model_profile.active(), constrain_audit_json=True)):
+        brief = hybrid.reconcile(response, ledger, argument, audits)
+        prompt = hybrid._messages("reconcile", {})[-1]["content"]
+    assert "list only the units that anchor each beat" in prompt
+    assert "Do not write resolutions unless the audits list disagreements" in prompt
+    assert brief["resolutions"] == []
+    assert len(brief["beats"]) == len(response["beats"])
+    span_links: dict[str, list[str]] = {}
+    for beat in brief["beats"]:
+        for span in beat["spans"]:
+            span_links.setdefault(span["id"], []).append(beat["beat_id"])
+    assert len(span_links) == 91
+    for row in brief["coverage"]:
+        assert row["beat_ids"] == span_links.get(row["short_id"], [])
+        assert bool(row["beat_ids"]) == (row["decision"] != "omit")
+    assert span_links["s0001"] == ["beat-001"]
+    assert span_links["s0021"] == ["beat-001"]
+    assert span_links["s0022"] == ["beat-002"]
+    first_beat = brief["beats"][0]["spans"]
+    assert [span["id"] for span in first_beat if span.get("host_attached")][:2] == [
+        "s0001",
+        "s0007",
+    ]
+
+
+def test_constrained_reconcile_requires_grounded_resolution_of_real_disputes() -> None:
+    ledger = _ledger(25)
+    audits = _audit_outputs(ledger)
+    response = _reconciliation(ledger)
+    evidence = {"id": "s0001", "start": 0, "end": 20, "role": "ASSERTION"}
+    audits[0]["disagreements"] = [
+        {
+            "id": "a001-d01",
+            "issue": "The initial argument is too broad.",
+            "proposed_change": "Qualify the argument.",
+            "evidence": [evidence],
+        }
+    ]
+    first = {
+        "id": "a001-d01",
+        "resolution": "qualified",
+        "reason": "The source limits the scope of the claim.",
+        "evidence": [evidence],
+    }
+    argument = _argument(ledger)
+    with model_profile.use(replace(model_profile.active(), constrain_audit_json=True)):
+        with pytest.raises(hybrid.HybridStop, match="left audit disagreements unresolved"):
+            hybrid.reconcile(response, ledger, argument, audits)
+        response["resolutions"] = [{**first, "evidence": []}, copy.deepcopy(first)]
+        with pytest.raises(hybrid.HybridStop, match="without original evidence"):
+            hybrid.reconcile(response, ledger, argument, audits)
+        response["resolutions"] = [copy.deepcopy(first), {**first, "resolution": "rejected"}]
+        brief = hybrid.reconcile(response, ledger, argument, audits)
+    assert brief["resolutions"] == [first]
+
+
+@pytest.mark.parametrize("count", [48, 49])
+def test_constrained_reconcile_spills_at_span_limit(count: int) -> None:
+    ledger = _ledger(count)
+    response = _reconciliation(ledger)
+    first, second, _ = response["beats"]
+    first["spans"] = first["spans"][:1]
+    second["spans"] = second["spans"][-1:]
+    response["beats"] = [first, second]
+    audits = _audit_outputs(ledger)
+    argument = _argument(ledger)
+    with model_profile.use(replace(model_profile.active(), constrain_audit_json=True)):
+        if count == 49:
+            with pytest.raises(hybrid.HybridStop, match="all beats are full"):
+                hybrid.reconcile(response, ledger, argument, audits)
+            return
+        brief = hybrid.reconcile(response, ledger, argument, audits)
+    assert [len(beat["spans"]) for beat in brief["beats"]] == [24, 24]
+    assert brief["coverage"][23]["beat_ids"] == ["beat-001"]
+    assert brief["coverage"][24]["beat_ids"] == ["beat-002"]
 
 
 def test_gap_cannot_be_cited_or_retained() -> None:
