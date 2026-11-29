@@ -11,6 +11,7 @@ import json
 import re
 from collections import Counter
 from collections.abc import Callable
+from itertools import groupby
 from typing import Any
 
 from . import constrained, model_profile, scripting
@@ -45,9 +46,16 @@ MAX_BATCH_POINT_CHARS = 12_000
 MAX_SPANS_PER_BEAT = 24
 CONSTRAINED_BEAT_SIZE = 8
 NARRATIVE_FLAGS = frozenset(
-    {"hook_present", "payoff_present", "loop_present", "loop_in_final", "narrative_complete"}
+    {
+        "hook_present",
+        "payoff_present",
+        "loop_present",
+        "loop_in_final",
+        "narrative_complete",
+        "grouping_fallback",
+    }
 )
-# Each audit role defines its grouping class, fallback span role and essential status.
+# Each audit role defines its narrative class, fallback span role and essential status.
 BEAT_ROLES = {
     "hook": ("hook", "AUTHOR_EXAMPLE", True),
     "setup": ("setup", "ASSERTION", False),
@@ -1469,46 +1477,101 @@ def validate_audit(
     return data
 
 
+def _smooth_beat_classes(classes: list[str]) -> list[str]:
+    smoothed = []
+    for index, own_class in enumerate(classes):
+        counts = Counter(classes[max(0, index - 2) : index + 3])
+        ranked = counts.most_common(2)
+        smoothed.append(
+            own_class if len(ranked) == 2 and ranked[0][1] == ranked[1][1] else ranked[0][0]
+        )
+
+    for _ in range(2):
+        runs = [(role, len(list(run))) for role, run in groupby(smoothed)]
+        merged: list[tuple[str, int]] = []
+        for index, (role, length) in enumerate(runs):
+            if length < 3 and len(runs) > 1:
+                role = merged[-1][0] if merged else runs[index + 1][0]
+            if merged and merged[-1][0] == role:
+                length += merged.pop()[1]
+            merged.append((role, length))
+        if merged == runs:
+            break
+        smoothed = [role for role, length in merged for _ in range(length)]
+    return smoothed
+
+
+def _beat_slices(
+    start: int, length: int, boundary: str, *, minimum: int = 1
+) -> list[tuple[int, int, str]]:
+    count = max(minimum, (length + CONSTRAINED_BEAT_SIZE - 1) // CONSTRAINED_BEAT_SIZE)
+    size, extra = divmod(length, count)
+    slices = []
+    for index in range(count):
+        end = start + size + (index < extra)
+        slices.append((start, end, boundary if index == 0 else "size"))
+        start = end
+    return slices
+
+
 def _build_beats(
     entries: list[dict[str, Any]], decisions: dict[str, dict[str, Any]], max_beats: int
-) -> list[dict[str, Any]]:
-    """Group retained ledger units in source order using their audit roles."""
+) -> tuple[list[dict[str, Any]], bool]:
+    """Group retained units in source order using smoothed narrative classes."""
+    retained = [entry["id"] for entry in entries if decisions[entry["id"]]["decision"] != "omit"]
+    if not 2 <= len(retained) <= CONSTRAINED_BEAT_SIZE * max_beats:
+        raise HybridStop("hybrid retained unit count falls outside the planned beat capacity")
+
+    raw_roles = [decisions[sid]["beat_role"] for sid in retained]
+    smoothed = _smooth_beat_classes([BEAT_ROLES[role][0] for role in raw_roles])
+    slices = []
+    start = 0
+    for _, run in groupby(smoothed):
+        length = len(list(run))
+        slices.extend(_beat_slices(start, length, "role" if start else "start"))
+        start += length
+
+    fallback = not 2 <= len(slices) <= max_beats
+    if fallback:
+        slices = _beat_slices(0, len(retained), "start", minimum=2)
+
     groups: list[dict[str, Any]] = []
-    for entry in entries:
-        sid = entry["id"]
-        row = decisions[sid]
-        if row["decision"] == "omit":
-            continue
-        role = row["beat_role"]
-        group_class, _, _ = BEAT_ROLES[role]
-        if (
-            not groups
-            or groups[-1]["role"] != group_class
-            or len(groups[-1]["unit_ids"]) == CONSTRAINED_BEAT_SIZE
-        ):
-            groups.append(
-                {"beat_id": f"beat-{len(groups) + 1:03d}", "role": group_class, "unit_ids": []}
+    for index, (start, end, boundary) in enumerate(slices):
+        roles = raw_roles[start:end]
+        classes = Counter(smoothed[start:end])
+        final = index == len(slices) - 1
+        if index == 0 and roles[0] == "hook":
+            narrative_role = "hook"
+        elif final and "payoff" in roles:
+            narrative_role = "payoff"
+        else:
+            ordered_roles = (
+                ("setup", "lesson", "payoff", "hook") if index else ("setup", "lesson", "payoff")
             )
-        groups[-1]["unit_ids"].append(sid)
-    if len(groups) > 2:
-        tail, prior = groups[-1], groups[-2]
-        if (
-            len(tail["unit_ids"]) < 3
-            and (
-                tail["role"] == prior["role"]
-                or (tail["role"] == "payoff" and prior["role"] == "lesson")
-            )
-            and len(prior["unit_ids"]) + len(tail["unit_ids"]) <= CONSTRAINED_BEAT_SIZE
-        ):
-            prior["unit_ids"].extend(groups.pop()["unit_ids"])
-            prior["role"] = tail["role"]
-    if not 2 <= len(groups) <= max_beats:
-        raise HybridStop("hybrid chronological grouping falls outside the planned beat count")
-    for group in groups:
-        group["loop_ending"] = group is groups[-1] and any(
-            decisions[sid]["beat_role"] == "loop" for sid in group["unit_ids"]
+            narrative_role = max(ordered_roles, key=classes.__getitem__)
+        groups.append(
+            {
+                "beat_id": f"beat-{index + 1:03d}",
+                "role": narrative_role,
+                "unit_ids": retained[start:end],
+                "loop_ending": final and "loop" in roles,
+                "boundary": boundary,
+            }
         )
-    return groups
+    return groups, fallback
+
+
+def beat_grouping_report(
+    entries: list[dict[str, Any]], decisions: dict[str, dict[str, Any]], max_beats: int
+) -> dict[str, int | bool]:
+    """Summarize the final host grouping without modifying the audit decisions."""
+    groups, fallback = _build_beats(entries, decisions, max_beats)
+    return {
+        "beats": len(groups),
+        "role_boundaries": sum(group["boundary"] == "role" for group in groups),
+        "size_boundaries": sum(group["boundary"] == "size" for group in groups),
+        "fallback": fallback,
+    }
 
 
 def _indexed_decisions(audits: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -1519,7 +1582,8 @@ def constrained_beat_plan(
     ledger: dict[str, Any], audits: list[dict[str, Any]], max_beats: int
 ) -> list[dict[str, Any]]:
     """Plan reconcile input from the already validated audit receipts."""
-    return _build_beats(validate_ledger(ledger), _indexed_decisions(audits), max_beats)
+    groups, _ = _build_beats(validate_ledger(ledger), _indexed_decisions(audits), max_beats)
+    return groups
 
 
 def _beat_prose(raw: object, groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1708,9 +1772,13 @@ def reconcile(
     beat_links: dict[str, list[str]] = {sid: [] for sid in source}
     narrative: dict[str, bool] = {}
     if constrained_reconcile:
-        initial_groups = _build_beats(entries, original, beat_limit)
+        initial_groups, initial_fallback = _build_beats(entries, original, beat_limit)
         prose = _beat_prose(data["beats"], initial_groups)
-        groups = _build_beats(entries, decisions, beat_limit) if normalized else initial_groups
+        groups, grouping_fallback = (
+            _build_beats(entries, decisions, beat_limit)
+            if normalized
+            else (initial_groups, initial_fallback)
+        )
         if groups != initial_groups:
             if defer_regrouped_prose:
                 return {"proposal": data, "revised_host_beats": groups}
@@ -1728,8 +1796,11 @@ def reconcile(
             "payoff_present": "payoff" in roles,
             "loop_present": "loop" in roles,
             "loop_in_final": loop_in_final,
+            "grouping_fallback": grouping_fallback,
             "narrative_complete": (
-                groups[0]["role"] == "hook" and "payoff" in roles and loop_in_final
+                not grouping_fallback
+                and groups[0]["role"] == "hook"
+                and (groups[-1]["role"] == "payoff" or loop_in_final)
             ),
         }
         for group in groups:
@@ -1818,8 +1889,10 @@ def human_review_packet(brief: dict[str, Any], ledger: dict[str, Any]) -> dict[s
     constrained = model_profile.active().constrain_audit_json
     narrative = {key: brief[key] for key in NARRATIVE_FLAGS if key in brief}
     expected_flags = NARRATIVE_FLAGS if constrained else frozenset()
-    if narrative.keys() != expected_flags or any(
-        type(value) is not bool for value in narrative.values()
+    if (
+        narrative.keys() != expected_flags
+        or any(type(value) is not bool for value in narrative.values())
+        or (narrative.get("grouping_fallback") and narrative.get("narrative_complete"))
     ):
         raise HybridStop("hybrid brief narrative flags invalid")
     beat_fields = {

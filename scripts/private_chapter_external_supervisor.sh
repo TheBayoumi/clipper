@@ -958,7 +958,7 @@ with tarfile.open(archive_path, mode="r:") as source:
                 packet = member_json(packet_path, 1_000_000)
                 brief = reconcile["payload"]
                 flags = {"hook_present", "payoff_present", "loop_present", "loop_in_final",
-                         "narrative_complete"}
+                         "narrative_complete", "grouping_fallback"}
                 beat_fields = {"beat_id", "meaning", "qualification", "causal_link",
                                "spans", "essential", "unit_id"}
                 if constrained:
@@ -971,6 +971,7 @@ with tarfile.open(archive_path, mode="r:") as source:
                     if (brief.get("brief_sha256") != brief_digest
                         or any(type(brief.get(k)) is not bool or type(packet.get(k)) is not bool
                                or packet[k] != brief[k] for k in flags)
+                        or (brief["grouping_fallback"] and brief["narrative_complete"])
                         or packet.get("beats") != brief.get("beats")
                         or any(beat.get("narrative_role") not in ("hook","setup","lesson","payoff")
                                or type(beat.get("loop_ending")) is not bool

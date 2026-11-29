@@ -119,11 +119,11 @@ def ingested(tmp_path: Path, *, paragraphs: int = 129, with_image: bool = True):
 
 
 def _bundle(
-    tmp_path: Path, *, with_image: bool = True, section_index: int = 0
+    tmp_path: Path, *, with_image: bool = True, section_index: int = 0, paragraphs: int = 8
 ) -> tuple[BookOrchestrator, Path, dict]:
     owner = tmp_path / "owner"
     owner.mkdir()
-    exporter, acquired, _ = ingested(owner, paragraphs=8, with_image=with_image)
+    exporter, acquired, _ = ingested(owner, paragraphs=paragraphs, with_image=with_image)
     section = acquired.book.sections[section_index].chapter_id
     original_plan = whole_book.plan_for(acquired.book, section_ids=(section,))
     filename, digest = selected_scope.export_chapter(
@@ -150,9 +150,11 @@ def _bundle(
 
 
 def _selected_hybrid_source(
-    tmp_path: Path, *, section_index: int = 0
+    tmp_path: Path, *, section_index: int = 0, paragraphs: int = 8
 ) -> tuple[BookOrchestrator, Path, Path]:
-    runner, selected, _data = _bundle(tmp_path, with_image=True, section_index=section_index)
+    runner, selected, _data = _bundle(
+        tmp_path, with_image=True, section_index=section_index, paragraphs=paragraphs
+    )
     verified = selected_scope.import_chapter(runner.root, selected)
     section = selected_scope._section_manifest(verified.ref, verified.book, verified.work)
     path = runner.root / "book-candidates" / "section-scopes" / "chapter.json"

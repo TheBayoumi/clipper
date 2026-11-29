@@ -30,13 +30,13 @@ from clipper.books.orchestrator import BookOrchestrator
 
 
 def _private_setup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, paragraphs: int = 12
 ) -> tuple[BookOrchestrator, Path, dict]:
     # Export from retained source, transfer ONLY two selected bundles to host.
     # The host never receives an ordinary ingest ref, extracted BookText, or EPUB.
     owner = tmp_path / "owner-retained-source"
     owner.mkdir()
-    exporter, acquired, _ = ingested(owner, paragraphs=12, with_image=True)
+    exporter, acquired, _ = ingested(owner, paragraphs=paragraphs, with_image=True)
     monkeypatch.setenv("CODESPACE_NAME", "synthetic-private-host")
     monkeypatch.setattr(
         chapter_lifecycle,
