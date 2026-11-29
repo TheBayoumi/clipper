@@ -1690,19 +1690,36 @@ def _non_narratable(entry: dict[str, Any], main_spine: str) -> str | None:
     return None
 
 
-def _effective_decisions(
-    entries: list[dict[str, Any]], decisions: dict[str, dict[str, Any]]
-) -> dict[str, dict[str, Any]]:
-    """Apply host omissions while preserving the original audit receipts."""
+def _host_omissions(entries: list[dict[str, Any]]) -> dict[str, str]:
     if not entries:
-        return decisions
+        return {}
     main_spine = Counter(map(_anchor_spine, entries)).most_common(1)[0][0]
-    excluded = {
+    return {
         entry["id"]: reason
         for entry in entries
         if entry["kind"] == "CANONICAL_WORK_UNIT"
         and (reason := _non_narratable(entry, main_spine)) is not None
     }
+
+
+def preflight_narratable_source(entries: list[dict[str, Any]]) -> None:
+    """Reject source that cannot supply the two required nonempty beats."""
+    excluded = _host_omissions(entries)
+    if (
+        sum(
+            entry["kind"] == "CANONICAL_WORK_UNIT" and entry["id"] not in excluded
+            for entry in entries
+        )
+        < 2
+    ):
+        raise HybridStop("hybrid chapter requires at least two narratable source units")
+
+
+def _effective_decisions(
+    entries: list[dict[str, Any]], decisions: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """Apply host omissions while preserving the original audit receipts."""
+    excluded = _host_omissions(entries)
     return {
         sid: {
             "id": sid,

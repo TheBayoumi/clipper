@@ -13,6 +13,7 @@ import wave
 import zipfile
 from dataclasses import replace
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 from clipper.books import (
     acquisition,
@@ -28,7 +29,11 @@ BASE = Path(__file__).resolve().parents[1] / "niches/book-source-candidates-v1.j
 
 
 def synthetic_candidate(
-    tmp_path: Path, *, paragraphs: int = 129, with_image: bool = True
+    tmp_path: Path,
+    *,
+    paragraphs: int = 129,
+    with_image: bool = True,
+    chapter_blocks: tuple[list[str], list[str], list[str]] | None = None,
 ) -> tuple[acquisition.ReviewedCandidate, object]:
     """All prose and image bytes are original synthetic fixtures, never book extracts."""
     candidate = next(
@@ -64,6 +69,8 @@ def synthetic_candidate(
                     f"<p>Invented paragraph {index} describes a reproducible "
                     "synthetic learning example, without borrowing text.</p>"
                 )
+            if chapter_blocks is not None:
+                parts = [f"<p>{escape(text)}</p>" for text in chapter_blocks[chapter]]
             if with_image and chapter == 1:
                 parts.append('<img src="figure.png" alt="diagram is not extracted words"/>')
             z.writestr(
@@ -112,9 +119,15 @@ def synthetic_candidate(
     return selected, RecordedTransport()
 
 
-def ingested(tmp_path: Path, *, paragraphs: int = 129, with_image: bool = True):
+def ingested(
+    tmp_path: Path,
+    *,
+    paragraphs: int = 129,
+    with_image: bool = True,
+    chapter_blocks: tuple[list[str], list[str], list[str]] | None = None,
+):
     candidate, transport = synthetic_candidate(
-        tmp_path, paragraphs=paragraphs, with_image=with_image
+        tmp_path, paragraphs=paragraphs, with_image=with_image, chapter_blocks=chapter_blocks
     )
     runner = BookOrchestrator(tmp_path / "artifacts")
     ingest_result = runner.ingest_candidate(
@@ -126,18 +139,27 @@ def ingested(tmp_path: Path, *, paragraphs: int = 129, with_image: bool = True):
 
 
 def _bundle(
-    tmp_path: Path, *, with_image: bool = True, section_index: int = 0, paragraphs: int = 8
+    tmp_path: Path,
+    *,
+    with_image: bool = True,
+    section_index: int = 0,
+    paragraphs: int = 8,
+    chapter_blocks: tuple[list[str], list[str], list[str]] | None = None,
 ) -> tuple[BookOrchestrator, Path, dict]:
     owner = tmp_path / "owner"
     owner.mkdir()
-    exporter, acquired, _ = ingested(owner, paragraphs=paragraphs, with_image=with_image)
+    exporter, acquired, _ = ingested(
+        owner, paragraphs=paragraphs, with_image=with_image, chapter_blocks=chapter_blocks
+    )
     section = acquired.book.sections[section_index].chapter_id
-    original_plan = whole_book.plan_for(acquired.book, section_ids=(section,))
+    linked = (acquired.book.sections[1].chapter_id,) if chapter_blocks is not None else ()
+    original_plan = whole_book.plan_for(acquired.book, section_ids=(section, *linked))
     filename, digest = selected_scope.export_chapter(
         exporter,
         acquired.analysis_ref_path,
         chapter_number=section_index + 1,
         chapter_section_ids=(section,),
+        linked_section_ids=linked,
     )
     assert hashlib.sha256(filename.read_bytes()).hexdigest() == digest
     target_root = tmp_path / "isolated-host"
@@ -157,10 +179,18 @@ def _bundle(
 
 
 def _selected_hybrid_source(
-    tmp_path: Path, *, section_index: int = 0, paragraphs: int = 8
+    tmp_path: Path,
+    *,
+    section_index: int = 0,
+    paragraphs: int = 8,
+    chapter_blocks: tuple[list[str], list[str], list[str]] | None = None,
 ) -> tuple[BookOrchestrator, Path, Path]:
     runner, selected, _data = _bundle(
-        tmp_path, with_image=True, section_index=section_index, paragraphs=paragraphs
+        tmp_path,
+        with_image=chapter_blocks is None,
+        section_index=section_index,
+        paragraphs=paragraphs,
+        chapter_blocks=chapter_blocks,
     )
     verified = selected_scope.import_chapter(runner.root, selected)
     section = selected_scope._section_manifest(verified.ref, verified.book, verified.work)

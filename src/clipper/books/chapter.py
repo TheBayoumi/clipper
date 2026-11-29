@@ -1553,13 +1553,15 @@ def _complete_reconcile_chunks(
                 normalized = chapter_hybrid._beat_prose([selected[sid] for sid in ids], chunk)
                 chapter_hybrid._reject_unencodable_text(normalized)
             except (ValueError, RecursionError) as error:
-                if attempt == chapter_hybrid.RECONCILE_CHUNK_ATTEMPTS:
-                    raise chapter_hybrid.HybridStop(
-                        "hybrid reconcile chunk exhausted all attempts", expected_ids=ids
-                    ) from None
                 feedback = chapter_hybrid.retry_feedback(error) or {
                     "message": "The reply was invalid."
                 }
+                if attempt == chapter_hybrid.RECONCILE_CHUNK_ATTEMPTS:
+                    message = feedback.get("message", "The reply was invalid.")
+                    raise chapter_hybrid.HybridStop(
+                        f"hybrid reconcile chunk exhausted all attempts: {message}",
+                        expected_ids=ids,
+                    ) from None
                 payload["retry_feedback"] = {
                     **feedback,
                     "expected_ids": ids,
@@ -1919,6 +1921,13 @@ def _stage(
             )
             _verified_owner(root, marker, stage_key, index, owner)
             if merged_completion is not None or index == plan.max_attempts_per_stage:
+                if hybrid_request_identity is not None:
+                    diagnostic = chapter_hybrid.retry_feedback(error) or {}
+                    message = diagnostic.get("message")
+                    if isinstance(message, str):
+                        raise ChapterStop(
+                            f"chapter stage exhausted all recorded attempts ({stage}): {message}"
+                        ) from None
                 raise ChapterStop("chapter stage exhausted all recorded attempts") from None
             previous_owner = owner
             if retry_builder is not None:
@@ -2784,6 +2793,10 @@ def _evaluate_hybrid_chapter(
     if configured is None and not limits.brief_cpu:
         return summary
 
+    ledger_entries = chapter_hybrid.validate_ledger(ledger)
+    if model_profile.active().constrain_audit_json:
+        chapter_hybrid.preflight_narratable_source(ledger_entries)
+
     # A test callback never replaces pinned tokenizer proof for the actual CPU producer.
     authentic = (
         argument_completion is scripting._ORIGINAL_LOCAL_CHAPTER_COMPLETION
@@ -2939,7 +2952,6 @@ def _evaluate_hybrid_chapter(
         return result
 
     replay = expected_brief_identity is not None
-    ledger_entries = chapter_hybrid.validate_ledger(ledger)
     projection = chapter_hybrid.projection(ledger_entries)
     argument_projection = projection
     argument_extra: dict[str, object] = {}
