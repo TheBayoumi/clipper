@@ -1885,6 +1885,16 @@ def _hybrid_output_manifest(
         not isinstance(packet, dict)
         or packet.get("brief_identity") != brief_id
         or packet.get("brief_sha256") != brief["brief_sha256"]
+        or (
+            model_profile.active().constrain_audit_json
+            and (
+                packet.get("beats") != brief["beats"]
+                or any(
+                    type(packet.get(flag)) is not bool or packet[flag] != brief[flag]
+                    for flag in chapter_hybrid.NARRATIVE_FLAGS
+                )
+            )
+        )
         or packet.get("source_ledger_sha256") != source_sha
         or packet.get("producer_identity_sha256") != producer_sha
     ):

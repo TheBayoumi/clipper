@@ -904,8 +904,10 @@ with tarfile.open(archive_path, mode="r:") as source:
                                and r["relative_path"].endswith("/validated.json")]
                 if len(audit_paths) != len(audit_ids):
                     raise ValueError("hybrid local-audit stage inventory differs")
+                constrained = False
                 for audit_id in audit_ids:
-                    stage_artifact("hybrid_audit", audit_id)
+                    audit = stage_artifact("hybrid_audit", audit_id)
+                    constrained |= any("beat_role" in row for row in audit["payload"]["decisions"])
                 reconcile = stage_artifact("hybrid_reconcile", verified_ids["brief_identity"])
                 for stage, field in (("adaptation","adaptation_identity"),
                                      ("chapter_script","script_identity"),
@@ -954,6 +956,30 @@ with tarfile.open(archive_path, mode="r:") as source:
                 if paths.get(packet_path,{}).get("kind") != "review":
                     raise ValueError("hybrid review packet not recovered")
                 packet = member_json(packet_path, 1_000_000)
+                brief = reconcile["payload"]
+                flags = {"hook_present", "payoff_present", "loop_present", "loop_in_final",
+                         "narrative_complete"}
+                beat_fields = {"beat_id", "meaning", "qualification", "causal_link",
+                               "spans", "essential", "unit_id"}
+                if constrained:
+                    beat_fields |= {"narrative_role", "loop_ending"}
+                    brief_digest = hashlib.sha256(
+                        (json.dumps({k:v for k,v in brief.items() if k != "brief_sha256"},
+                                    ensure_ascii=False,sort_keys=True,separators=(",", ":"))
+                         +"\n").encode("utf-8")
+                    ).hexdigest()
+                    if (brief.get("brief_sha256") != brief_digest
+                        or any(type(brief.get(k)) is not bool or type(packet.get(k)) is not bool
+                               or packet[k] != brief[k] for k in flags)
+                        or packet.get("beats") != brief.get("beats")
+                        or any(beat.get("narrative_role") not in ("hook","setup","lesson","payoff")
+                               or type(beat.get("loop_ending")) is not bool
+                               for beat in brief["beats"])):
+                        raise ValueError("hybrid review narrative metadata differs")
+                elif flags.intersection(brief) or flags.intersection(packet):
+                    raise ValueError("unexpected hybrid review narrative flags")
+                if any(set(beat) != beat_fields for beat in brief["beats"]):
+                    raise ValueError("hybrid review beat fields differ")
                 if (packet.get("chapter") != number
                     or packet.get("brief_identity") != verified_ids["brief_identity"]
                     or packet.get("source_ledger_sha256") != ledger_row["sha256"]

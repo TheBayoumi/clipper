@@ -580,7 +580,9 @@ def _stored_audits(
     return audits
 
 
-@pytest.mark.parametrize("case", ["observed", "duplicate", "unknown", "no_evidence", "restore"])
+@pytest.mark.parametrize(
+    "case", ["observed", "duplicate", "unknown", "no_evidence", "restore", "contradictory"]
+)
 def test_constrained_reconcile_normalizes_amendments(case: str) -> None:
     ledger = _ledger(25)
     audits = _stored_audits(ledger, {}, {"s0002"})
@@ -596,25 +598,30 @@ def test_constrained_reconcile_normalizes_amendments(case: str) -> None:
     # Even an incorrect from field on a no-op is ignored.
     response["amendments"] = [{**change, "id": "s0003", "to": "keep"}, change]
     if case == "duplicate":
-        response["amendments"].append({**change, "to": "keep"})
+        response["amendments"].extend([dict(change), {**change, "to": "keep"}])
+    elif case == "contradictory":
+        response["amendments"].append({**change, "to": "compress"})
     elif case == "unknown":
         change["id"] = "s9999"
     elif case == "no_evidence":
         change["evidence"] = []
     argument = _argument(ledger)
     with model_profile.use(replace(model_profile.active(), constrain_audit_json=True)):
-        if case in {"unknown", "no_evidence"}:
+        if case in {"unknown", "no_evidence", "restore", "contradictory"}:
             message = (
-                "explicit grounded change" if case == "unknown" else "no exact supporting spans"
+                "no exact supporting spans" if case == "no_evidence" else "explicit grounded change"
             )
-            with pytest.raises(hybrid.HybridStop, match=message):
+            with pytest.raises(hybrid.HybridStop, match=message) as rejected:
                 hybrid.reconcile(response, ledger, argument, audits)
+            assert hybrid.retry_feedback(rejected.value) == {
+                "reason": "STRUCTURE_INVALID",
+                "message": str(rejected.value),
+            }
             return
         pending = hybrid.reconcile(response, ledger, argument, audits, defer_regrouped_prose=True)
         revised = pending["revised_host_beats"]
         assert revised != groups
-        actual = "omit" if case == "restore" else "keep"
-        assert pending["proposal"]["amendments"] == [{**change, "from": actual}]
+        assert pending["proposal"]["amendments"] == [{**change, "from": "keep"}]
         with pytest.raises(hybrid.HybridStop):
             hybrid.reconcile(pending["proposal"], ledger, argument, audits)
         brief = hybrid.reconcile(
@@ -622,9 +629,8 @@ def test_constrained_reconcile_normalizes_amendments(case: str) -> None:
         )
     row = next(row for row in brief["coverage"] if row["id"] == change["id"])
     assert row["decision"] == change["to"]
-    assert bool(row["beat_ids"]) == (case == "restore")
-    if case == "restore":
-        assert row["beat_role"] == "setup"
+    assert row["beat_ids"] == []
+    assert "beat_role" not in row
 
 
 def test_constrained_reconcile_groups_run_16_shape_in_source_order() -> None:
@@ -689,21 +695,100 @@ def test_constrained_reconcile_groups_run_16_shape_in_source_order() -> None:
         any(roles.get(sid) in {"hook", "turn", "lesson", "payoff"} for sid in group["unit_ids"])
         for group in groups
     ]
-    assert brief["beats"][-1]["qualification"].startswith("Loop ending. ")
+    assert brief["beats"][-1]["loop_ending"] is True
+    assert brief["beats"][-1]["qualification"] == response["beats"][-1]["qualification"]
+    assert brief["narrative_complete"] is True
     assert all(len(row["beat_ids"]) == int(row["decision"] != "omit") for row in brief["coverage"])
 
 
-def test_constrained_beat_plan_merges_short_tail_and_rejects_incompatible_bounds() -> None:
-    ledger = _ledger(15)
-    audits = _stored_audits(ledger, {"s0015": "loop"}, set())
-    groups = hybrid.constrained_beat_plan(ledger, audits, 2)
-    assert [len(beat["unit_ids"]) for beat in groups] == [8, 7]
-    assert groups[-1]["loop_ending"]
-    with pytest.raises(hybrid.HybridStop, match="planned beat count"):
-        hybrid.constrained_beat_plan(ledger, audits, 1)
-    late_hook = _stored_audits(ledger, {"s0015": "hook"}, set())
-    with pytest.raises(hybrid.HybridStop, match="first chronological beat"):
-        hybrid.constrained_beat_plan(ledger, late_hook, 20)
+@pytest.mark.parametrize(
+    ("roles", "group_roles", "loop_in_final"),
+    [
+        (
+            ["hook", "setup", "loop", "lesson", "lesson", "lesson"],
+            ["hook", "setup", "payoff", "lesson"],
+            False,
+        ),
+        (["setup"] * 90, ["setup"] * 12, False),
+        (["hook", "setup", "lesson", "loop"], ["hook", "setup", "payoff"], True),
+        (["setup", "hook", "payoff", "loop"], ["setup", "hook", "payoff"], True),
+    ],
+)
+def test_constrained_narrative_flags_follow_chronological_roles(
+    roles: list[str], group_roles: list[str], loop_in_final: bool
+) -> None:
+    ledger = _ledger(len(roles))
+    audits = _stored_audits(
+        ledger, {f"s{index:04d}": role for index, role in enumerate(roles, 1)}, set()
+    )
+    groups = hybrid.constrained_beat_plan(ledger, audits, 20)
+    response = {**_prose(groups), "amendments": [], "resolutions": []}
+    with model_profile.use(replace(model_profile.active(), constrain_audit_json=True)):
+        with pytest.raises(hybrid.HybridStop, match="planned beat count"):
+            hybrid.constrained_beat_plan(ledger, audits, len(groups) - 1)
+        brief = hybrid.reconcile(response, ledger, _argument(ledger), audits)
+        packet = hybrid.human_review_packet(brief, ledger)
+        forged = copy.deepcopy(brief)
+        forged["beats"][0]["unknown"] = True
+        forged["brief_sha256"] = hybrid.digest(
+            {key: value for key, value in forged.items() if key != "brief_sha256"}
+        )
+        with pytest.raises(hybrid.HybridStop, match="unexpected fields"):
+            hybrid.human_review_packet(forged, ledger)
+    assert [beat["narrative_role"] for beat in brief["beats"]] == group_roles
+    assert [beat["loop_ending"] for beat in brief["beats"]] == (
+        [False] * (len(groups) - 1) + [loop_in_final]
+    )
+    assert [span["id"] for beat in brief["beats"] for span in beat["spans"]] == [
+        f"s{index:04d}" for index in range(1, len(roles) + 1)
+    ]
+    expected = {
+        "hook_present": "hook" in roles,
+        "payoff_present": "payoff" in roles,
+        "loop_present": "loop" in roles,
+        "loop_in_final": loop_in_final,
+        "narrative_complete": False,
+        "publish_eligible": False,
+    }
+    assert {key: brief[key] for key in expected} == expected
+    assert {key: packet[key] for key in expected} == expected
+    assert packet["beats"] == brief["beats"]
+
+
+@pytest.mark.parametrize("own_amendment_link", [True, False])
+def test_constrained_materialized_span_prefers_amended_then_audit_evidence(
+    own_amendment_link: bool,
+) -> None:
+    ledger = _ledger(25)
+    audits = _stored_audits(ledger, {"s0001": "hook"}, set())
+    groups = hybrid.constrained_beat_plan(ledger, audits, 20)
+    original = audits[0]["decisions"][0]["evidence"][0]
+    link = {
+        "id": "s0001" if own_amendment_link else "s0002",
+        "start": 1,
+        "end": 21,
+        "role": "COUNTEREXAMPLE",
+    }
+    response = {
+        **_prose(groups),
+        "amendments": [
+            {
+                "id": "s0001",
+                "from": "keep",
+                "to": "compress",
+                "reason": "Focus on the strongest counterexample.",
+                "evidence": [link],
+            }
+        ],
+        "resolutions": [],
+    }
+    with model_profile.use(replace(model_profile.active(), constrain_audit_json=True)):
+        brief = hybrid.reconcile(response, ledger, _argument(ledger), audits)
+    assert brief["coverage"][0]["decision"] == "compress"
+    assert brief["coverage"][0]["evidence"] == [link]
+    span = brief["beats"][0]["spans"][0]
+    expected = link if own_amendment_link else original
+    assert {key: span[key] for key in expected} == expected
 
 
 def test_gap_cannot_be_cited_or_retained() -> None:
@@ -2000,6 +2085,24 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
     for number in (1, 7):
         packet_path = private / "private-host" / f"chapter-{number}-review-packet.json"
         packet = json.loads(packet_path.read_bytes())
+        if constrained_json:
+            assert packet["narrative_complete"] is False
+            assert packet["hook_present"] is True
+            original_packet = packet_path.read_bytes()
+            packet["narrative_complete"] = True
+            packet_path.write_bytes(evaluation._json_bytes(packet))
+            try:
+                block = inputs[f"chapter_{number}"]
+                with pytest.raises(chapter_host.PrivateHostStop, match="review packet changed"):
+                    chapter_host._hybrid_output_manifest(
+                        runner.root, number, block["bundle_sha256"], block["scope_sha256"]
+                    )
+            finally:
+                packet_path.write_bytes(original_packet)
+            packet["narrative_complete"] = False
+        else:
+            assert hybrid.NARRATIVE_FLAGS.isdisjoint(packet)
+            assert all("narrative_role" not in beat for beat in packet["beats"])
         approval = packet["review_template"]
         approval["reviewer"] = "Synthetic human (test fixture only)"
         for unit in approval["unit_decisions"]:
@@ -2164,6 +2267,7 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
         "chapter_direction_payload",
         "final_result",
         "human_review",
+        *(("review_narrative",) if constrained_json else ()),
         "wav",
     ):
         forged = dict(original_members)
@@ -2184,7 +2288,7 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
                 "chapter_script_payload": "chapter_script",
                 "chapter_direction_payload": "chapter_direction",
             }.get(attack)
-            kind = "text" if stage_attack else attack
+            kind = "text" if stage_attack else "review" if attack == "review_narrative" else attack
             item = next(
                 row
                 for row in listing["chapters"][0]["files"]
@@ -2202,7 +2306,9 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
                 forged[path] += b"tampered-real-narration-reference"
             else:
                 evidence = json.loads(forged[path])
-                if attack == "human_review":
+                if attack == "review_narrative":
+                    evidence["narrative_complete"] = True
+                elif attack == "human_review":
                     evidence["review"]["reviewer"] = "Unauthorized archive-side editor"
                 elif attack == "source_ledger":
                     evidence["identity"]["selected_bundle_sha256"] = "0" * 64
