@@ -192,6 +192,26 @@ def _injected_hybrid_response(kind: str, request: dict[str, object]) -> str:
             }
         )
     if kind == "reconcile":
+        if "host_beats" in context:
+            return json.dumps(
+                {
+                    "argument": "The whole source is preserved as one revisable causal argument.",
+                    **(
+                        {"amendments": [], "resolutions": []}
+                        if "accepted_amendments" not in context
+                        else {}
+                    ),
+                    "beats": [
+                        {
+                            "beat_id": beat["beat_id"],
+                            "meaning": "A source-grounded, still unreviewed argument.",
+                            "qualification": "A limitation expressed as a faithful paraphrase.",
+                            "causal_link": "Connect this source with the next original passage.",
+                        }
+                        for beat in context["host_beats"]
+                    ],
+                }
+            )
         entries = [item for item in context["complete_original_source"] if item[1] == "text"]
         halfway = max(1, len(entries) // 2)
         groups = [entries[:halfway], entries[halfway:]]

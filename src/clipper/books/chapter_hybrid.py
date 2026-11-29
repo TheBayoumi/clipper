@@ -43,6 +43,18 @@ MAX_ARGUMENT_BATCHES = 32
 MAX_BATCH_POINTS = 8
 MAX_BATCH_POINT_CHARS = 12_000
 MAX_SPANS_PER_BEAT = 24
+CONSTRAINED_BEAT_SIZE = 8
+_LOOP_QUALIFICATION_PREFIX = "Loop ending. "
+# Each audit role defines its grouping class, fallback span role and essential status.
+BEAT_ROLES = {
+    "hook": ("hook", "AUTHOR_EXAMPLE", True),
+    "setup": ("setup", "ASSERTION", False),
+    "example": ("setup", "AUTHOR_EXAMPLE", False),
+    "turn": ("lesson", "ASSERTION", True),
+    "lesson": ("lesson", "ASSERTION", True),
+    "payoff": ("payoff", "ASSERTION", True),
+    "loop": ("payoff", "ASSERTION", False),
+}
 MAX_AUDIT_RAW_BYTES = 100_000
 CHAT_TEMPLATE_CONTRACT = "pinned-qwen-chat-enable-thinking-false-v1"
 MAX_REQUEST_BYTES = 280_000
@@ -352,11 +364,21 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
         shape = (
             "Reply with one JSON object in this key order: audit_id, core_ids, decisions, "
             "disagreements. Copy audit_id and core_ids from the window. "
-            "Use row keys id, decision, reason, evidence in that order. "
+            "Use row keys id, decision, reason, evidence in that order, followed by beat_role "
+            "only for keep or compress. "
+            f"Choose beat_role from these exact values: {_json(list(BEAT_ROLES))}. "
+            "Use hook only at the opening of the chapter, never at the opening of a later window. "
+            "Use setup for context, example for illustration, turn for a shift, "
+            "lesson for a takeaway, and payoff for a resolution near the chapter's end. "
+            "Use loop for ending material that returns to the opening idea. The last_audit_id "
+            "identifies the final window when supplied. "
+            "Keep related neighboring rows in the same role class. Cite the row itself "
+            "and choose the evidence role that describes what its text actually does. "
             f"For keep or compress, give 1 to {CONSTRAINED_MAX_LINKS} evidence links and "
             f"choose a reason from these exact sentences: {_json(CONSTRAINED_REASONS)}. "
             f"For omit, give evidence [] and use this exact reason: {_json(OMIT_REASON)}. "
-            "Keep or compress text that carries the chapter's argument. "
+            "Keep or compress text that carries the chapter's argument. Retain at least one "
+            "row if this window has citable text. "
             f"Blank text and text longer than {MAX_SPAN_CHARS} characters must be omitted. "
             f"For gap rows, omit with evidence [] and use this exact reason: {_json(GAP_REASON)}. "
             "Set disagreements to []. Each evidence link has keys id and role in that order. "
@@ -378,6 +400,8 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
         )
     guidance = _STAGE_GUIDANCE.get(stage, "")
     constrained_reconcile = stage == "reconcile" and model_profile.active().constrain_audit_json
+    if constrained_audit:
+        guidance = "Give exactly one decision for every core id, in core_ids order."
     if constrained_reconcile:
         if isinstance(feedback, dict) and feedback.get("message") == _UNGROUNDED_AMENDMENT:
             guidance += (
@@ -386,14 +410,28 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
             )
             feedback = None
         guidance += (
-            "The local audit decisions are final unless changed by an amendment. "
-            "Propose only amendments that change a row's decision and give supporting evidence. "
-            "Do not list rows you leave as they are. An empty amendments list is correct when "
-            "nothing changes. Copy the audit decision into each amendment's from field. "
-            "The host uses the audit decision as the previous decision. "
-            "The host will group every kept unit you do not list, so list only the units "
-            "that anchor each beat. Do not write resolutions unless the audits list "
-            "disagreements."
+            (
+                "The local audit decisions are final unless changed by an amendment. "
+                "Propose only amendments that change a row's decision and "
+                "give supporting evidence. "
+                "Do not list rows you leave as they are. An empty amendments list is correct when "
+                "nothing changes. Copy the audit decision into each amendment's from field. "
+                "The host uses the audit decision as the previous decision. "
+                "Set resolutions to [] unless the audits list disagreements."
+            )
+            if "accepted_amendments" not in data
+            else (
+                "The host has applied the accepted amendments. Write the final argument and "
+                "beat prose for this revised grouping."
+            )
+        )
+        guidance += (
+            "Write one prose entry for each host_beats entry, in the same order, keyed by "
+            "beat_id. Use its listed units to write meaning, preserve author qualifications, "
+            "and explain how the beat connects to the neighboring argument. "
+            "Use existing source qualifications or describe their scope. A loop ending "
+            "should return to the opening idea. Keep each field to a short sentence. "
+            "The host owns beat membership, span roles, and essential flags."
         )
     if stage == "argument" and "batch_points" in data:
         guidance += (
@@ -453,9 +491,13 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
         if isinstance(core_ids, list):
             guidance += (
                 f" Write exactly {len(core_ids)} decisions rows, one for each id in core_ids, in "
-                "that order. Each row has all four fields: id (copied from core_ids), decision, "
-                + ("reason" if constrained_audit else "reason (a short sentence)")
-                + " and evidence (a list; empty for a gap)."
+                "that order."
+                if constrained_audit
+                else (
+                    f" Write exactly {len(core_ids)} decisions rows, one for each id in core_ids, "
+                    "in that order. Each row has all four fields: id (copied from core_ids), "
+                    "decision, reason (a short sentence) and evidence (a list; empty for a gap)."
+                )
             )
     user = (
         f"{_INPUT_MARK}{_json(data)}{_TASK_MARK} write the {stage} answer for the input above.\n"
@@ -618,12 +660,16 @@ def audit_reply_schema(window: dict[str, object]) -> dict[str, Any]:
                 "minItems": 1,
                 "maxItems": CONSTRAINED_MAX_LINKS,
             },
+            beat_role={"type": "string", "enum": list(BEAT_ROLES)},
         )
         decisions.append({"anyOf": [retain, omit]})
+    decision_array = positions(decisions)
+    if evidence_ids:
+        decision_array["not"] = {"items": {"properties": {"decision": literal("omit")}}}
     schema = obj(
         audit_id=literal(window["audit_id"]),
         core_ids=positions([literal(sid) for sid in core]),
-        decisions=positions(decisions),
+        decisions=decision_array,
         disagreements=empty_array,
     )
 
@@ -1319,6 +1365,7 @@ def validate_audit(
     window: dict[str, object],
     *,
     constrained_json: bool = False,
+    stored_evidence: bool = False,
 ) -> dict[str, Any]:
     source = {entry["id"]: entry for entry in validate_ledger(ledger)}
     core = window["core_ids"]
@@ -1333,30 +1380,30 @@ def validate_audit(
     else:
         _settle_audit_decisions(data, core, source)
     decisions = _list(data["decisions"], len(core))
+    fields = {"id", "decision", "reason", "evidence"}
     if (
         constrained_json
-        and [_object(row, {"id", "decision", "reason", "evidence"})["id"] for row in decisions]
-        != core
+        and [row.get("id") if isinstance(row, dict) else None for row in decisions] != core
     ):
         raise HybridStop("hybrid audit decision order or coverage changed")
-
-    if constrained_json:
-        text_rows = [
-            row
-            for row in decisions
-            if source.get(row["id"], {}).get("kind") == "CANONICAL_WORK_UNIT"
-        ]
-        if text_rows and all(row["decision"] == "omit" for row in text_rows):
-            raise HybridStop(_ALL_TEXT_OMITTED)
 
     def check_links(links: list[Any]) -> None:
         if constrained_json:
             for link in links:
-                _object(link, {"id", "role"})
+                _object(link, {"id", "start", "end", "role"} if stored_evidence else {"id", "role"})
 
     seen: set[str] = set()
     for value in decisions:
-        item = _object(value, {"id", "decision", "reason", "evidence"})
+        retained = (
+            constrained_json
+            and isinstance(value, dict)
+            and value.get("decision") in ("keep", "compress")
+        )
+        item = _object(value, fields | {"beat_role"} if retained else fields)
+        if retained and (
+            not isinstance(item["beat_role"], str) or item["beat_role"] not in BEAT_ROLES
+        ):
+            raise HybridStop("hybrid retained text requires a valid beat role")
         sid = item["id"]
         if (
             not isinstance(sid, str)
@@ -1374,8 +1421,8 @@ def validate_audit(
         evidence = _list(item["evidence"], 12)
         if constrained_json:
             if source[sid]["kind"] != "CANONICAL_WORK_UNIT":
-                if evidence:
-                    raise HybridStop("hybrid unresolved original gap cannot have evidence")
+                if evidence or item["reason"] != GAP_REASON:
+                    raise HybridStop("hybrid unresolved original gap requires its fixed omit row")
             elif item["decision"] == "omit":
                 if evidence or item["reason"] != OMIT_REASON:
                     raise HybridStop(
@@ -1393,7 +1440,17 @@ def validate_audit(
         evidence[:] = _canonical_spans(evidence, source, f"decision:{sid}", core=expected)
     if seen != expected:
         raise HybridStop("hybrid audit silently omitted original units")
-    disagreements = _list(data["disagreements"], 24)
+    if (
+        constrained_json
+        and any(
+            source[sid]["kind"] == "CANONICAL_WORK_UNIT"
+            and _audit_text_can_be_cited(source[sid]["text"])
+            for sid in core
+        )
+        and all(row["decision"] == "omit" for row in decisions)
+    ):
+        raise HybridStop(_ALL_TEXT_OMITTED)
+    disagreements = _list(data["disagreements"], 0 if constrained_json else 24)
     for index, value in enumerate(disagreements, 1):
         item = _object(value, {"id", "issue", "proposed_change", "evidence"})
         if item["id"] != f"{window['audit_id']}-d{index:02d}":
@@ -1409,11 +1466,128 @@ def validate_audit(
     return data
 
 
+def _build_beats(
+    entries: list[dict[str, Any]], decisions: dict[str, dict[str, Any]], max_beats: int
+) -> list[dict[str, Any]]:
+    """Group retained ledger units in source order using their audit roles."""
+    groups: list[dict[str, Any]] = []
+    loop_group: dict[str, Any] | None = None
+    for entry in entries:
+        sid = entry["id"]
+        row = decisions[sid]
+        if row["decision"] == "omit":
+            continue
+        role = row["beat_role"]
+        group_class, _, _ = BEAT_ROLES[role]
+        if (
+            not groups
+            or groups[-1]["role"] != group_class
+            or len(groups[-1]["unit_ids"]) == CONSTRAINED_BEAT_SIZE
+        ):
+            if role == "hook" and groups:
+                raise HybridStop("hybrid hook units must fit in the first chronological beat")
+            groups.append(
+                {"beat_id": f"beat-{len(groups) + 1:03d}", "role": group_class, "unit_ids": []}
+            )
+        groups[-1]["unit_ids"].append(sid)
+        if role == "loop":
+            loop_group = groups[-1]
+    if len(groups) > 2:
+        tail, prior = groups[-1], groups[-2]
+        if (
+            len(tail["unit_ids"]) < 3
+            and prior["role"] != "hook"
+            and len(prior["unit_ids"]) + len(tail["unit_ids"]) <= CONSTRAINED_BEAT_SIZE
+        ):
+            prior["unit_ids"].extend(groups.pop()["unit_ids"])
+            if loop_group is tail:
+                loop_group = prior
+    if not 2 <= len(groups) <= max_beats:
+        raise HybridStop("hybrid chronological grouping falls outside the planned beat count")
+    for group in groups:
+        group["loop_ending"] = group is loop_group
+    return groups
+
+
+def _indexed_decisions(audits: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {row["id"]: row for audit in audits for row in audit["decisions"]}
+
+
+def constrained_beat_plan(
+    ledger: dict[str, Any], audits: list[dict[str, Any]], max_beats: int
+) -> list[dict[str, Any]]:
+    """Plan reconcile input from the already validated audit receipts."""
+    return _build_beats(validate_ledger(ledger), _indexed_decisions(audits), max_beats)
+
+
+def _beat_prose(raw: object, groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    prose = _list(raw, len(groups))
+    if len(prose) != len(groups):
+        raise HybridStop("hybrid reconcile must describe exactly the host beats")
+    for value, group in zip(prose, groups, strict=True):
+        beat = _object(value, {"beat_id", "meaning", "qualification", "causal_link"})
+        if beat["beat_id"] != group["beat_id"]:
+            raise HybridStop("hybrid reconcile changed host beat order or identity")
+        for field in ("meaning", "qualification", "causal_link"):
+            limit = 1000
+            if field == "qualification" and group["loop_ending"]:
+                limit -= len(_LOOP_QUALIFICATION_PREFIX)
+            if _is_placeholder(_text(beat[field], limit)):
+                raise HybridStop("hybrid response repeated a contract placeholder")
+    return prose
+
+
+def _materialize_beats(
+    groups: list[dict[str, Any]],
+    prose: list[dict[str, Any]],
+    source: dict[str, dict[str, Any]],
+    original: dict[str, dict[str, Any]],
+    decisions: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    beats = []
+    for group, text in zip(groups, prose, strict=True):
+        spans = []
+        essential = False
+        for sid in group["unit_ids"]:
+            _, fallback, required = BEAT_ROLES[decisions[sid]["beat_role"]]
+            evidence = next((link for link in original[sid]["evidence"] if link["id"] == sid), None)
+            if evidence is None:
+                # An amended-in unit may need a bounded slice of a long original.
+                raw = source[sid]["text"]
+                start = min(len(raw) - len(raw.lstrip()), max(0, len(raw) - MAX_SPAN_CHARS))
+                evidence = {
+                    "id": sid,
+                    "start": start,
+                    "end": min(start + MAX_SPAN_CHARS, len(raw)),
+                    "role": fallback,
+                }
+            spans.append(_span(evidence, source))
+            essential |= required
+        qualification = text["qualification"]
+        if group["loop_ending"]:
+            qualification = _LOOP_QUALIFICATION_PREFIX + qualification
+        beats.append(
+            {
+                **text,
+                "qualification": qualification,
+                "spans": spans,
+                "essential": essential,
+                "unit_id": spans[0]["original_source_id"],
+            }
+        )
+    return beats
+
+
 def reconcile(
     raw: object,
     ledger: dict[str, Any],
     argument: dict[str, Any],
     audits: list[dict[str, Any]],
+    *,
+    max_beats: int | None = None,
+    defer_regrouped_prose: bool = False,
+    revised_prose: object = None,
+    proposal_identity: str | None = None,
 ) -> dict[str, Any]:
     """Use only actual model decisions and explicit grounded amendments."""
     entries = validate_ledger(ledger)
@@ -1422,10 +1596,18 @@ def reconcile(
     windows = audit_windows(ledger)
     if len(audits) != len(windows):
         raise HybridStop("hybrid audits are incomplete")
+    constrained_reconcile = model_profile.active().constrain_audit_json
+    beat_limit = MAX_BEATS if max_beats is None else max_beats
     original: dict[str, dict[str, Any]] = {}
     disputes: set[str] = set()
     for audit, window in zip(audits, windows, strict=True):
-        checked = validate_audit(audit, ledger, window)
+        checked = validate_audit(
+            audit,
+            ledger,
+            window,
+            constrained_json=constrained_reconcile,
+            stored_evidence=constrained_reconcile,
+        )
         for decision in checked["decisions"]:
             sid = decision["id"]
             if sid in original:
@@ -1441,7 +1623,8 @@ def reconcile(
     decisions = {sid: dict(value) for sid, value in original.items()}
     edited: set[str] = set()
     amendments = _list(data["amendments"], MAX_ENTRIES)
-    constrained_reconcile = model_profile.active().constrain_audit_json
+    if constrained_reconcile:
+        _reject_unencodable_text(data)
     normalized: list[dict[str, Any]] = []
     for value in amendments:
         amendment = _object(value, {"id", "from", "to", "reason", "evidence"})
@@ -1478,6 +1661,11 @@ def reconcile(
             "evidence": amendment["evidence"],
         }
         if constrained_reconcile:
+            if amendment["to"] == "omit":
+                decisions[sid].pop("beat_role", None)
+            else:
+                # An omitted unit has no audit role. Use a neutral class if restored.
+                decisions[sid].setdefault("beat_role", "setup")
             normalized.append(amendment)
     if constrained_reconcile:
         data["amendments"] = normalized
@@ -1511,76 +1699,62 @@ def reconcile(
     beats: list[dict[str, Any]] = []
     linked: set[str] = set()
     beat_links: dict[str, list[str]] = {sid: [] for sid in source}
-    for index, value in enumerate(_list(data["beats"], MAX_BEATS), 1):
-        beat = _object(
-            value, {"beat_id", "spans", "meaning", "qualification", "causal_link", "essential"}
-        )
-        if beat["beat_id"] != f"beat-{index:03d}" or type(beat["essential"]) is not bool:
-            raise HybridStop("hybrid beat identity or essential flag invalid")
-        for key in ("meaning", "causal_link"):
-            _text(beat[key], 1000)
-        if not isinstance(beat["qualification"], str) or len(beat["qualification"]) > 1000:
-            raise HybridStop("hybrid beat qualification malformed")
-        spans = _list(beat["spans"], MAX_SPANS_PER_BEAT)
-        if not spans:
-            raise HybridStop("hybrid beat cannot lack original source evidence")
-        _canonical_spans(spans, source, f"beat:{beat['beat_id']}")
-        expanded: list[dict[str, Any]] = []
-        ref_keys: list[tuple[Any, ...]] = []
-        for item in spans:
-            span = _span(item, source)
-            span_key = (span["id"], span["start"], span["end"], span["role"])
-            is_ref = isinstance(item, dict) and "start" not in item
-            if decisions[span["id"]]["decision"] == "omit":
-                raise HybridStop("hybrid beat cites editorially omitted source")
-            linked.add(span["id"])
-            if beat["beat_id"] not in beat_links[span["id"]]:
-                beat_links[span["id"]].append(beat["beat_id"])
-            seen = any(
-                (prior["id"], prior["start"], prior["end"], prior["role"]) == span_key
-                for prior in expanded
-            )
-            if (is_ref and seen) or (not is_ref and span_key in ref_keys):
-                continue
-            if is_ref:
-                ref_keys.append(span_key)
-            expanded.append(span)
-        beats.append({**beat, "spans": expanded, "unit_id": expanded[0]["original_source_id"]})
-    if len(beats) < 2:
-        raise HybridStop("hybrid coherent chapter requires multiple source-linked beats")
     if constrained_reconcile:
-        beat_indexes = {beat["beat_id"]: index for index, beat in enumerate(beats)}
-        anchor = 0
-        for sid, entry in source.items():
-            if sid in linked:
-                anchor = beat_indexes[beat_links[sid][0]]
-                continue
-            if decisions[sid]["decision"] == "omit":
-                continue
-            # Use the closest earlier model anchor. Wrap around to use available capacity.
-            for offset in range(len(beats)):
-                beat = beats[(anchor + offset) % len(beats)]
-                if len(beat["spans"]) < MAX_SPANS_PER_BEAT:
-                    break
-            else:
-                raise HybridStop("hybrid cannot attach kept source units: all beats are full")
-            source_text = entry["text"]
-            start = 0
-            if len(source_text) > MAX_SPAN_CHARS:
-                start = len(source_text) - len(source_text.lstrip())
-                start = min(start, len(source_text) - MAX_SPAN_CHARS)
-            span = _span(
-                {
-                    "id": sid,
-                    "start": start,
-                    "end": min(start + MAX_SPAN_CHARS, len(source_text)),
-                    "role": "ASSERTION",
-                },
-                source,
+        initial_groups = _build_beats(entries, original, beat_limit)
+        prose = _beat_prose(data["beats"], initial_groups)
+        groups = _build_beats(entries, decisions, beat_limit) if normalized else initial_groups
+        if groups != initial_groups:
+            if defer_regrouped_prose:
+                return {"proposal": data, "revised_host_beats": groups}
+            revised = _object(revised_prose, {"argument", "beats"})
+            _reject_unencodable_text(revised)
+            if _is_placeholder(_text(revised["argument"], 3500)):
+                raise HybridStop("hybrid response repeated a contract placeholder")
+            prose = _beat_prose(revised["beats"], groups)
+            data = {**data, **revised}
+        beats = _materialize_beats(groups, prose, source, original, decisions)
+        for group in groups:
+            for sid in group["unit_ids"]:
+                linked.add(sid)
+                beat_links[sid].append(group["beat_id"])
+    else:
+        for index, value in enumerate(_list(data["beats"], MAX_BEATS), 1):
+            beat = _object(
+                value, {"beat_id", "spans", "meaning", "qualification", "causal_link", "essential"}
             )
-            beat["spans"].append({**span, "host_attached": True})
-            linked.add(sid)
-            beat_links[sid].append(beat["beat_id"])
+            if beat["beat_id"] != f"beat-{index:03d}" or type(beat["essential"]) is not bool:
+                raise HybridStop("hybrid beat identity or essential flag invalid")
+            for key in ("meaning", "causal_link"):
+                _text(beat[key], 1000)
+            if not isinstance(beat["qualification"], str) or len(beat["qualification"]) > 1000:
+                raise HybridStop("hybrid beat qualification malformed")
+            spans = _list(beat["spans"], MAX_SPANS_PER_BEAT)
+            if not spans:
+                raise HybridStop("hybrid beat cannot lack original source evidence")
+            _canonical_spans(spans, source, f"beat:{beat['beat_id']}")
+            expanded: list[dict[str, Any]] = []
+            ref_keys: list[tuple[Any, ...]] = []
+            for item in spans:
+                span = _span(item, source)
+                span_key = (span["id"], span["start"], span["end"], span["role"])
+                is_ref = isinstance(item, dict) and "start" not in item
+                if decisions[span["id"]]["decision"] == "omit":
+                    raise HybridStop("hybrid beat cites editorially omitted source")
+                linked.add(span["id"])
+                if beat["beat_id"] not in beat_links[span["id"]]:
+                    beat_links[span["id"]].append(beat["beat_id"])
+                seen = any(
+                    (prior["id"], prior["start"], prior["end"], prior["role"]) == span_key
+                    for prior in expanded
+                )
+                if (is_ref and seen) or (not is_ref and span_key in ref_keys):
+                    continue
+                if is_ref:
+                    ref_keys.append(span_key)
+                expanded.append(span)
+            beats.append({**beat, "spans": expanded, "unit_id": expanded[0]["original_source_id"]})
+        if len(beats) < 2:
+            raise HybridStop("hybrid coherent chapter requires multiple source-linked beats")
     for sid, decision in decisions.items():
         if (decision["decision"] != "omit") != (sid in linked):
             raise HybridStop("hybrid final beat grouping contradicts complete source coverage")
@@ -1608,6 +1782,8 @@ def reconcile(
         "resolutions": data["resolutions"],
         "publish_eligible": False,
     }
+    if proposal_identity is not None:
+        brief["reconciliation_proposal_identity"] = proposal_identity
     brief["brief_sha256"] = digest(brief)
     return brief
 

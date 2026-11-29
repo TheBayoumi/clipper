@@ -837,6 +837,8 @@ def prefix_for(request: dict[str, object], tokenizer: Any, revision: str) -> Any
 
 def audit_parser(schema: dict[str, Any], module: Any, *, config: Any = None) -> Any:
     """Compose fixed arrays around LMFE 0.11.3's homogeneous JSON parsers."""
+    if config is None:
+        config = module.CharacterLevelParserConfig(force_json_field_order=True)
     parts: list[Any] = []
     after_json = False
 
@@ -852,7 +854,30 @@ def audit_parser(schema: dict[str, Any], module: Any, *, config: Any = None) -> 
 
     def append(node: dict[str, Any]) -> None:
         nonlocal after_json
-        if "anyOf" in node:
+        if "not" in node and isinstance(node.get("items"), list):
+            # Each branch fixes the first retained row. After that position the
+            # ordinary keep/compress/omit alternatives apply independently.
+            rows = node["items"]
+            append(
+                {
+                    "anyOf": [
+                        {
+                            "type": "array",
+                            "items": [
+                                *(
+                                    row["anyOf"][1] if "anyOf" in row else row
+                                    for row in rows[:index]
+                                ),
+                                candidate["anyOf"][0],
+                                *rows[index + 1 :],
+                            ],
+                        }
+                        for index, candidate in enumerate(rows)
+                        if "anyOf" in candidate
+                    ]
+                }
+            )
+        elif "anyOf" in node:
             # Compose each branch so fixed empty arrays keep their exact grammar.
             branches = []
             initial_after_json = after_json
@@ -904,7 +929,9 @@ def audit_prefix_for(
     module, integration = _decoder()
     tokenizer_data = _tokenizer_data(tokenizer, revision)
     # LMFE configures the root parser only. Pass the tokenizer alphabet to its JSON children.
-    config = module.CharacterLevelParserConfig(alphabet=tokenizer_data.tokenizer_alphabet)
+    config = module.CharacterLevelParserConfig(
+        alphabet=tokenizer_data.tokenizer_alphabet, force_json_field_order=True
+    )
     parser = audit_parser(schema, module, config=config)
     base = integration.build_transformers_prefix_allowed_tokens_fn(tokenizer_data, parser)
     finish = tokenizer.eos_token_id

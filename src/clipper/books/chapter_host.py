@@ -35,6 +35,7 @@ from . import (
     evaluation,
     model_profile,
     narration,
+    pipeline_plan,
     scripting,
     selected_scope,
     whole_book,
@@ -1079,6 +1080,7 @@ def _hybrid_review_packet(
     evaluation._store(base, base / "private-host" / f"chapter-{number}-review-packet.json", packet)
 
 
+@pipeline_plan.profile_scope(None)
 def _execute_hybrid(
     runner: BookOrchestrator,
     prepared: list[Prepared],
@@ -1141,7 +1143,7 @@ def _execute_hybrid(
                 record: object = whole_book.load_strict_reply(evaluation._read(saved, 16384))
                 if (
                     not isinstance(record, dict)
-                    or set(record)
+                    or set(record) - {"reconciliation_proposal_identity"}
                     != {
                         "chapter_mode",
                         "chapter",
@@ -1172,6 +1174,8 @@ def _execute_hybrid(
                     != prior["artifacts"].get("source_ledger_sha256")
                     or record["argument_identity"] != prior["artifacts"].get("argument_identity")
                     or record["audit_identities"] != prior["artifacts"].get("audit_identities")
+                    or record.get("reconciliation_proposal_identity")
+                    != prior["artifacts"].get("reconciliation_proposal_identity")
                     or record["producer_identity_sha256"]
                     != prior["artifacts"].get("producer_identity_sha256")
                     or not isinstance(record["producer_identity_sha256"], str)
@@ -1270,6 +1274,9 @@ def _execute_hybrid(
                         **{key: getattr(plan, key) for key in plan.__dataclass_fields__},
                     },
                 }
+                proposal_key = output.get("reconciliation_proposal_identity")
+                if proposal_key is not None:
+                    evidence["reconciliation_proposal_identity"] = proposal_key
                 evaluation._store(private, saved, evidence)
                 _hybrid_review_packet(runner, number, output)
                 final = _phase(
@@ -1291,6 +1298,11 @@ def _execute_hybrid(
                                 "chapter_scope_identity",
                             )
                         },
+                        **(
+                            {"reconciliation_proposal_identity": proposal_key}
+                            if proposal_key is not None
+                            else {}
+                        ),
                         "claim_owner": owner,
                     },
                 )
@@ -1696,6 +1708,7 @@ def _chapter_output_manifest(
     }
 
 
+@pipeline_plan.profile_scope(None)
 def _hybrid_output_manifest(
     root: Path,
     number: int,
@@ -1733,6 +1746,7 @@ def _hybrid_output_manifest(
     brief_id = reference.get("brief_identity")
     argument_id = reference.get("argument_identity")
     audit_ids = reference.get("audit_identities")
+    proposal_key = reference.get("reconciliation_proposal_identity")
     key = reference.get("chapter_scope_identity")
     source_sha = reference.get("source_ledger_sha256")
     producer_sha = reference.get("producer_identity_sha256")
@@ -1755,6 +1769,7 @@ def _hybrid_output_manifest(
         or saved.get("brief_identity") != brief_id
         or saved.get("argument_identity") != argument_id
         or saved.get("audit_identities") != audit_ids
+        or saved.get("reconciliation_proposal_identity") != proposal_key
         or saved.get("source_ledger_sha256") != source_sha
         or saved.get("producer_identity_sha256") != producer_sha
         or saved.get("bundle_sha256") != bundle
@@ -1820,12 +1835,45 @@ def _hybrid_output_manifest(
     for window, identity in zip(windows, audit_ids, strict=True):
 
         def validate_local(raw: object, scoped: dict[str, object] = window) -> dict[str, Any]:
-            return chapter_hybrid.validate_audit(raw, ledger_obj, scoped)
+            return chapter_hybrid.validate_audit(
+                raw,
+                ledger_obj,
+                scoped,
+                constrained_json=model_profile.active().constrain_audit_json,
+            )
 
         audits.append(verified_stage("hybrid_audit", identity, validate_local))
 
+    proposal: dict[str, Any] | None = None
+    if proposal_key is not None:
+        if not isinstance(proposal_key, str) or DIGEST.fullmatch(proposal_key) is None:
+            raise PrivateHostStop("hybrid reconciliation proposal identity invalid")
+        provisional = verified_stage(
+            "hybrid_reconcile",
+            proposal_key,
+            lambda raw: chapter_hybrid.reconcile(
+                raw,
+                ledger_obj,
+                argument,
+                audits,
+                max_beats=plan.max_beats,
+                defer_regrouped_prose=True,
+            ),
+        )
+        proposal = provisional.get("proposal")
+        if not isinstance(proposal, dict):
+            raise PrivateHostStop("hybrid reconciliation proposal lacks amended grouping")
+
     def validate_reconcile(raw: object) -> dict[str, Any]:
-        result = chapter_hybrid.reconcile(raw, ledger_obj, argument, audits)
+        result = chapter_hybrid.reconcile(
+            raw if proposal is None else proposal,
+            ledger_obj,
+            argument,
+            audits,
+            max_beats=plan.max_beats,
+            revised_prose=raw if proposal is not None else None,
+            proposal_identity=proposal_key,
+        )
         if len(result["beats"]) > plan.max_beats:
             raise chapter.ChapterStop("hybrid recovered beat limit differs from frozen plan")
         return result
@@ -1848,6 +1896,8 @@ def _hybrid_output_manifest(
         "audit_identities": audit_ids,
         "producer_identity_sha256": producer_sha,
     }
+    if proposal_key is not None:
+        stage_identities["reconciliation_proposal_identity"] = proposal_key
     derived: dict[str, str] = {}
     for row in records:
         for field in (

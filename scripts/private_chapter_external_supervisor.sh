@@ -785,7 +785,7 @@ with tarfile.open(archive_path, mode="r:") as source:
                         raise ValueError("hybrid member changed")
                     return json.loads(raw)
 
-                if set(verified_ids) != {
+                if set(verified_ids)-{"reconciliation_proposal_identity"} != {
                     "brief_identity","argument_identity","audit_identities",
                     "producer_identity_sha256","adaptation_identity",
                     "script_identity","direction_identity",
@@ -915,6 +915,14 @@ with tarfile.open(archive_path, mode="r:") as source:
                 if paths.get(review_path, {}).get("kind") != "review_record":
                     raise ValueError("hybrid review journal not recovered")
                 saved = member_json(review_path, 16_384)
+                proposal_id = verified_ids.get("reconciliation_proposal_identity")
+                if (saved.get("reconciliation_proposal_identity") != proposal_id
+                    or reconcile["payload"].get("reconciliation_proposal_identity") != proposal_id):
+                    raise ValueError("hybrid reconciliation proposal identity differs")
+                if proposal_id is not None:
+                    proposal = stage_artifact("hybrid_reconcile", proposal_id)
+                    if set(proposal["payload"]) != {"proposal", "revised_host_beats"}:
+                        raise ValueError("hybrid reconciliation proposal payload differs")
                 scope_key = saved["chapter_scope_identity"]
                 ledger_path = "book-candidates/chapter-evaluations/"+scope_key+"/source-ledger.json"
                 ledger_row = paths.get(ledger_path)

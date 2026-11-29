@@ -232,6 +232,7 @@ def _minimal_audit(ledger: dict[str, object], window: dict[str, object]) -> dict
                 "reason": hybrid.CONSTRAINED_REASONS[0] if row["evidence"] else hybrid.GAP_REASON,
                 "decision": "keep" if row["evidence"] else "omit",
                 "evidence": [{"id": row["id"], "role": "ASSERTION"}] if row["evidence"] else [],
+                **({"beat_role": "setup"} if row["evidence"] else {}),
             }
             for row in hybrid.audit_decision_rows(ledger, window)
         ],
@@ -264,7 +265,10 @@ def test_audit_schema_tracks_each_window_and_gap(count: int) -> None:
         ):
             variants = decision_schema.get("anyOf", [decision_schema])
             for variant in variants:
-                assert list(variant["properties"]) == ["id", "decision", "reason", "evidence"]
+                fields = ["id", "decision", "reason", "evidence"]
+                if variant["properties"]["decision"]["enum"] != ["omit"]:
+                    fields.append("beat_role")
+                assert list(variant["properties"]) == fields
                 assert variant["properties"]["id"]["enum"] == [row["id"]]
             if row["decision"] == "omit":
                 row_properties = decision_schema["properties"]
@@ -301,11 +305,17 @@ def test_audit_parser_requires_row_key_order_for_both_variants(omit: bool) -> No
     reply = _minimal_audit(ledger, window)
     row = reply["decisions"][0]
     if omit:
+        row.pop("beat_role")
         row.update(decision="omit", reason=hybrid.OMIT_REASON, evidence=[])
     schema = hybrid.audit_reply_schema(window)
     assert _audit_parser_accepts(schema, reply)
     hybrid.validate_audit(copy.deepcopy(reply), ledger, window, constrained_json=True)
     row["reason"] = row.pop("reason")
+    assert not _audit_parser_accepts(schema, reply)
+
+    reply = _minimal_audit(ledger, window)
+    link = reply["decisions"][0]["evidence"][0]
+    reply["decisions"][0]["evidence"] = [{"role": link["role"], "id": link["id"]}]
     assert not _audit_parser_accepts(schema, reply)
 
 
@@ -314,6 +324,9 @@ def test_audit_parser_requires_row_key_order_for_both_variants(omit: bool) -> No
     [
         "missing_id",
         "missing_reason",
+        "missing_beat_role",
+        "invalid_beat_role",
+        "omit_with_beat_role",
         "missing_row",
         "row_order",
         "core_order",
@@ -339,6 +352,12 @@ def test_audit_parser_and_validator_reject_off_schema_replies(defect: str) -> No
         del first["id"]
     elif defect == "missing_reason":
         del first["reason"]
+    elif defect == "missing_beat_role":
+        del first["beat_role"]
+    elif defect == "invalid_beat_role":
+        first["beat_role"] = "free text"
+    elif defect == "omit_with_beat_role":
+        first.update(decision="omit", reason=hybrid.OMIT_REASON, evidence=[])
     elif defect == "missing_row":
         reply["decisions"].pop()
     elif defect == "row_order":
@@ -523,157 +542,168 @@ def test_explicit_amendment_requires_spans_and_final_beat_reconciliation() -> No
     assert brief["coverage"][1]["reason"] == "Superseded by an explicit counterexample."
 
 
-@pytest.mark.parametrize("case", ["observed", "duplicate", "unknown", "no_evidence"])
+def _prose(groups: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "argument": "Early examples establish the pattern that the conclusion revisits.",
+        "beats": [
+            {
+                "beat_id": group["beat_id"],
+                "meaning": "The examples establish the context for the change.",
+                "qualification": "The claim applies only to the situations described.",
+                "causal_link": "The next passage explains the consequence.",
+            }
+            for group in groups
+        ],
+    }
+
+
+def _stored_audits(
+    ledger: dict[str, Any],
+    roles: dict[str, str],
+    omitted: set[str],
+    compressed: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    audits = []
+    for window in hybrid.audit_windows(ledger):
+        audit = _minimal_audit(ledger, window)
+        for row in audit["decisions"]:
+            sid = row["id"]
+            if sid in omitted:
+                del row["beat_role"]
+                row.update(decision="omit", evidence=[], reason=hybrid.OMIT_REASON)
+            elif row["decision"] != "omit":
+                row["beat_role"] = roles.get(sid, "setup")
+                if compressed and sid in compressed:
+                    row["decision"] = "compress"
+        assert _audit_parser_accepts(hybrid.audit_reply_schema(window), audit)
+        audits.append(hybrid.validate_audit(audit, ledger, window, constrained_json=True))
+    return audits
+
+
+@pytest.mark.parametrize("case", ["observed", "duplicate", "unknown", "no_evidence", "restore"])
 def test_constrained_reconcile_normalizes_amendments(case: str) -> None:
     ledger = _ledger(25)
-    audits = _audit_outputs(ledger)
-    response = _reconciliation(ledger)
-    omitted = {"s0001", "s0002"}
-    for decision in audits[0]["decisions"]:
-        if decision["id"] in omitted:
-            decision.update(decision="omit", evidence=[])
-    response["beats"][0]["spans"] = [
-        span for span in response["beats"][0]["spans"] if span["id"] not in omitted
-    ]
+    audits = _stored_audits(ledger, {}, {"s0002"})
+    groups = hybrid.constrained_beat_plan(ledger, audits, 20)
+    response = {**_prose(groups), "amendments": [], "resolutions": []}
     change = {
-        "id": "s0004",
-        "from": "keep",
-        "to": "compress",
-        "reason": "Preserve the counterexample in a shorter form.",
+        "id": "s0004" if case != "restore" else "s0002",
+        "from": "omit" if case != "restore" else "keep",
+        "to": "omit" if case != "restore" else "keep",
+        "reason": "Revise the retained scope based on the counterexample.",
         "evidence": [{"id": "s0004", "start": 0, "end": 20, "role": "COUNTEREXAMPLE"}],
     }
-    response["amendments"] = [
-        {**change, "id": "s0001", "to": "omit"},
-        {**change, "id": "s0002", "to": "omit"},
-        {**change, "id": "s0003", "to": "keep"},
-        {**change, "from": "omit"},
-    ]
+    # Even an incorrect from field on a no-op is ignored.
+    response["amendments"] = [{**change, "id": "s0003", "to": "keep"}, change]
     if case == "duplicate":
-        first = response["amendments"][-1]
-        response["amendments"].extend([copy.deepcopy(first), {**first, "to": "omit"}])
+        response["amendments"].append({**change, "to": "keep"})
     elif case == "unknown":
-        response["amendments"].append({**change, "id": "s9999", "to": "keep"})
+        change["id"] = "s9999"
     elif case == "no_evidence":
-        response["amendments"][-1]["evidence"] = []
-
+        change["evidence"] = []
     argument = _argument(ledger)
-    rejection = "hybrid amendment not an explicit grounded change"
-    with pytest.raises(hybrid.HybridStop, match=rejection):
-        hybrid.reconcile(copy.deepcopy(response), ledger, argument, audits)
-
     with model_profile.use(replace(model_profile.active(), constrain_audit_json=True)):
         if case in {"unknown", "no_evidence"}:
-            message = rejection if case == "unknown" else "no exact supporting spans"
+            message = (
+                "explicit grounded change" if case == "unknown" else "no exact supporting spans"
+            )
             with pytest.raises(hybrid.HybridStop, match=message):
                 hybrid.reconcile(response, ledger, argument, audits)
             return
-        brief = hybrid.reconcile(response, ledger, argument, audits)
-
-    assert response["amendments"] == [change]
-    assert brief["reconciliation_sha256"] == hybrid.digest(response)
-    assert [row["decision"] for row in brief["coverage"][:4]] == [
-        "omit",
-        "omit",
-        "keep",
-        "compress",
-    ]
-    assert brief["coverage"][3]["reason"] == change["reason"]
-    assert brief["coverage"][3]["evidence"] == change["evidence"]
-
-
-def test_constrained_reconcile_groups_missing_units_and_discards_invented_resolutions() -> None:
-    ledger = _ledger(92)
-    audits = _audit_outputs(ledger)
-    for decision in audits[0]["decisions"]:
-        if decision["id"] == "s0006":
-            decision.update(decision="omit", evidence=[])
-    response = _reconciliation(ledger)
-    for beat in response["beats"]:
-        beat["spans"] = beat["spans"][1:5]
-    response["resolutions"] = [
-        {"id": "a001-d01", "resolution": "accepted", "reason": "invented", "evidence": []}
-    ]
-    argument = _argument(ledger)
-    with pytest.raises(hybrid.HybridStop, match="unknown audit disagreement"):
-        hybrid.reconcile(copy.deepcopy(response), ledger, argument, audits)
-    with pytest.raises(hybrid.HybridStop, match="complete source coverage"):
-        hybrid.reconcile({**copy.deepcopy(response), "resolutions": []}, ledger, argument, audits)
-
-    with model_profile.use(replace(model_profile.active(), constrain_audit_json=True)):
-        brief = hybrid.reconcile(response, ledger, argument, audits)
-        prompt = hybrid._messages("reconcile", {})[-1]["content"]
-    assert "list only the units that anchor each beat" in prompt
-    assert "Do not write resolutions unless the audits list disagreements" in prompt
-    assert brief["resolutions"] == []
-    assert len(brief["beats"]) == len(response["beats"])
-    span_links: dict[str, list[str]] = {}
-    for beat in brief["beats"]:
-        for span in beat["spans"]:
-            span_links.setdefault(span["id"], []).append(beat["beat_id"])
-    assert len(span_links) == 91
-    for row in brief["coverage"]:
-        assert row["beat_ids"] == span_links.get(row["short_id"], [])
-        assert bool(row["beat_ids"]) == (row["decision"] != "omit")
-    assert span_links["s0001"] == ["beat-001"]
-    assert span_links["s0021"] == ["beat-001"]
-    assert span_links["s0022"] == ["beat-002"]
-    first_beat = brief["beats"][0]["spans"]
-    assert [span["id"] for span in first_beat if span.get("host_attached")][:2] == [
-        "s0001",
-        "s0007",
-    ]
+        pending = hybrid.reconcile(response, ledger, argument, audits, defer_regrouped_prose=True)
+        revised = pending["revised_host_beats"]
+        assert revised != groups
+        actual = "omit" if case == "restore" else "keep"
+        assert pending["proposal"]["amendments"] == [{**change, "from": actual}]
+        with pytest.raises(hybrid.HybridStop):
+            hybrid.reconcile(pending["proposal"], ledger, argument, audits)
+        brief = hybrid.reconcile(
+            pending["proposal"], ledger, argument, audits, revised_prose=_prose(revised)
+        )
+    row = next(row for row in brief["coverage"] if row["id"] == change["id"])
+    assert row["decision"] == change["to"]
+    assert bool(row["beat_ids"]) == (case == "restore")
+    if case == "restore":
+        assert row["beat_role"] == "setup"
 
 
-def test_constrained_reconcile_requires_grounded_resolution_of_real_disputes() -> None:
-    ledger = _ledger(25)
-    audits = _audit_outputs(ledger)
-    response = _reconciliation(ledger)
-    evidence = {"id": "s0001", "start": 0, "end": 20, "role": "ASSERTION"}
-    audits[0]["disagreements"] = [
-        {
-            "id": "a001-d01",
-            "issue": "The initial argument is too broad.",
-            "proposed_change": "Qualify the argument.",
-            "evidence": [evidence],
-        }
-    ]
-    first = {
-        "id": "a001-d01",
-        "resolution": "qualified",
-        "reason": "The source limits the scope of the claim.",
-        "evidence": [evidence],
+def test_constrained_reconcile_groups_run_16_shape_in_source_order() -> None:
+    ledger = _ledger(101)
+    omitted = {f"s{index:04d}" for index in range(6, 96, 9)}
+    compressed = {f"s{index:04d}" for index in range(20, 60) if f"s{index:04d}" not in omitted}
+    compressed = set(sorted(compressed)[:16])
+    roles = {
+        "s0001": "hook",
+        **{f"s{index:04d}": "example" for index in range(11, 26)},
+        **{f"s{index:04d}": "turn" if index < 50 else "lesson" for index in range(37, 71)},
+        **{f"s{index:04d}": "payoff" for index in range(92, 101)},
+        "s0101": "loop",
     }
-    argument = _argument(ledger)
+    audits = _stored_audits(ledger, roles, omitted, compressed)
+    rows = [row for audit in audits for row in audit["decisions"]]
+    assert len(rows) == 102
+    assert sum(row["decision"] == "omit" for row in rows) == 11
+    assert sum(row["decision"] == "keep" for row in rows) == 75
+    assert sum(row["decision"] == "compress" for row in rows) == 16
+    assert rows[-1]["reason"] == hybrid.GAP_REASON
+    rows[0]["evidence"][0]["role"] = "QUALIFICATION"
+    # The example only cites another unit, so its own span role uses the audit-role fallback.
+    rows[10]["evidence"] = copy.deepcopy(rows[11]["evidence"])
+    groups = hybrid.constrained_beat_plan(ledger, audits, 20)
+    assert 6 <= len(groups) <= 14
+    assert groups == hybrid.constrained_beat_plan(ledger, copy.deepcopy(audits), 20)
+    assert groups[0]["role"] == "hook"
+    assert groups[0]["unit_ids"] == ["s0001"]
+    assert groups[-1]["loop_ending"]
+    expected = [row["id"] for row in rows if row["decision"] != "omit"]
+    assert [sid for group in groups for sid in group["unit_ids"]] == expected
+    assert all(len(group["unit_ids"]) <= 8 for group in groups)
+
+    response = {**_prose(groups), "amendments": [], "resolutions": []}
     with model_profile.use(replace(model_profile.active(), constrain_audit_json=True)):
-        with pytest.raises(hybrid.HybridStop, match="left audit disagreements unresolved"):
-            hybrid.reconcile(response, ledger, argument, audits)
-        response["resolutions"] = [{**first, "evidence": []}, copy.deepcopy(first)]
-        with pytest.raises(hybrid.HybridStop, match="without original evidence"):
-            hybrid.reconcile(response, ledger, argument, audits)
-        response["resolutions"] = [copy.deepcopy(first), {**first, "resolution": "rejected"}]
-        brief = hybrid.reconcile(response, ledger, argument, audits)
-    assert brief["resolutions"] == [first]
+        brief = hybrid.reconcile(response, ledger, _argument(ledger), audits, max_beats=20)
+        for defect in ("regroup", "reorder", "drop", "placeholder"):
+            invalid = copy.deepcopy(response)
+            if defect == "regroup":
+                invalid["beats"][0]["spans"] = [{"id": "s0101", "role": "ASSERTION"}]
+            elif defect == "reorder":
+                invalid["beats"].reverse()
+            elif defect == "drop":
+                invalid["beats"].pop()
+            else:
+                invalid["beats"][0]["qualification"] = "<copy the template>"
+            with pytest.raises(hybrid.HybridStop):
+                hybrid.reconcile(invalid, ledger, _argument(ledger), audits)
+    assert [span["id"] for beat in brief["beats"] for span in beat["spans"]] == expected
+    assert brief["beats"][0]["spans"][0]["role"] == "QUALIFICATION"
+    assert (
+        next(
+            span["role"]
+            for beat in brief["beats"]
+            for span in beat["spans"]
+            if span["id"] == "s0011"
+        )
+        == "AUTHOR_EXAMPLE"
+    )
+    assert [beat["essential"] for beat in brief["beats"]] == [
+        any(roles.get(sid) in {"hook", "turn", "lesson", "payoff"} for sid in group["unit_ids"])
+        for group in groups
+    ]
+    assert brief["beats"][-1]["qualification"].startswith("Loop ending. ")
+    assert all(len(row["beat_ids"]) == int(row["decision"] != "omit") for row in brief["coverage"])
 
 
-@pytest.mark.parametrize("count", [48, 49])
-def test_constrained_reconcile_spills_at_span_limit(count: int) -> None:
-    ledger = _ledger(count)
-    response = _reconciliation(ledger)
-    first, second, _ = response["beats"]
-    first["spans"] = first["spans"][:1]
-    second["spans"] = second["spans"][-1:]
-    response["beats"] = [first, second]
-    audits = _audit_outputs(ledger)
-    argument = _argument(ledger)
-    with model_profile.use(replace(model_profile.active(), constrain_audit_json=True)):
-        if count == 49:
-            with pytest.raises(hybrid.HybridStop, match="all beats are full"):
-                hybrid.reconcile(response, ledger, argument, audits)
-            return
-        brief = hybrid.reconcile(response, ledger, argument, audits)
-    assert [len(beat["spans"]) for beat in brief["beats"]] == [24, 24]
-    assert brief["coverage"][23]["beat_ids"] == ["beat-001"]
-    assert brief["coverage"][24]["beat_ids"] == ["beat-002"]
+def test_constrained_beat_plan_merges_short_tail_and_rejects_incompatible_bounds() -> None:
+    ledger = _ledger(15)
+    audits = _stored_audits(ledger, {"s0015": "loop"}, set())
+    groups = hybrid.constrained_beat_plan(ledger, audits, 2)
+    assert [len(beat["unit_ids"]) for beat in groups] == [8, 7]
+    assert groups[-1]["loop_ending"]
+    with pytest.raises(hybrid.HybridStop, match="planned beat count"):
+        hybrid.constrained_beat_plan(ledger, audits, 1)
+    late_hook = _stored_audits(ledger, {"s0015": "hook"}, set())
+    with pytest.raises(hybrid.HybridStop, match="first chronological beat"):
+        hybrid.constrained_beat_plan(ledger, late_hook, 20)
 
 
 def test_gap_cannot_be_cited_or_retained() -> None:
@@ -1202,8 +1232,9 @@ def test_model_free_hybrid_argument_audits_reconciliation_review_gate_and_replay
     miner.assert_not_called()
 
 
+@pytest.mark.parametrize("with_amendment", [False, True])
 def test_constrained_audit_receipt_replays_only_under_matching_switch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_amendment: bool
 ) -> None:
     runner, selected, section = _selected_hybrid_source(tmp_path)
     completions = Mock()
@@ -1213,15 +1244,37 @@ def test_constrained_audit_receipt_replays_only_under_matching_switch(
         reply = json.loads(_injected_hybrid_response("audit", request))
         for row in reply["decisions"]:
             row["evidence"] = [{"id": link["id"], "role": link["role"]} for link in row["evidence"]]
-            if "audit_json_schema" in request and row["decision"] != "omit":
-                row["reason"] = hybrid.CONSTRAINED_REASONS[0]
+            if "audit_json_schema" in request:
+                row["reason"] = (
+                    hybrid.CONSTRAINED_REASONS[0] if row["evidence"] else hybrid.GAP_REASON
+                )
+                if row["evidence"]:
+                    row["beat_role"] = {"s0001": "hook", "s0003": "lesson"}.get(row["id"], "setup")
+        return json.dumps(reply)
+
+    reconcile_calls = Mock()
+
+    def reconcile_completion(request: dict[str, Any]) -> str:
+        context = hybrid.input_payload(request["messages"])
+        reply = json.loads(_injected_hybrid_response("reconcile", request))
+        reconcile_calls(context)
+        if with_amendment and "host_beats" in context and "accepted_amendments" not in context:
+            reply["amendments"] = [
+                {
+                    "id": "s0002",
+                    "from": "keep",
+                    "to": "omit",
+                    "reason": "The adjacent passage already establishes the point.",
+                    "evidence": [{"id": "s0001", "role": "ASSERTION"}],
+                }
+            ]
         return json.dumps(reply)
 
     args = {
         "plan": chapter.ChapterPlan(brief_cpu=True),
         "argument_completion": lambda request: _injected_hybrid_response("argument", request),
         "audit_completion": audit_completion,
-        "reconcile_completion": lambda request: _injected_hybrid_response("reconcile", request),
+        "reconcile_completion": reconcile_completion,
         "token_counter": lambda _messages: 1000,
     }
     audit_root = runner.root / "book-candidates" / "hybrid_audit"
@@ -1231,9 +1284,18 @@ def test_constrained_audit_receipt_replays_only_under_matching_switch(
     assert all("audit_json_schema" not in call.args[0] for call in completions.call_args_list)
     completions.reset_mock()
 
+    baseline_bytes = {path: path.read_bytes() for path in baseline_paths}
+    reconcile_calls.reset_mock()
     enabled = replace(model_profile.active(), constrain_audit_json=True)
     monkeypatch.setitem(model_profile._PROFILES, enabled.name, enabled)
     constrained_run = chapter.evaluate_hybrid_chapter(runner, selected, section, **args)
+    assert reconcile_calls.call_count == (2 if with_amendment else 1)
+    assert ("reconciliation_proposal_identity" in constrained_run) is with_amendment
+    if with_amendment:
+        refresh = reconcile_calls.call_args.args[0]
+        assert refresh["accepted_amendments"][0]["id"] == "s0002"
+        assert all("s0002" not in group["unit_ids"] for group in refresh["host_beats"])
+    reconcile_calls.reset_mock()
     constrained_paths = set(audit_root.glob("*/validated.json")) - baseline_paths
     assert constrained_run["audit_identities"] != baseline["audit_identities"]
     assert len(constrained_paths) == len(baseline_paths) == completions.call_count
@@ -1250,6 +1312,15 @@ def test_constrained_audit_receipt_replays_only_under_matching_switch(
     )
     assert replayed["brief_identity"] == constrained_run["brief_identity"]
     completions.assert_not_called()
+    reconcile_calls.assert_not_called()
+    monkeypatch.undo()
+    baseline_replayed = chapter.evaluate_hybrid_chapter(
+        runner, selected, section, expected_brief_identity=baseline["brief_identity"], **args
+    )
+    assert baseline_replayed["brief_payload_sha256"] == baseline["brief_payload_sha256"]
+    assert {path: path.read_bytes() for path in baseline_paths} == baseline_bytes
+    completions.assert_not_called()
+    reconcile_calls.assert_not_called()
 
 
 @pytest.mark.parametrize("script_only,configured", [(False, False), (True, False), (True, True)])
@@ -1788,12 +1859,17 @@ def test_runtime_only_change_invalidates_actual_hybrid_stage_artifacts_and_revie
         before_encoding_change = dict(calls)
 
 
+@pytest.mark.parametrize("constrained_json", [False, True])
 def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    constrained_json: bool,
 ) -> None:
     runner, manifest, inputs = _private_setup(tmp_path, monkeypatch)
     _locked(runner, manifest, inputs)
+    if constrained_json:
+        enabled = replace(model_profile.active(), constrain_audit_json=True)
+        monkeypatch.setitem(model_profile._PROFILES, enabled.name, enabled)
     original = whole_book.local_producer_material()
     runtime = {"probe": "A"}
     monkeypatch.setattr(
@@ -1809,7 +1885,34 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
     def fake(name: str):
         def call(request: dict[str, object]) -> str:
             calls[name] += 1
-            return _injected_hybrid_response(name, request)
+            response = _injected_hybrid_response(name, request)
+            if not constrained_json or name == "argument":
+                return response
+            reply = json.loads(response)
+            if name == "audit":
+                for row in reply["decisions"]:
+                    if row["decision"] == "omit":
+                        row["reason"] = hybrid.GAP_REASON
+                    else:
+                        for link in row["evidence"]:
+                            del link["start"], link["end"]
+                        row["reason"] = hybrid.CONSTRAINED_REASONS[0]
+                        row["beat_role"] = {
+                            "s0001": "hook",
+                            "s0003": "lesson",
+                            "s0004": "lesson",
+                        }.get(row["id"], "setup")
+            elif "amendments" in reply:
+                reply["amendments"] = [
+                    {
+                        "id": "s0002",
+                        "from": "keep",
+                        "to": "omit",
+                        "reason": "The opening already establishes the point.",
+                        "evidence": [{"id": "s0001", "role": "ASSERTION"}],
+                    }
+                ]
+            return json.dumps(reply)
 
         return call
 
@@ -1840,7 +1943,7 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
         for record in report["chapters"].values()
     )
     assert calls["argument"] == 2
-    assert calls["reconcile"] == 2
+    assert calls["reconcile"] == (4 if constrained_json else 2)
     assert calls["audit"] >= 2
     miner.assert_not_called()
 
@@ -1859,6 +1962,13 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
         assert "source_ledger" in kinds
         assert "text" in kinds
         assert "review" in kinds
+        reconcile_artifacts = [
+            row
+            for row in inventory["files"]
+            if "/hybrid_reconcile/" in row["relative_path"]
+            and row["relative_path"].endswith("/validated.json")
+        ]
+        assert len(reconcile_artifacts) == (2 if constrained_json else 1)
     frozen = dict(calls)
     awaiting_review = _call(runner, manifest, "hybrid-resume")
     assert all(
@@ -1930,7 +2040,7 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
     assert archive["host_cleanup_verified"] is False
 
     # ACTUAL OWNER CONSUMER: feed both fully host-produced hybrid chapter
-    # archives (including synthetic WAV) through the unchanged Python verifier
+    # archives (including synthetic WAV) through the Python verifier
     # embedded in the owner watchdog, not a surrogate manifest-only validator.
     owner_script = (
         Path(__file__).resolve().parents[1] / "scripts/private_chapter_external_supervisor.sh"
@@ -2163,7 +2273,7 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
             runner.root, 1, first["bundle_sha256"], first["scope_sha256"]
         )
 
-    def artifact(kind: str, stage: str | None = None) -> Path:
+    def artifacts(kind: str, stage: str | None = None) -> list[Path]:
         matches = [
             file
             for file in checked_inventory()["files"]
@@ -2173,9 +2283,10 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
         ]
         if kind == "wav":
             assert matches, "at least one recorded synthetic WAV is required"
+            matches = matches[:1]
         else:
-            assert len(matches) == 1
-        return runner.root / matches[0]["relative_path"]
+            assert len(matches) == (2 if constrained_json and stage == "hybrid_reconcile" else 1)
+        return [runner.root / row["relative_path"] for row in matches]
 
     for kind, stage, field in (
         ("source_ledger", None, "ledger_sha256"),
@@ -2192,26 +2303,26 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
         ("text", "chapter_script", "raw"),
         ("text", "chapter_direction", "raw"),
     ):
-        path = artifact(kind, stage)
-        unchanged = path.read_bytes()
-        try:
-            if kind == "wav":
-                path.write_bytes(unchanged + b"synthetic-tamper")
-            else:
-                forged = json.loads(unchanged)
-                forged[field] = (
-                    "untrusted-test-text" if field in {"raw", "provenance"} else "0" * 64
-                )
-                path.write_bytes(evaluation._json_bytes(forged))
-            with pytest.raises((chapter_host.PrivateHostStop, ValueError, OSError)):
-                chapter_host._hybrid_output_manifest(
-                    runner.root,
-                    1,
-                    first["bundle_sha256"],
-                    first["scope_sha256"],
-                )
-        finally:
-            path.write_bytes(unchanged)
+        for path in artifacts(kind, stage):
+            unchanged = path.read_bytes()
+            try:
+                if kind == "wav":
+                    path.write_bytes(unchanged + b"synthetic-tamper")
+                else:
+                    forged = json.loads(unchanged)
+                    forged[field] = (
+                        "untrusted-test-text" if field in {"raw", "provenance"} else "0" * 64
+                    )
+                    path.write_bytes(evaluation._json_bytes(forged))
+                with pytest.raises((chapter_host.PrivateHostStop, ValueError, OSError)):
+                    chapter_host._hybrid_output_manifest(
+                        runner.root,
+                        1,
+                        first["bundle_sha256"],
+                        first["scope_sha256"],
+                    )
+            finally:
+                path.write_bytes(unchanged)
     assert checked_inventory()["source_mode"] == "DIRECT_SOURCE_HYBRID"
     miner.assert_not_called()
 
@@ -4273,9 +4384,13 @@ def test_constrained_audit_schema_choices_pass_validation(eligible_text: str) ->
         assert omit["properties"]["decision"]["enum"] == ["omit"]
         assert omit["properties"]["reason"]["enum"] == [hybrid.OMIT_REASON]
         assert omit["properties"]["evidence"] == {"type": "array", "maxItems": 0}
+        del row["beat_role"]
         row.update(reason=hybrid.OMIT_REASON, decision="omit", evidence=[])
-    assert _audit_parser_accepts(schema, reply)
-    with pytest.raises(hybrid.HybridStop, match="ALL_TEXT_OMITTED"):
+    assert _audit_parser_accepts(schema, reply) is (not eligible_text)
+    if eligible_text:
+        with pytest.raises(hybrid.HybridStop, match="ALL_TEXT_OMITTED"):
+            hybrid.validate_audit(copy.deepcopy(reply), ledger, window, constrained_json=True)
+    else:
         hybrid.validate_audit(copy.deepcopy(reply), ledger, window, constrained_json=True)
     assert all("anyOf" not in row for row in rows[1:])
     if not eligible_text:
@@ -4294,7 +4409,7 @@ def test_constrained_audit_schema_choices_pass_validation(eligible_text: str) ->
         for decision in retain["decision"]["enum"]:
             for count in range(1, len(links) + 1):
                 reply["decisions"][0].update(
-                    reason=reason, decision=decision, evidence=links[:count]
+                    reason=reason, decision=decision, evidence=links[:count], beat_role="setup"
                 )
                 assert _audit_parser_accepts(schema, reply)
                 hybrid.validate_audit(copy.deepcopy(reply), ledger, window, constrained_json=True)
@@ -4314,7 +4429,8 @@ def test_constrained_audit_rejects_real_run_all_omit_and_guides_retry() -> None:
     assert gap["reason"] == hybrid.GAP_REASON
     assert len(text_rows) == 7
     for row in text_rows:
-        row.update(decision="omit", evidence=[], reason="This supports the main argument.")
+        del row["beat_role"]
+        row.update(decision="omit", evidence=[], reason=hybrid.OMIT_REASON)
     assert not _audit_parser_accepts(hybrid.audit_reply_schema(window), reply)
     assert hybrid.validate_audit(copy.deepcopy(reply), ledger, window) == reply
     with pytest.raises(hybrid.HybridStop, match="ALL_TEXT_OMITTED") as caught:
@@ -4337,7 +4453,7 @@ def test_audit_prefix_allows_generation_end_tokens_only_once_the_reply_is_comple
             lambda _batch, _ids: list(states[state["now"]])
         )
     )
-    module = SimpleNamespace(CharacterLevelParserConfig=lambda alphabet: None)
+    module = SimpleNamespace(CharacterLevelParserConfig=lambda **_options: None)
     monkeypatch.setattr(constrained, "_decoder", lambda: (module, integration))
     monkeypatch.setattr(
         constrained, "_tokenizer_data", lambda *_: SimpleNamespace(tokenizer_alphabet="a")

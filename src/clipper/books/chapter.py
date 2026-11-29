@@ -2868,7 +2868,8 @@ def _evaluate_hybrid_chapter(
     audit_keys: list[str] = []
     audit_attempts = 0
     constrain_audit_json = model_profile.active().constrain_audit_json
-    for window in chapter_hybrid.audit_windows(ledger):
+    windows = chapter_hybrid.audit_windows(ledger)
+    for window in windows:
 
         def validate_local(raw: object, scoped: dict[str, object] = window) -> dict[str, Any]:
             return chapter_hybrid.validate_audit(
@@ -2883,6 +2884,7 @@ def _evaluate_hybrid_chapter(
                 "ledger_sha256": ledger["ledger_sha256"],
                 "initial_hypothesis": argument,
                 "window": window,
+                **({"last_audit_id": windows[-1]["audit_id"]} if constrain_audit_json else {}),
                 "response_contract": {
                     "audit_id": window["audit_id"],
                     "core_ids": window["core_ids"],
@@ -2907,56 +2909,110 @@ def _evaluate_hybrid_chapter(
         if origin != argument_origin:
             raise ChapterStop("hybrid argument/audit producer provenance changed")
 
+    beat_limit = stage_plan("reconcile").max_beats
+
     def validated_brief(raw: object) -> dict[str, Any]:
-        result = chapter_hybrid.reconcile(raw, ledger, argument, audits)
-        if len(result["beats"]) > stage_plan("reconcile").max_beats:
+        result = chapter_hybrid.reconcile(
+            raw,
+            ledger,
+            argument,
+            audits,
+            max_beats=beat_limit,
+            defer_regrouped_prose=constrain_audit_json,
+        )
+        if not constrain_audit_json and len(result["beats"]) > beat_limit:
             raise ChapterStop("hybrid coherent argument exceeds bounded grouped-beat capacity")
         return result
 
+    reconcile_payload: dict[str, Any] = {
+        "schema": chapter_hybrid.BRIEF_SCHEMA,
+        "ledger_sha256": ledger["ledger_sha256"],
+        "complete_original_source": projection,
+        "initial_argument": argument,
+        "local_audits": audits,
+        "response_contract": {
+            "argument": "one reconciled connected argument covering original chapter",
+            "amendments": [
+                {
+                    "id": "source ID",
+                    "from": "keep/compress/omit",
+                    "to": "keep/compress/omit",
+                    "reason": "explicit source-grounded change",
+                    "evidence": [{"id": "source ID", "role": "ASSERTION"}],
+                }
+            ],
+            "resolutions": [
+                {
+                    "id": "audit-d01",
+                    "resolution": "accepted/rejected/qualified",
+                    "reason": "source-grounded disagreement resolution",
+                    "evidence": [{"id": "source ID", "role": "ASSERTION"}],
+                }
+            ],
+            "beats": [
+                {
+                    "beat_id": "beat-001",
+                    "spans": [{"id": "source ID", "role": "ASSERTION"}],
+                    "meaning": "source-grounded meaning",
+                    "qualification": "qualified paraphrase",
+                    "causal_link": "relation to neighboring argument",
+                    "essential": True,
+                }
+            ],
+        },
+    }
+    if constrain_audit_json:
+        reconcile_payload["host_beats"] = chapter_hybrid.constrained_beat_plan(
+            ledger, audits, beat_limit
+        )
+        for field in ("spans", "essential"):
+            del reconcile_payload["response_contract"]["beats"][0][field]
+        contract = reconcile_payload["response_contract"]
+        contract["argument"] = f"<{contract['argument']}>"
+        for field in ("meaning", "qualification", "causal_link"):
+            contract["beats"][0][field] = f"<{contract['beats'][0][field]}>"
     brief, brief_key, brief_origin, brief_attempts = stage(
         "hybrid_reconcile",
         "reconcile",
-        {
-            "schema": chapter_hybrid.BRIEF_SCHEMA,
-            "ledger_sha256": ledger["ledger_sha256"],
-            "complete_original_source": projection,
-            "initial_argument": argument,
-            "local_audits": audits,
-            "response_contract": {
-                "argument": "one reconciled connected argument covering original chapter",
-                "amendments": [
-                    {
-                        "id": "source ID",
-                        "from": "keep/compress/omit",
-                        "to": "keep/compress/omit",
-                        "reason": "explicit source-grounded change",
-                        "evidence": [{"id": "source ID", "role": "ASSERTION"}],
-                    }
-                ],
-                "resolutions": [
-                    {
-                        "id": "audit-d01",
-                        "resolution": "accepted/rejected/qualified",
-                        "reason": "source-grounded disagreement resolution",
-                        "evidence": [{"id": "source ID", "role": "ASSERTION"}],
-                    }
-                ],
-                "beats": [
-                    {
-                        "beat_id": "beat-001",
-                        "spans": [{"id": "source ID", "role": "ASSERTION"}],
-                        "meaning": "source-grounded meaning",
-                        "qualification": "qualified paraphrase",
-                        "causal_link": "relation to neighboring argument",
-                        "essential": True,
-                    }
-                ],
-            },
-        },
+        reconcile_payload,
         validated_brief,
         reconcile_completion,
         replay_only=replay,
     )
+    if "revised_host_beats" in brief:
+        if brief_origin != argument_origin:
+            raise ChapterStop("hybrid reconciliation proposal producer provenance changed")
+        proposal = brief["proposal"]
+        proposal_key = brief_key
+        refresh_payload = {
+            **reconcile_payload,
+            "host_beats": brief["revised_host_beats"],
+            "accepted_amendments": proposal["amendments"],
+            "reconciliation_proposal_identity": proposal_key,
+            "response_contract": {
+                key: value
+                for key, value in reconcile_payload["response_contract"].items()
+                if key in ("argument", "beats")
+            },
+        }
+        brief, brief_key, brief_origin, refresh_attempts = stage(
+            "hybrid_reconcile",
+            "reconcile",
+            refresh_payload,
+            lambda raw: chapter_hybrid.reconcile(
+                proposal,
+                ledger,
+                argument,
+                audits,
+                max_beats=beat_limit,
+                revised_prose=raw,
+                proposal_identity=proposal_key,
+            ),
+            reconcile_completion,
+            replay_only=replay,
+        )
+        brief_attempts += refresh_attempts
+        summary["reconciliation_proposal_identity"] = proposal_key
     if brief_origin != argument_origin:
         raise ChapterStop("hybrid final reconciliation producer provenance changed")
     if expected_brief_identity is not None and brief_key != expected_brief_identity:
