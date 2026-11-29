@@ -1557,11 +1557,11 @@ def _complete_reconcile_chunks(
                     "message": "The reply was invalid."
                 }
                 if attempt == chapter_hybrid.RECONCILE_CHUNK_ATTEMPTS:
-                    message = feedback.get("message", "The reply was invalid.")
-                    raise chapter_hybrid.HybridStop(
-                        f"hybrid reconcile chunk exhausted all attempts: {message}",
-                        expected_ids=ids,
-                    ) from None
+                    # The message is retry_feedback output: a fixed, code-authored validator
+                    # diagnostic, so it is safe to carry as the stop reason.
+                    reason = str(feedback.get("message", "The reply was invalid."))
+                    message = f"hybrid reconcile chunk exhausted all attempts: {reason}"
+                    raise chapter_hybrid.HybridStop(message, expected_ids=ids) from None
                 payload["retry_feedback"] = {
                     **feedback,
                     "expected_ids": ids,
