@@ -5112,3 +5112,22 @@ def test_audit_prefix_allows_generation_end_tokens_only_once_the_reply_is_comple
     state["now"] = "done"
     assert fn(0, []) == [3, 9]
     assert constrained.audit_prefix_for({}, tokenizer, "rev")(0, []) == [3]
+
+
+def test_reconcile_rejects_prose_terms_outside_own_units_and_feeds_back() -> None:
+    ledger = _constrained_ledger(25)
+    audits = _stored_audits(ledger, {}, {"s0002"})
+    groups = hybrid.constrained_beat_plan(ledger, audits, 20)
+    response = {**_prose(groups), "amendments": [], "resolutions": []}
+    response["beats"][0]["meaning"] = "The author explains the Zorblatt effect."
+    argument = _argument(ledger)
+    with (
+        model_profile.use(replace(model_profile.active(), constrain_audit_json=True)),
+        pytest.raises(hybrid.HybridStop, match="outside its own units") as rejected,
+    ):
+        hybrid.reconcile(response, ledger, argument, audits)
+    feedback = hybrid.retry_feedback(rejected.value)
+    assert feedback == {
+        "reason": "UNGROUNDED_PROSE",
+        "beats": {groups[0]["beat_id"]: ["Zorblatt"]},
+    }

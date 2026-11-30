@@ -14,7 +14,7 @@ from collections.abc import Callable
 from itertools import groupby
 from typing import Any
 
-from . import constrained, model_profile, scripting
+from . import constrained, model_profile, prose_grounding, scripting
 
 LEDGER_SCHEMA = "clipper-chapter-hybrid-source-ledger-v1"
 ARGUMENT_SCHEMA = "clipper-chapter-hybrid-argument-v1"
@@ -104,8 +104,10 @@ class HybridStop(ValueError):
         diagnostics: list[dict[str, object]] | None = None,
         kept_links: list[dict[str, object]] | None = None,
         expected_ids: list[str] | None = None,
+        ungrounded: dict[str, list[str]] | None = None,
     ):
         super().__init__(message)
+        self.ungrounded = ungrounded
         self.diagnostics = diagnostics or []
         self.expected_ids = expected_ids
         # Argument links that passed the source check, as bare id and role (no quote),
@@ -482,6 +484,16 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
             "\nYour previous answer was rejected (ALL_TEXT_OMITTED). Write the whole answer "
             "again and keep or compress rows that carry the chapter's argument."
         )
+    elif (
+        constrained_reconcile
+        and isinstance(feedback, dict)
+        and feedback.get("reason") == "UNGROUNDED_PROSE"
+    ):
+        guidance += (
+            "\nPrevious reply was rejected: these beats used words that are not in their own "
+            f"source units: {_json(feedback['beats'])}. Rewrite the full answer. In each listed "
+            "beat, remove those words and describe only what that beat's own units say."
+        )
     elif constrained_reconcile and isinstance(feedback, dict) and "expected_ids" in feedback:
         guidance += f"\nPrevious reply was rejected: {_json(feedback)}. Rewrite the full answer."
     elif feedback is not None:
@@ -565,6 +577,8 @@ def retry_feedback(error: BaseException) -> dict[str, object] | None:
         return None
     if str(error) == _ALL_TEXT_OMITTED:
         return {"reason": _ALL_TEXT_OMITTED}
+    if error.ungrounded:
+        return prose_grounding.repair_request(error.ungrounded)
     if error.expected_ids is not None:
         return {
             "reason": "STRUCTURE_INVALID",
@@ -2045,6 +2059,17 @@ def reconcile(
                 raise HybridStop("hybrid refreshed argument differs from the proposal")
             prose = _beat_prose(revised["beats"], groups)
             data = {**data, **revised}
+        offending = prose_grounding.ungrounded_by_beat(
+            prose,
+            {
+                group["beat_id"]: " ".join(source[sid]["text"] for sid in group["unit_ids"])
+                for group in groups
+            },
+        )
+        if offending:
+            raise HybridStop(
+                "hybrid beat prose names terms outside its own units", ungrounded=offending
+            )
         beats = _materialize_beats(groups, prose, source, original, decisions)
         roles = {decisions[sid]["beat_role"] for group in groups for sid in group["unit_ids"]}
         loop_in_final = groups[-1]["loop_ending"]
