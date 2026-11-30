@@ -50,3 +50,22 @@ def test_chunk_argument_drops_sentences_naming_foreign_terms() -> None:
 
 def test_chunk_argument_can_be_empty() -> None:
     assert pg.chunk_argument("Only Foreign Names appear in 7 places.", "x") == ""
+
+
+def test_chunk_argument_keeps_only_sentences_every_beat_supports() -> None:
+    argument = "Alpha Mountain rose. Beta Valley fell. Plain words only."
+    own = ["the Alpha Mountain and the Beta Valley", "the Alpha Mountain only"]
+    assert pg.chunk_argument(argument, own) == "Alpha Mountain rose. Plain words only."
+    assert pg.chunk_argument(argument, []) == ""
+    assert pg.chunk_argument(argument, own[0]).startswith("Alpha Mountain rose.")
+
+
+def test_known_limit_substring_matching_accepts_a_number_inside_a_longer_one() -> None:
+    """Tracked limit (docs/BOOK_BRIEF_ACCEPTANCE.md): matching is by substring.
+
+    42 is accepted against 1420. A whole-token matcher was tried and dropped because each
+    tightening broke another real case (H2O, 42 kg versus 42kg, 37 versus 37.78). If this
+    test starts failing, the matcher changed on purpose: update the docs item with it.
+    """
+    prose = {"meaning": "It reached 42.", "qualification": "", "causal_link": ""}
+    assert pg.ungrounded_terms(prose, "1420 people") == []

@@ -30,3 +30,10 @@ The real-model reconcile step runs in chunks of `RECONCILE_CHUNK_SIZE` beats. Ea
 The chapter argument is shared context, but a small model copies its terms into beats whose units never mention them. Each chunk prompt therefore carries only the argument sentences whose named terms its own units contain (`prose_grounding.chunk_argument`). The merged output still records the full argument. Run 23 showed the problem: for the four chunks, 3, 11, 6 and 12 argument terms were foreign to the chunk before filtering, 0 after.
 
 A failed producer now writes `stop_reason` (the fixed validator message, never model or source text) or `error_type` into `failed-N.json`, so a failed private run can be diagnosed from its checkpoint.
+
+### Tracked limits of the grounding check
+
+- Terms are matched by substring, so 42 is accepted against 1420 and York against Yorkshire. A whole-token matcher was tried and dropped: each tightening broke another real case (H2O, 42 kg versus 42kg, 37 versus 37.78 in a real beat). Marked by `test_known_limit_substring_matching_accepts_a_number_inside_a_longer_one`.
+- The term extractor skips a sentence-initial capitalised word, so an unsupported leading name is not caught by the projection or the final check. A rule for it emptied 2 of 4 chunk arguments on real data.
+- The projection keeps a sentence only when every beat in the chunk supports all its terms. On the stored run 23 and 24 argument that leaves 432 of 1289 characters per chunk.
+
