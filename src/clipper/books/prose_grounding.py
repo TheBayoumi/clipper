@@ -52,5 +52,6 @@ def repair_request(
     """Bounded retry feedback: which beats and which words, nothing else."""
     return {
         "reason": "UNGROUNDED_PROSE",
+        "message": "hybrid beat prose names terms outside its own units",
         "beats": {bid: list(words) for bid, words in offending.items()},
     }

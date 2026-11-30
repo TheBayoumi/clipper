@@ -5129,6 +5129,7 @@ def test_reconcile_rejects_prose_terms_outside_own_units_and_feeds_back() -> Non
     feedback = hybrid.retry_feedback(rejected.value)
     assert feedback == {
         "reason": "UNGROUNDED_PROSE",
+        "message": "hybrid beat prose names terms outside its own units",
         "beats": {groups[0]["beat_id"]: ["Zorblatt"]},
     }
 
@@ -5171,3 +5172,50 @@ def test_parallel_cut_left_alone_when_merge_would_exceed_beat_cap() -> None:
     slices = [(0, cut, "a"), (cut, end, "b")]
     hybrid._keep_parallel_openers_together(slices, starts, retained)
     assert slices == [(0, cut, "a"), (cut, end, "b")]
+
+
+def test_reconcile_chunk_retries_when_prose_names_terms_outside_its_units() -> None:
+    groups = [
+        {"beat_id": "beat-001", "role": "hook", "unit_ids": ["s1"], "loop_ending": False},
+        {"beat_id": "beat-002", "role": "payoff", "unit_ids": ["s2"], "loop_ending": True},
+    ]
+    source_text = {"s1": "Plain opening idea.", "s2": "Plain closing idea."}
+    prompts: list[str] = []
+
+    def prose(bad: bool) -> str:
+        rows = [
+            {
+                "beat_id": g["beat_id"],
+                "meaning": "Short meaning.",
+                "qualification": "Q.",
+                "causal_link": "Link.",
+            }
+            for g in groups
+        ]
+        if bad:
+            rows[0]["meaning"] = "The author names the Zorblatt effect."
+        return json.dumps({"beats": rows})
+
+    def completion(request: dict[str, object]) -> str:
+        messages = request["messages"]
+        assert isinstance(messages, list)
+        prompts.append(messages[-1]["content"])
+        return prose(bad=len(prompts) == 1)
+
+    with model_profile.use(replace(model_profile.active(), constrain_audit_json=True)):
+        merged, _, calls = chapter._complete_reconcile_chunks(
+            groups,
+            "An argument.",
+            source_text,
+            [],
+            {"max_new_tokens": 2048},
+            completion=completion,
+            token_count=lambda _messages: 1000,
+            producer={"test": True},
+            real_qwen=False,
+            verify_owner=lambda: None,
+        )
+    assert calls == 2
+    assert json.loads(merged)["beats"][0]["meaning"] == "Short meaning."
+    assert "Zorblatt" in prompts[1]
+    assert "not in their own source units" in prompts[1]

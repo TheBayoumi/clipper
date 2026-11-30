@@ -30,5 +30,6 @@ def test_by_beat_and_repair_request() -> None:
     assert out == {"beat-1": ["Latent"]}
     assert pg.repair_request(out) == {
         "reason": "UNGROUNDED_PROSE",
+        "message": "hybrid beat prose names terms outside its own units",
         "beats": {"beat-1": ["Latent"]},
     }

@@ -24,6 +24,7 @@ from . import (
     model_profile,
     narration,
     pipeline_plan,
+    prose_grounding,
     scripting,
     selected_scope,
     whole_book,
@@ -1552,6 +1553,18 @@ def _complete_reconcile_chunks(
                     raise chapter_hybrid.HybridStop("hybrid reconcile chunk omitted expected beats")
                 normalized = chapter_hybrid._beat_prose([selected[sid] for sid in ids], chunk)
                 chapter_hybrid._reject_unencodable_text(normalized)
+                ungrounded = prose_grounding.ungrounded_by_beat(
+                    normalized,
+                    {
+                        group["beat_id"]: " ".join(source_text[sid] for sid in group["unit_ids"])
+                        for group in chunk
+                    },
+                )
+                if ungrounded:
+                    raise chapter_hybrid.HybridStop(
+                        "hybrid beat prose names terms outside its own units",
+                        ungrounded=ungrounded,
+                    )
             except (ValueError, RecursionError) as error:
                 feedback = chapter_hybrid.retry_feedback(error) or {
                     "message": "The reply was invalid."
