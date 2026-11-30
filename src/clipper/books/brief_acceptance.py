@@ -93,10 +93,6 @@ _CONTINUATION = re.compile(
     r"^(and|or|but|also|then|second|third|next|another|finally|similarly|likewise)\b",
     re.IGNORECASE,
 )
-_FUNCTION_WORDS = frozenset(
-    {"the", "a", "an", "in", "on", "of", "to", "it", "this", "that", "he", "she", "they"}
-    | {"we", "you", "i", "is", "was", "but", "and", "or", "for", "with", "as", "at", "by"}
-)
 
 
 def _stem(word: str) -> str:
@@ -264,9 +260,8 @@ def check_brief(brief: dict[str, Any], ledger: dict[str, Any]) -> list[Criterion
     soft = []
     for i in range(len(beats) - 1):
         a, c = by_id[ends[i]]["text"].strip(), by_id[starts[i + 1]]["text"].strip()
-        words_a, words_c = a.lower().split()[:2], c.lower().split()[:2]
         label = f"{beats[i]['beat_id']}/{beats[i + 1]['beat_id']}"
-        parallel = len(words_a) == 2 and words_a == words_c and not set(words_a) <= _FUNCTION_WORDS
+        parallel = hybrid._parallel_openers(a, c)
         if a[-1:] in ",;:" or c[:1].islower() or parallel:
             bad.append(f"{label} boundary cuts a sequence")
         elif _CONTINUATION.match(c):

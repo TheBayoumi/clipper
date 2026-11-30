@@ -1587,6 +1587,34 @@ def _heading_like(text: str) -> bool:
     return bool(_HEADING_START.match(text)) or text[-1:] not in ".?!\"\u201d'\u2019)"
 
 
+_FUNCTION_WORDS = frozenset(
+    {"the", "a", "an", "in", "on", "of", "to", "it", "this", "that", "he", "she", "they"}
+    | {"we", "you", "i", "is", "was", "but", "and", "or", "for", "with", "as", "at", "by"}
+)
+
+
+def _parallel_openers(first: str, second: str) -> bool:
+    """Two units that open with the same two words, at least one of them a content word."""
+    a, b = first.lower().split()[:2], second.lower().split()[:2]
+    return len(a) == 2 and a == b and not set(a) <= _FUNCTION_WORDS
+
+
+def _keep_parallel_openers_together(
+    slices: list[tuple[int, int, str]], weight_starts: list[int], retained: list[dict[str, Any]]
+) -> None:
+    """Pull the first unit of a beat back when it parallels the previous beat's last unit."""
+    for index in range(len(slices) - 1):
+        first, last, boundary = slices[index]
+        next_last, next_boundary = slices[index + 1][1:]
+        if next_last - last <= MIN_WEIGHTED_BEAT_SIZE:
+            continue
+        if _parallel_openers(
+            retained[weight_starts[last] - 1]["text"], retained[weight_starts[last]]["text"]
+        ):
+            slices[index] = (first, last + 1, boundary)
+            slices[index + 1] = (last + 1, next_last, next_boundary)
+
+
 def _attach_headings_forward(
     slices: list[tuple[int, int, str]], weight_starts: list[int], retained: list[dict[str, Any]]
 ) -> None:
@@ -1650,6 +1678,7 @@ def _build_beats(
 
     _merge_tiny_beats(slices)
     _attach_headings_forward(slices, weight_starts, retained)
+    _keep_parallel_openers_together(slices, weight_starts, retained)
     fallback = not 2 <= len(slices) <= max_beats
     if weight == 1:
         # An all-fragment chapter needs one split to retain two nonempty beats.

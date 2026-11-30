@@ -12,7 +12,7 @@ def _units(texts: list[str]) -> tuple[list[dict[str, Any]], list[int]]:
 
 
 def _sentences(count: int) -> list[str]:
-    return [f"Invented sentence number {'x' * i} ends well." for i in range(count)]
+    return [f"Item{i} number{i} stands alone." for i in range(count)]
 
 
 def test_heading_moves_to_next_beat_when_size_allows() -> None:
@@ -48,3 +48,31 @@ def test_sentences_and_tiny_slices_are_untouched() -> None:
     one = [(0, 1, "start"), (1, 2, "role")]
     hybrid._attach_headings_forward(one, [0, 1, 2], single)
     assert one == [(0, 1, "start"), (1, 2, "role")]
+
+
+def test_parallel_openers_stay_in_one_beat() -> None:
+    texts = [
+        *_sentences(5),
+        "Coaches often start small and win.",
+        "Coaches often finish strong too.",
+        *_sentences(6),
+    ]
+    retained, starts = _units(texts)
+    slices = [(0, 6, "start"), (6, 13, "role")]
+    hybrid._keep_parallel_openers_together(slices, starts, retained)
+    assert slices == [(0, 7, "start"), (7, 13, "role")]
+    assert hybrid._parallel_openers("Coaches often win.", "coaches often lose.")
+    assert not hybrid._parallel_openers("It is so.", "It is not.")
+    assert not hybrid._parallel_openers("One", "One two")
+
+
+def test_parallel_openers_left_when_next_beat_would_shrink_too_far() -> None:
+    texts = [*_sentences(5), "Coaches often a.", "Coaches often b.", *_sentences(2)]
+    retained, starts = _units(texts)
+    slices = [(0, 6, "start"), (6, 9, "role")]
+    hybrid._keep_parallel_openers_together(slices, starts, retained)
+    assert slices == [(0, 6, "start"), (6, 9, "role")]
+    unrelated = [(0, 6, "start"), (6, 13, "role")]
+    many, many_starts = _units(_sentences(13))
+    hybrid._keep_parallel_openers_together(unrelated, many_starts, many)
+    assert unrelated == [(0, 6, "start"), (6, 13, "role")]
