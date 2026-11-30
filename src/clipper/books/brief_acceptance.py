@@ -99,7 +99,51 @@ def _stem(word: str) -> str:
     return word.lower().rstrip("s")[:7]
 
 
-def check_brief(brief: dict[str, Any], ledger: dict[str, Any]) -> list[Criterion]:
+LOOP_POLICIES = ("advisory", "required")
+# Hard criteria that together say the chapter's frame is intact. Position alone never
+# passes: each rule can fail on a bad grouping, whatever the model labelled.
+STRUCTURAL_CRITERIA = (
+    "coverage_complete",
+    "kept_units_in_exactly_one_beat",
+    "chronological_order",
+    "boundary_beats_distinct",
+    "boundary_content_present",
+    "boundary_source_anchored",
+)
+
+
+BOUNDARY_MIN_RATIO = 0.25
+BOUNDARY_MAX_RATIO = 3.0
+
+
+def boundary_length_problems(unit_counts: list[int]) -> list[str]:
+    """First or last beat far smaller or larger than the median beat, by unit count."""
+    if len(unit_counts) < 3:
+        return []
+    ordered = sorted(unit_counts)
+    median = ordered[len(ordered) // 2]
+    out = []
+    for label, n in (("first", unit_counts[0]), ("last", unit_counts[-1])):
+        if not BOUNDARY_MIN_RATIO * median <= n <= BOUNDARY_MAX_RATIO * median:
+            out.append(f"{label} beat has {n} units vs median {median}")
+    return out
+
+
+def structural_boundary_valid(criteria: list[Criterion]) -> bool:
+    """Model-free flag: coverage, order and the first and last beat are sound.
+
+    It is separate from the brief's narrative_complete, which keeps its meaning of the
+    model's own hook, payoff and loop labels.
+    """
+    by_name = {c.name: c for c in criteria}
+    return all(name in by_name and by_name[name].passed for name in STRUCTURAL_CRITERIA)
+
+
+def check_brief(
+    brief: dict[str, Any], ledger: dict[str, Any], loop_policy: str = "advisory"
+) -> list[Criterion]:
+    if loop_policy not in LOOP_POLICIES:
+        raise ValueError(f"loop_policy must be one of {LOOP_POLICIES}, got {loop_policy!r}")
     entries = hybrid.validate_ledger(ledger)
     by_id = {e["id"]: e for e in entries}
     order = {e["id"]: i for i, e in enumerate(entries)}
@@ -183,6 +227,32 @@ def check_brief(brief: dict[str, Any], ledger: dict[str, Any]) -> list[Criterion
         if len(b["spans"]) > hybrid.MAX_SPANS_PER_BEAT:
             bad.append(f"{b['beat_id']} has {len(b['spans'])} spans")
     add("beat_size_bounds", bad)
+
+    kept_order = [c["id"] for c in coverage if c["decision"] != "omit"]
+    first_ids = {uid(s) for s in beats[0]["spans"]}
+    final_ids = {uid(s) for s in beats[-1]["spans"]}
+    add(
+        "boundary_beats_distinct",
+        [] if len(beats) >= 2 and not (first_ids & final_ids) else ["first and last beat overlap"],
+    )
+    bad = [
+        f"{beats[i]['beat_id']} holds only heading-like units"
+        for i in (0, len(beats) - 1)
+        if all(hybrid._heading_like(by_id[u]["text"]) for u in {uid(s) for s in beats[i]["spans"]})
+    ]
+    add("boundary_content_present", bad)
+    bad = []
+    if kept_order:
+        if kept_order[0] not in first_ids:
+            bad.append("earliest kept unit is not in the first beat")
+        if kept_order[-1] not in final_ids:
+            bad.append("latest kept unit is not in the last beat")
+    add("boundary_source_anchored", bad)
+    add(
+        "boundary_length_balanced",
+        boundary_length_problems([len({uid(s) for s in b["spans"]}) for b in beats]),
+        advisory=True,
+    )
 
     final = beats[-1]
     last_unit = max(final["spans"], key=lambda s: order[uid(s)])["id"]
@@ -275,9 +345,11 @@ def check_brief(brief: dict[str, Any], ledger: dict[str, Any]) -> list[Criterion
         final_units = {uid(s) for s in final["spans"]}
         loop_here = [u for u in loop_units if u in final_units]
         text = by_id[loop_here[-1]]["text"].strip() if loop_here else ""
-        if not loop_here or (text[-1:] not in {"?", "\u2026"} and not text.endswith("...")):
+        if not loop_here or (
+            text[-1:] not in {"?", "\u061f", "\u2026"} and not text.endswith("...")
+        ):
             bad.append("final beat's loop unit is not a question or open ending")
-    add("loop_ending_is_open", bad, advisory=True)
+    add("loop_ending_is_open", bad, advisory=loop_policy == "advisory")
 
     # Hard check: numbers, capitalised terms and quoted terms in a beat's prose must be
     # present in that beat's own source units. Prose that borrows them from another beat

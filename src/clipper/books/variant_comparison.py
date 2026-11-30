@@ -17,6 +17,29 @@ Groups = list[dict[str, Any]]
 Variant = Callable[[Groups, dict[str, dict[str, Any]]], Groups]
 
 
+QUESTION_MARKS = ("?", "\u061f")
+
+
+def is_question(text: str) -> bool:
+    """True when the unit's text ends in a Latin or Arabic question mark."""
+    return text.strip().endswith(QUESTION_MARKS)
+
+
+def late_question_candidate(groups: Groups, by_id: dict[str, dict[str, Any]]) -> str | None:
+    """Latest question unit in the final third of the ordered kept units, else None.
+
+    This is a placement hint from text shape only. The latest question is not claimed to
+    be the strongest cliffhanger, and nothing is ever synthesised when none qualifies.
+    """
+    if len(groups) < 2:
+        return None
+    ordered = [u for g in groups for u in g["unit_ids"]]
+    for unit in reversed(ordered[(2 * len(ordered)) // 3 :]):
+        if is_question(by_id[unit]["text"]):
+            return str(unit)
+    return None
+
+
 def host_default(groups: Groups, by_id: dict[str, dict[str, Any]]) -> Groups:
     """The host grouping unchanged; narrative_complete keeps its current meaning."""
     return [dict(group) for group in groups]
@@ -32,13 +55,12 @@ def structure_open_close(groups: Groups, by_id: dict[str, dict[str, Any]]) -> Gr
 
 
 def loop_last_question(groups: Groups, by_id: dict[str, dict[str, Any]]) -> Groups:
-    """Loop goes on the last beat with a question unit in the final third (two beats minimum)."""
+    """Loop goes on the beat holding the latest question unit in the final third."""
     out = [dict(group, loop_ending=False) for group in groups]
-    start = len(out) - max(2, len(out) // 3)
-    for index in range(len(out) - 1, start - 1, -1):
-        if any(by_id[u]["text"].strip().endswith("?") for u in out[index]["unit_ids"]):
-            out[index]["loop_ending"] = True
-            break
+    candidate = late_question_candidate(out, by_id)
+    for group in out:
+        if candidate in group["unit_ids"]:
+            group["loop_ending"] = True
     return out
 
 
@@ -70,9 +92,7 @@ def measure(name: str, groups: Groups, by_id: dict[str, dict[str, Any]]) -> Metr
     )
     loops = [i for i, g in enumerate(groups) if g["loop_ending"]]
     loop_unit_is_question = (
-        any(by_id[u]["text"].strip().endswith("?") for u in groups[loops[-1]]["unit_ids"])
-        if loops
-        else None
+        any(is_question(by_id[u]["text"]) for u in groups[loops[-1]]["unit_ids"]) if loops else None
     )
     return Metrics(
         variant=name,

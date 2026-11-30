@@ -81,6 +81,8 @@ def test_committed_run_20_baseline_matches_current_criteria(tmp_path: Path) -> N
         names = {c.name for c in brief_acceptance.check_brief(brief, ledger)}
     recorded = set(accepted["hard_failed"] + accepted["advisory_failed"] + accepted["passed"])
     assert recorded == names, "criteria were added, removed or renamed since the baseline"
+    assert accepted["structural_boundary_valid"] is True
+    assert set(brief_acceptance.STRUCTURAL_CRITERIA) <= set(accepted["passed"])
     replay = {row["variant"]: row for row in baseline["grouping_variants_replay"]}
     assert set(replay) == set(variant_comparison.VARIANTS)
     assert replay["host_default"]["heading_ended"] == 0

@@ -24,11 +24,16 @@
       "span_min_length",
       "quotes_match_source_slice",
       "beat_size_bounds",
+      "boundary_beats_distinct",
+      "boundary_content_present",
+      "boundary_source_anchored",
+      "boundary_length_balanced",
       "final_beat_ends_on_narrative_unit",
       "narrative_flags_consistent",
       "prose_present_and_distinct",
       "narrator_is_author"
-    ]
+    ],
+    "structural_boundary_valid": true
   },
   "grouping_variants_replay": [
     {
