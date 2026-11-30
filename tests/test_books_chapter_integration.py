@@ -403,6 +403,14 @@ def test_chunk_retries_exhaust_without_later_calls(tmp_path: Path, case: str, me
         assert f'"next_attempt":{attempt}' in prompt
         assert '"expected_count":3' in prompt
         assert message in prompt
+    # The failed chunk's replies are kept only in the private stage directory, with the error type.
+    stored = [json.loads(path.read_bytes()) for path in tmp_path.rglob("chunk-replies-1.json")]
+    assert len(stored) == 1
+    replies = stored[0]["replies"]
+    assert [row["attempt"] for row in replies] == [1, 2, 3]
+    assert {row["chunk"] for row in replies} == {1}
+    assert all(row["error_type"] and isinstance(row["raw"], str) for row in replies)
+    assert all(row["error_type"] in reasons[0] for row in replies[-1:])
 
 
 @pytest.mark.parametrize(

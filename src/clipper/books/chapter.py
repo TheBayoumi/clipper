@@ -1465,6 +1465,17 @@ def _verified_text_artifact(
         ) from None
 
 
+def _storable_raw(response: object) -> str | None:
+    """The reply text when it is valid UTF-8 within the raw limit, else None (fixed omission)."""
+    if not isinstance(response, str):
+        return None
+    try:
+        encoded = response.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return response if len(encoded) <= MAX_RAW_BYTES else None
+
+
 def _complete_reconcile_chunks(
     groups: list[dict[str, Any]],
     argument: str,
@@ -1486,9 +1497,9 @@ def _complete_reconcile_chunks(
     for offset in range(0, len(groups), size):
         chunk = groups[offset : offset + size]
         ids = [group["beat_id"] for group in chunk]
-        chunk_texts = [" ".join(source_text[sid] for sid in group["unit_ids"]) for group in chunk]
+        chunk_text = " ".join(source_text[sid] for group in chunk for sid in group["unit_ids"])
         payload: dict[str, object] = {
-            "argument": prose_grounding.chunk_argument(argument, chunk_texts),
+            "argument": prose_grounding.chunk_argument(argument, chunk_text),
             "host_beats": [
                 {
                     **group,
@@ -1498,6 +1509,7 @@ def _complete_reconcile_chunks(
             ],
             "response_contract": {"beats": beat_contract},
         }
+        failures: list[dict[str, object]] = []
         for attempt in range(1, chapter_hybrid.RECONCILE_CHUNK_ATTEMPTS + 1):
             chunk_request, _, _ = chapter_hybrid.request(
                 "reconcile",
@@ -1570,12 +1582,31 @@ def _complete_reconcile_chunks(
                 feedback = chapter_hybrid.retry_feedback(error) or {
                     "message": "The reply was invalid."
                 }
+                failures.append(
+                    {
+                        "chunk": offset // size + 1,
+                        "attempt": attempt,
+                        "error_type": type(error).__name__,
+                        "validator_message": (
+                            str(error)[:300]
+                            if isinstance(error, chapter_hybrid.HybridStop)
+                            else None
+                        ),
+                        "raw": _storable_raw(response),
+                    }
+                )
                 if attempt == chapter_hybrid.RECONCILE_CHUNK_ATTEMPTS:
                     # The message is retry_feedback output: a fixed, code-authored validator
                     # diagnostic, so it is safe to carry as the stop reason.
                     reason = str(feedback.get("message", "The reply was invalid."))
-                    message = f"hybrid reconcile chunk exhausted all attempts: {reason}"
-                    raise chapter_hybrid.HybridStop(message, expected_ids=ids) from None
+                    message = (
+                        "hybrid reconcile chunk exhausted all attempts: "
+                        f"{reason} ({type(error).__name__}, chunk {offset // size + 1})"
+                    )
+                    stop = chapter_hybrid.HybridStop(message, expected_ids=ids)
+                    # Private evidence for the failed chunk only; never part of the message.
+                    stop.chunk_replies = failures  # type: ignore[attr-defined]
+                    raise stop from None
                 payload["retry_feedback"] = {
                     **feedback,
                     "expected_ids": ids,
@@ -1849,6 +1880,14 @@ def _stage(
                     **({"attempt_request": attempt_receipt} if attempt_receipt else {}),
                 },
             )
+            replies = getattr(error, "chunk_replies", None)
+            if isinstance(replies, list) and replies:
+                # Raw replies come from the book text, so they stay in the private checkpoint.
+                evaluation._store(
+                    root,
+                    directory / f"chunk-replies-{index}.json",
+                    {"attempt": index, "owner": owner, "replies": replies},
+                )
             _verified_owner(root, marker, stage_key, index, owner)
             if merged_completion is not None and isinstance(error, chapter_hybrid.HybridStop):
                 raise

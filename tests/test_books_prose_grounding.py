@@ -69,3 +69,22 @@ def test_known_limit_substring_matching_accepts_a_number_inside_a_longer_one() -
     """
     prose = {"meaning": "It reached 42.", "qualification": "", "causal_link": ""}
     assert pg.ungrounded_terms(prose, "1420 people") == []
+
+
+def test_private_checkpoint_allows_the_failed_chunk_replies_file() -> None:
+    from clipper.books import private_phase
+
+    stage = f"book-candidates/hybrid_reconcile/{'a' * 64}"
+    assert private_phase.NATIVE_PATH.fullmatch(f"{stage}/chunk-replies-1.json")
+    assert private_phase.NATIVE_PATH.fullmatch(f"{stage}/chunk-replies-2.json")
+    assert not private_phase.NATIVE_PATH.fullmatch(f"{stage}/chunk-replies-3.json")
+    assert not private_phase.NATIVE_PATH.fullmatch(f"{stage}/chunk-replies-1.txt")
+
+
+def test_storable_raw_keeps_only_bounded_valid_text() -> None:
+    from clipper.books import chapter
+
+    assert chapter._storable_raw("ok") == "ok"
+    assert chapter._storable_raw("x" * (chapter.MAX_RAW_BYTES + 1)) is None
+    assert chapter._storable_raw("bad \ud800 text") is None
+    assert chapter._storable_raw(None) is None

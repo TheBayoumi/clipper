@@ -35,5 +35,6 @@ A failed producer now writes `stop_reason` (the fixed validator message, never m
 
 - Terms are matched by substring, so 42 is accepted against 1420 and York against Yorkshire. A whole-token matcher was tried and dropped: each tightening broke another real case (H2O, 42 kg versus 42kg, 37 versus 37.78 in a real beat). Marked by `test_known_limit_substring_matching_accepts_a_number_inside_a_longer_one`.
 - The term extractor skips a sentence-initial capitalised word, so an unsupported leading name is not caught by the projection or the final check. A rule for it emptied 2 of 4 chunk arguments on real data.
-- The projection keeps a sentence only when every beat in the chunk supports all its terms. On the stored run 23 and 24 argument that leaves 432 of 1289 characters per chunk.
+- Per-beat argument projection (keep a sentence only when every beat in the chunk supports its terms) was tried in run 25 and the reconcile step failed (stop reason: chunk exhausted all attempts). Only chunks 1 and 3 had a changed prompt (argument 1073 to 432 and 648 to 432 characters); chunks 2 and 4 had the same prompt as run 24, which passed. The cause is not proven because the chunk replies were not stored. The chapter keeps the whole-chunk projection that passed run 24; `chunk_argument` still accepts a list of per-beat texts for a later test.
+- A failed reconcile chunk now records its number and error type in the stop reason, and its raw replies in `chunk-replies-N.json` inside the private stage directory only.
 
