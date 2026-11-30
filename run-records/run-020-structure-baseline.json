@@ -1,0 +1,62 @@
+{
+  "schema": "clipper-structure-baseline-v1",
+  "run": 20,
+  "commit": "49c92d8466afde7bf0ee98eab1a529d5dfc4a1ce",
+  "checkpoint_sha256": "8240d96c52c88c2102906aa22c72b20875bc61ce354e7a47dc62e9ac09b940e2",
+  "note": "Names, counts and flags only. Acceptance is the stored brief; variants replay the stored audit decisions through the grouping at the commit that recorded this file.",
+  "stored_brief_acceptance": {
+    "hard_failed": [
+      "no_dangling_heading_at_beat_end",
+      "no_boundary_inside_enumeration",
+      "prose_terms_grounded_in_own_spans"
+    ],
+    "advisory_failed": [
+      "boundary_continuation_word (heuristic)",
+      "loop_ending_is_open",
+      "prose_rare_words_from_other_beats (heuristic)",
+      "prose_overlaps_own_spans_most (heuristic)"
+    ],
+    "passed": [
+      "coverage_complete",
+      "kept_units_in_exactly_one_beat",
+      "chronological_order",
+      "no_non_narratable_evidence",
+      "span_min_length",
+      "quotes_match_source_slice",
+      "beat_size_bounds",
+      "final_beat_ends_on_narrative_unit",
+      "narrative_flags_consistent",
+      "prose_present_and_distinct",
+      "narrator_is_author"
+    ]
+  },
+  "grouping_variants_replay": [
+    {
+      "variant": "host_default",
+      "beats": 12,
+      "heading_ended": 0,
+      "parallel_cuts": 1,
+      "host_narrative_complete": false,
+      "loop_beats_from_end": 0,
+      "loop_unit_is_question": false
+    },
+    {
+      "variant": "structure_open_close",
+      "beats": 12,
+      "heading_ended": 0,
+      "parallel_cuts": 1,
+      "host_narrative_complete": true,
+      "loop_beats_from_end": 0,
+      "loop_unit_is_question": false
+    },
+    {
+      "variant": "loop_last_question",
+      "beats": 12,
+      "heading_ended": 0,
+      "parallel_cuts": 1,
+      "host_narrative_complete": false,
+      "loop_beats_from_end": 3,
+      "loop_unit_is_question": true
+    }
+  ]
+}
