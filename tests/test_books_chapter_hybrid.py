@@ -5131,3 +5131,43 @@ def test_reconcile_rejects_prose_terms_outside_own_units_and_feeds_back() -> Non
         "reason": "UNGROUNDED_PROSE",
         "beats": {groups[0]["beat_id"]: ["Zorblatt"]},
     }
+
+
+def _parallel_fixture(count: int) -> tuple[list[dict[str, str]], list[int]]:
+    texts = [f"Unit number {i} ends here." for i in range(count)]
+    return [{"text": t} for t in texts], list(range(count + 1))
+
+
+def test_parallel_cut_pulls_unit_back_when_next_beat_stays_large() -> None:
+    size = hybrid.MIN_WEIGHTED_BEAT_SIZE
+    retained, starts = _parallel_fixture(size * 4)
+    cut = size * 2
+    retained[cut - 1]["text"] = "First reason is cost."
+    retained[cut]["text"] = "First reason is speed."
+    slices = [(0, cut, "a"), (cut, size * 4, "b")]
+    hybrid._keep_parallel_openers_together(slices, starts, retained)
+    assert slices == [(0, cut + 1, "a"), (cut + 1, size * 4, "b")]
+
+
+def test_parallel_cut_merges_beats_when_pull_would_leave_next_too_small() -> None:
+    size = hybrid.MIN_WEIGHTED_BEAT_SIZE
+    cut = size
+    end = cut + size
+    retained, starts = _parallel_fixture(end)
+    retained[cut - 1]["text"] = "First reason is cost."
+    retained[cut]["text"] = "First reason is speed."
+    slices = [(0, cut, "a"), (cut, end, "b")]
+    hybrid._keep_parallel_openers_together(slices, starts, retained)
+    assert slices == [(0, end, "b")]
+
+
+def test_parallel_cut_left_alone_when_merge_would_exceed_beat_cap() -> None:
+    size = hybrid.MIN_WEIGHTED_BEAT_SIZE
+    cut = hybrid.CONSTRAINED_BEAT_SIZE
+    end = cut + size
+    retained, starts = _parallel_fixture(end)
+    retained[cut - 1]["text"] = "First reason is cost."
+    retained[cut]["text"] = "First reason is speed."
+    slices = [(0, cut, "a"), (cut, end, "b")]
+    hybrid._keep_parallel_openers_together(slices, starts, retained)
+    assert slices == [(0, cut, "a"), (cut, end, "b")]

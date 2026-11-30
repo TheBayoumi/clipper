@@ -1617,16 +1617,24 @@ def _keep_parallel_openers_together(
     slices: list[tuple[int, int, str]], weight_starts: list[int], retained: list[dict[str, Any]]
 ) -> None:
     """Pull the first unit of a beat back when it parallels the previous beat's last unit."""
-    for index in range(len(slices) - 1):
+    index = 0
+    while index < len(slices) - 1:
         first, last, boundary = slices[index]
         next_last, next_boundary = slices[index + 1][1:]
-        if next_last - last <= MIN_WEIGHTED_BEAT_SIZE:
-            continue
-        if _parallel_openers(
+        paralleled = _parallel_openers(
             retained[weight_starts[last] - 1]["text"], retained[weight_starts[last]]["text"]
-        ):
+        )
+        if not paralleled:
+            index += 1
+        elif next_last - last > MIN_WEIGHTED_BEAT_SIZE:
             slices[index] = (first, last + 1, boundary)
             slices[index + 1] = (last + 1, next_last, next_boundary)
+            index += 1
+        elif next_last - first <= CONSTRAINED_BEAT_SIZE:
+            # Pulling a unit would leave the next beat too small: merge the two instead.
+            slices[index : index + 2] = [(first, next_last, next_boundary)]
+        else:
+            index += 1
 
 
 def _attach_headings_forward(
