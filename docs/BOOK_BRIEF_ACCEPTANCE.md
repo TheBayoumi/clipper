@@ -22,3 +22,11 @@ Positional hook/payoff is never an acceptance criterion: it is true whenever the
 ## A/B variants
 
 `scripts/compare_variants.py CHECKPOINT [--json]` replays stored audit decisions through the host grouping and prints per-variant structure metrics: `host_default`, `structure_open_close`, `loop_last_question`. `run-records/run-020-structure-baseline.json` holds run 20's names, counts and flags and is asserted in CI. Prose checks (term grounding) need a real model run and are not part of the offline replay.
+
+## Reconcile prose grounding and failure records
+
+The real-model reconcile step runs in chunks of `RECONCILE_CHUNK_SIZE` beats. Each beat's prose is checked on the host (`prose_grounding.ungrounded_by_beat`): numbers, capitalised terms and quoted terms in the prose must appear in that beat's own source units. A chunk gets up to `RECONCILE_CHUNK_ATTEMPTS` attempts, with code-authored feedback that lists only the offending words. If the last attempt still fails, the stage stops closed.
+
+The chapter argument is shared context, but a small model copies its terms into beats whose units never mention them. Each chunk prompt therefore carries only the argument sentences whose named terms its own units contain (`prose_grounding.chunk_argument`). The merged output still records the full argument. Run 23 showed the problem: for the four chunks, 3, 11, 6 and 12 argument terms were foreign to the chunk before filtering, 0 after.
+
+A failed producer now writes `stop_reason` (the fixed validator message, never model or source text) or `error_type` into `failed-N.json`, so a failed private run can be diagnosed from its checkpoint.
