@@ -60,18 +60,18 @@ def test_parallel_openers_stay_in_one_beat() -> None:
     retained, starts = _units(texts)
     slices = [(0, 6, "start"), (6, 13, "role")]
     hybrid._keep_parallel_openers_together(slices, starts, retained)
-    assert slices == [(0, 7, "start"), (7, 13, "role")]
+    assert slices == [(0, 5, "start"), (5, 13, "role")]
     assert hybrid._parallel_openers("Coaches often win.", "coaches often lose.")
     assert not hybrid._parallel_openers("It is so.", "It is not.")
     assert not hybrid._parallel_openers("One", "One two")
 
 
-def test_parallel_openers_left_when_next_beat_would_shrink_too_far() -> None:
+def test_parallel_openers_pushed_forward_when_pulling_would_shrink_next_beat() -> None:
     texts = [*_sentences(5), "Coaches often a.", "Coaches often b.", *_sentences(2)]
     retained, starts = _units(texts)
     slices = [(0, 6, "start"), (6, 9, "role")]
     hybrid._keep_parallel_openers_together(slices, starts, retained)
-    assert slices == [(0, 6, "start"), (6, 9, "role")]
+    assert slices == [(0, 5, "start"), (5, 9, "role")]
     unrelated = [(0, 6, "start"), (6, 13, "role")]
     many, many_starts = _units(_sentences(13))
     hybrid._keep_parallel_openers_together(unrelated, many_starts, many)
