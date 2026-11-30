@@ -1626,12 +1626,15 @@ def _keep_parallel_openers_together(
         )
         if not paralleled:
             index += 1
+        elif last - first > MIN_WEIGHTED_BEAT_SIZE and next_last - last < CONSTRAINED_BEAT_SIZE:
+            # Push the last unit into the next beat, so the run stays together at the start of
+            # it and the next beat keeps its own ending. Look again: a run can be longer.
+            slices[index] = (first, last - 1, boundary)
+            slices[index + 1] = (last - 1, next_last, next_boundary)
         elif next_last - last > MIN_WEIGHTED_BEAT_SIZE:
             slices[index] = (first, last + 1, boundary)
             slices[index + 1] = (last + 1, next_last, next_boundary)
-            index += 1
         elif next_last - first <= CONSTRAINED_BEAT_SIZE:
-            # Pulling a unit would leave the next beat too small: merge the two instead.
             slices[index : index + 2] = [(first, next_last, next_boundary)]
         else:
             index += 1

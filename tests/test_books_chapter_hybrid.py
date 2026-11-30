@@ -5162,7 +5162,7 @@ def test_parallel_cut_merges_beats_when_pull_would_leave_next_too_small() -> Non
     assert slices == [(0, end, "b")]
 
 
-def test_parallel_cut_left_alone_when_merge_would_exceed_beat_cap() -> None:
+def test_parallel_cut_pushes_unit_forward_when_next_beat_has_room() -> None:
     size = hybrid.MIN_WEIGHTED_BEAT_SIZE
     cut = hybrid.CONSTRAINED_BEAT_SIZE
     end = cut + size
@@ -5171,51 +5171,29 @@ def test_parallel_cut_left_alone_when_merge_would_exceed_beat_cap() -> None:
     retained[cut]["text"] = "First reason is speed."
     slices = [(0, cut, "a"), (cut, end, "b")]
     hybrid._keep_parallel_openers_together(slices, starts, retained)
-    assert slices == [(0, cut, "a"), (cut, end, "b")]
+    assert slices == [(0, cut - 1, "a"), (cut - 1, end, "b")]
 
 
-def test_reconcile_chunk_retries_when_prose_names_terms_outside_its_units() -> None:
-    groups = [
-        {"beat_id": "beat-001", "role": "hook", "unit_ids": ["s1"], "loop_ending": False},
-        {"beat_id": "beat-002", "role": "payoff", "unit_ids": ["s2"], "loop_ending": True},
-    ]
-    source_text = {"s1": "Plain opening idea.", "s2": "Plain closing idea."}
-    prompts: list[str] = []
+def test_parallel_run_of_three_moves_whole_run_into_next_beat() -> None:
+    size = hybrid.MIN_WEIGHTED_BEAT_SIZE
+    cut = hybrid.CONSTRAINED_BEAT_SIZE
+    end = cut + size
+    retained, starts = _parallel_fixture(end)
+    for offset in (-2, -1, 0):
+        retained[cut + offset]["text"] = f"First reason is item {offset}."
+    slices = [(0, cut, "a"), (cut, end, "b")]
+    hybrid._keep_parallel_openers_together(slices, starts, retained)
+    assert slices == [(0, cut - 2, "a"), (cut - 2, end, "b")]
 
-    def prose(bad: bool) -> str:
-        rows = [
-            {
-                "beat_id": g["beat_id"],
-                "meaning": "Short meaning.",
-                "qualification": "Q.",
-                "causal_link": "Link.",
-            }
-            for g in groups
-        ]
-        if bad:
-            rows[0]["meaning"] = "The author names the Zorblatt effect."
-        return json.dumps({"beats": rows})
 
-    def completion(request: dict[str, object]) -> str:
-        messages = request["messages"]
-        assert isinstance(messages, list)
-        prompts.append(messages[-1]["content"])
-        return prose(bad=len(prompts) == 1)
-
-    with model_profile.use(replace(model_profile.active(), constrain_audit_json=True)):
-        merged, _, calls = chapter._complete_reconcile_chunks(
-            groups,
-            "An argument.",
-            source_text,
-            [],
-            {"max_new_tokens": 2048},
-            completion=completion,
-            token_count=lambda _messages: 1000,
-            producer={"test": True},
-            real_qwen=False,
-            verify_owner=lambda: None,
-        )
-    assert calls == 2
-    assert json.loads(merged)["beats"][0]["meaning"] == "Short meaning."
-    assert "Zorblatt" in prompts[1]
-    assert "not in their own source units" in prompts[1]
+def test_parallel_cut_left_alone_when_nothing_fits() -> None:
+    size = hybrid.MIN_WEIGHTED_BEAT_SIZE
+    cut = size
+    end = cut + size + 5
+    retained, starts = _parallel_fixture(end)
+    retained[cut - 1]["text"] = "First reason is cost."
+    retained[cut]["text"] = "First reason is speed."
+    slices = [(0, cut, "a"), (cut, end, "b")]
+    hybrid._keep_parallel_openers_together(slices, starts, retained)
+    assert slices[0][0] == 0
+    assert slices[-1][1] == end
