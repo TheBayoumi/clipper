@@ -460,3 +460,39 @@ def _snapshot_program(cmds: list[str], name: str) -> str:
     ast.parse(argv[2])  # a syntax error here is what the real image build would hit
     assert f"model_profile.use({name!r})" in argv[2]
     return argv[2]
+
+
+@pytest.mark.parametrize("stage", ["identify", "volume", "upload", "factory", "app_run", "spawn"])
+def test_crash_at_each_start_boundary_fails_closed_keeps_volume_and_blocks_retry(
+    tmp_path, monkeypatch, stage
+):
+    ctx = _setup(tmp_path, monkeypatch)
+    boom = RuntimeError("synthetic crash")
+    if stage == "identify":
+        monkeypatch.setattr(private_modal, "identify", Mock(side_effect=boom))
+    elif stage == "volume":
+        ctx["modal"].Volume.objects.create = Mock(side_effect=boom)
+    elif stage == "upload":
+        ctx["modal"].Volume.from_name.side_effect = boom
+    elif stage == "factory":
+        monkeypatch.setattr(private_modal, "factory", Mock(side_effect=boom))
+    elif stage == "app_run":
+        ctx["scope"].kw = {}
+        app = Mock(app_id=APP)
+        app.run.side_effect = boom
+        monkeypatch.setattr(private_modal, "factory", lambda *_a, **_k: (app, ctx["function"]))
+    else:
+        ctx["function"].spawn.side_effect = boom
+    result = _start(tmp_path, ctx)
+    assert result["status"] == "PRIVATE_PHASE_BLOCKED_NO_RETRY"
+    records = [json.loads(p.read_bytes()) for p in tmp_path.glob("*/0*.json")]
+    events = [record["event"] for record in records]
+    assert "START_FAILED_NO_RETRY" in events and "DETACHED_RUNNING" not in events
+    assert "SPAWNED" not in events and not list(tmp_path.glob("*/ATTACH.json"))
+    ctx["modal"].Volume.objects.delete.assert_not_called()
+    if stage in {"upload", "factory", "app_run", "spawn"}:
+        assert "VOLUME_RETAINED" in events
+    if stage == "spawn":
+        ctx["cleanup"].assert_called_once()
+    with pytest.raises(FileExistsError):
+        _start(tmp_path, ctx)
