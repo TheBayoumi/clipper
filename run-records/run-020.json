@@ -17,5 +17,12 @@
   "modal_app_id": "ap-AJXEZlxBInOFNaifQIott3",
   "modal_call_id": "fc-01M8N0XWEPED1H3NJPZZDY1V3X",
   "drive_folder_id": "1K1Jbn9r48xMRcb-zd_8D1XeomMLBdQnV",
-  "outcome": "pending"
+  "outcome": "BRIEF_READY_UNREVIEWED",
+  "finished": "2026-11-30T03:55+02:00",
+  "checkpoint_sha256": "8240d96c52c88c2102906aa22c72b20875bc61ce354e7a47dc62e9ac09b940e2",
+  "brief_sha256": "83933aaabdee93f9",
+  "beats": 13,
+  "narrative_complete": false,
+  "mechanical_acceptance": "11/11 pass, 1 advisory heuristic fail (prose_overlaps_own_spans_most: beat-002, beat-003, beat-006)",
+  "checkpoint_drive_file": "run20-checkpoint.bin"
 }
