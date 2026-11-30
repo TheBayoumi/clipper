@@ -392,6 +392,13 @@ def test_chunk_retries_exhaust_without_later_calls(tmp_path: Path, case: str, me
     with pytest.raises(hybrid.HybridStop, match=f"chunk exhausted all attempts:.*{message}"):
         model.run(selected_source(tmp_path, texts))
     assert stages(model) == ["argument", *["audit"] * 13, "proposal", *["chunk"] * 3]
+    reasons = [
+        json.loads(path.read_bytes()).get("stop_reason", "")
+        for path in tmp_path.rglob("failed-1.json")
+    ]
+    assert any(
+        "chunk exhausted all attempts:" in reason and message in reason for reason in reasons
+    )
     for attempt, prompt in enumerate(model.prompts[-2:], 2):
         assert f'"next_attempt":{attempt}' in prompt
         assert '"expected_count":3' in prompt

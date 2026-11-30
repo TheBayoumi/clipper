@@ -1838,6 +1838,13 @@ def _stage(
                     "attempt": index,
                     "owner": owner,
                     "status": "PRODUCER_FAILURE",
+                    # HybridStop messages are fixed, code-authored diagnostics (no model or
+                    # source text); keep them so a failed private run can be diagnosed.
+                    **(
+                        {"stop_reason": str(error)[:300]}
+                        if isinstance(error, chapter_hybrid.HybridStop)
+                        else {"error_type": type(error).__name__}
+                    ),
                     **({"attempt_request": attempt_receipt} if attempt_receipt else {}),
                 },
             )
