@@ -46,6 +46,24 @@ def ungrounded_by_beat(
     return result
 
 
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+")
+
+
+def chunk_argument(argument: str, own_text: str) -> str:
+    """Keep only the argument sentences whose named terms the chunk's own units contain.
+
+    The chapter argument is shared context for every reconcile chunk. A small model copies
+    terms from it into beats whose units never mention them, which the grounding check then
+    rejects every time. Dropping those sentences from one chunk's context removes the cause.
+    """
+    kept = [
+        sentence
+        for sentence in _SENTENCE_BREAK.split(argument.strip())
+        if sentence and not ungrounded_terms({"meaning": sentence}, own_text)
+    ]
+    return " ".join(kept)
+
+
 def repair_request(
     offending: Mapping[str, Sequence[str]],
 ) -> dict[str, object]:

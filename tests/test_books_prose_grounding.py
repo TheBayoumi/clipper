@@ -33,3 +33,20 @@ def test_by_beat_and_repair_request() -> None:
         "message": "hybrid beat prose names terms outside its own units",
         "beats": {"beat-1": ["Latent"]},
     }
+
+
+def test_chunk_argument_drops_sentences_naming_foreign_terms() -> None:
+    argument = (
+        "The chapter moves from the Harbor to the Market. Then the Garden Court decides. "
+        "It ends with 42 votes."
+    )
+    own = "the harbor opens and then the market opens"
+    result = pg.chunk_argument(argument, own)
+    assert "Harbor" in result
+    assert "Garden" not in result
+    assert "42" not in result
+    assert pg.ungrounded_terms({"meaning": result}, own) == []
+
+
+def test_chunk_argument_can_be_empty() -> None:
+    assert pg.chunk_argument("Only Foreign Names appear in 7 places.", "x") == ""

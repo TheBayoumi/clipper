@@ -1486,8 +1486,9 @@ def _complete_reconcile_chunks(
     for offset in range(0, len(groups), size):
         chunk = groups[offset : offset + size]
         ids = [group["beat_id"] for group in chunk]
+        chunk_text = " ".join(source_text[sid] for group in chunk for sid in group["unit_ids"])
         payload: dict[str, object] = {
-            "argument": argument,
+            "argument": prose_grounding.chunk_argument(argument, chunk_text),
             "host_beats": [
                 {
                     **group,
