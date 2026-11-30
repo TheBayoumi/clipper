@@ -31,7 +31,19 @@ def main(argv: list[str]) -> int:
         ]
         with model_profile.use("qwen3.5-4b-constrained-audit"):
             results = brief_acceptance.check_brief(briefs[0], ledger)
-    print(brief_acceptance.report(results))
+    if "--json" in argv:
+        print(
+            json.dumps(
+                {
+                    "hard_failed": [c.name for c in results if not c.passed and not c.advisory],
+                    "advisory_failed": [c.name for c in results if not c.passed and c.advisory],
+                    "passed": [c.name for c in results if c.passed],
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(brief_acceptance.report(results))
     return int(any(not c.passed and not c.advisory for c in results))
 
 
