@@ -1572,6 +1572,49 @@ def _merge_tiny_beats(slices: list[tuple[int, int, str]]) -> None:
         index = left
 
 
+_HEADING_START = re.compile(
+    r"^(problem|step|rule|law|part|chapter|tip|lesson|principle|section|habit)\s*#?\s*\d",
+    re.IGNORECASE,
+)
+MAX_HEADING_WORDS = 12
+
+
+def _heading_like(text: str) -> bool:
+    """A short unit that names what follows rather than saying something itself."""
+    text = text.strip()
+    if len(text.split()) > MAX_HEADING_WORDS:
+        return False
+    return bool(_HEADING_START.match(text)) or text[-1:] not in ".?!\"\u201d'\u2019)"
+
+
+def _attach_headings_forward(
+    slices: list[tuple[int, int, str]], weight_starts: list[int], retained: list[dict[str, Any]]
+) -> None:
+    """Move a heading that ends a beat to the start of the next beat (in place).
+
+    A beat left under the minimum size joins the previous beat when the result still fits.
+    """
+    index = 0
+    while index < len(slices) - 1:
+        first, last, boundary = slices[index]
+        original_next = slices[index + 1]
+        next_last, next_boundary = original_next[1:]
+        if last - first < 2 or not _heading_like(retained[weight_starts[last] - 1]["text"]):
+            index += 1
+            continue
+        slices[index + 1] = (last - 1, next_last, next_boundary)
+        if last - 1 - first >= MIN_WEIGHTED_BEAT_SIZE:
+            slices[index] = (first, last - 1, boundary)
+        elif index and slices[index - 1][1] - slices[index - 1][0] + (last - 1 - first) <= (
+            CONSTRAINED_BEAT_SIZE
+        ):
+            slices[index - 1 : index + 1] = [(slices[index - 1][0], last - 1, slices[index - 1][2])]
+            index -= 1
+        else:
+            slices[index + 1] = original_next
+        index += 1
+
+
 def _build_beats(
     entries: list[dict[str, Any]], decisions: dict[str, dict[str, Any]], max_beats: int
 ) -> tuple[list[dict[str, Any]], bool]:
@@ -1606,6 +1649,7 @@ def _build_beats(
         start += length
 
     _merge_tiny_beats(slices)
+    _attach_headings_forward(slices, weight_starts, retained)
     fallback = not 2 <= len(slices) <= max_beats
     if weight == 1:
         # An all-fragment chapter needs one split to retain two nonempty beats.

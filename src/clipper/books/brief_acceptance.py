@@ -22,6 +22,59 @@ MIN_OVERLAP_WORD_CHARS = 5
 _WORD = re.compile(r"[A-Za-z][A-Za-z'-]*")
 _PROSE_FIELDS = ("meaning", "qualification", "causal_link")
 _BANNED_NARRATOR = ("host", "speaker")
+_BEAT_ID = re.compile(r"beat-\d+")
+_NUMBER = re.compile(r"\d[\d,.]*\d|\d")
+_CAPITALISED = re.compile(r"(?<![.!?]\s)(?<!^)\b[A-Z][a-z]{2,}\b")
+_QUOTED = re.compile(r'"([^"]{3,60})"|\u201c([^\u201d]{3,60})\u201d')
+_LONG_WORD = re.compile(r"[A-Za-z][A-Za-z'-]{6,}")
+_COMMON = frozenset(
+    [
+        "because",
+        "between",
+        "through",
+        "another",
+        "without",
+        "something",
+        "someone",
+        "against",
+        "around",
+        "before",
+        "should",
+        "rather",
+        "within",
+        "toward",
+        "towards",
+        "itself",
+        "himself",
+        "themselves",
+        "therefore",
+        "however",
+        "whether",
+        "becomes",
+        "become",
+        "making",
+        "makes",
+        "among",
+        "during",
+        "after",
+        "about",
+        "being",
+        "their",
+        "there",
+        "which",
+        "while",
+        "would",
+        "could",
+        "other",
+        "these",
+        "those",
+        "where",
+        "really",
+        "often",
+        "always",
+        "never",
+    ]
+)
 
 
 @dataclass(frozen=True)
@@ -34,6 +87,20 @@ class Criterion:
 
 def _words(text: str) -> set[str]:
     return {w.lower() for w in _WORD.findall(text) if len(w) >= MIN_OVERLAP_WORD_CHARS}
+
+
+_CONTINUATION = re.compile(
+    r"^(and|or|but|also|then|second|third|next|another|finally|similarly|likewise)\b",
+    re.IGNORECASE,
+)
+_FUNCTION_WORDS = frozenset(
+    {"the", "a", "an", "in", "on", "of", "to", "it", "this", "that", "he", "she", "they"}
+    | {"we", "you", "i", "is", "was", "but", "and", "or", "for", "with", "as", "at", "by"}
+)
+
+
+def _stem(word: str) -> str:
+    return word.lower().rstrip("s")[:7]
 
 
 def check_brief(brief: dict[str, Any], ledger: dict[str, Any]) -> list[Criterion]:
@@ -176,6 +243,81 @@ def check_brief(brief: dict[str, Any], ledger: dict[str, Any]) -> list[Criterion
             if re.search(rf"\b{banned}\b", blob) and not re.search(rf"\b{banned}\b", source_text):
                 bad.append(f"{b['beat_id']} uses '{banned}' for the narrator")
     add("narrator_is_author", bad)
+
+    ends = []
+    starts = []
+    for b in beats:
+        in_order: list[str] = []
+        for span in b["spans"]:
+            if not in_order or in_order[-1] != uid(span):
+                in_order.append(uid(span))
+        starts.append(in_order[0])
+        ends.append(in_order[-1])
+    bad = [
+        f"{beats[i]['beat_id']} ends on a heading-like unit"
+        for i in range(len(beats) - 1)
+        if hybrid._heading_like(by_id[ends[i]]["text"])
+    ]
+    add("no_dangling_heading_at_beat_end", bad)
+
+    bad = []
+    soft = []
+    for i in range(len(beats) - 1):
+        a, c = by_id[ends[i]]["text"].strip(), by_id[starts[i + 1]]["text"].strip()
+        words_a, words_c = a.lower().split()[:2], c.lower().split()[:2]
+        label = f"{beats[i]['beat_id']}/{beats[i + 1]['beat_id']}"
+        parallel = len(words_a) == 2 and words_a == words_c and not set(words_a) <= _FUNCTION_WORDS
+        if a[-1:] in ",;:" or c[:1].islower() or parallel:
+            bad.append(f"{label} boundary cuts a sequence")
+        elif _CONTINUATION.match(c):
+            soft.append(f"{label} next beat opens with a continuation word")
+    add("no_boundary_inside_enumeration", bad)
+    add("boundary_continuation_word (heuristic)", soft, advisory=True)
+
+    bad = []
+    loop_units = [c["id"] for c in coverage if c.get("beat_role") == "loop" and c["id"] in kept]
+    if brief.get("loop_in_final") and loop_units:
+        final_units = {uid(s) for s in final["spans"]}
+        loop_here = [u for u in loop_units if u in final_units]
+        text = by_id[loop_here[-1]]["text"].strip() if loop_here else ""
+        if not loop_here or (text[-1:] not in {"?", "\u2026"} and not text.endswith("...")):
+            bad.append("final beat's loop unit is not a question or open ending")
+    add("loop_ending_is_open", bad, advisory=True)
+
+    # Hard check: numbers, capitalised terms and quoted terms in a beat's prose must be
+    # present in that beat's own source units. Prose that borrows them from another beat
+    # or from an omitted unit would narrate something the beat's evidence does not show.
+    bad = []
+    for b in beats:
+        own_text = " ".join(by_id[u]["text"] for u in {uid(s) for s in b["spans"]}).lower()
+        for f in _PROSE_FIELDS:
+            prose = _BEAT_ID.sub("", b[f])
+            found = [("number", n) for n in _NUMBER.findall(prose)]
+            found += [("term", w) for w in _CAPITALISED.findall(prose)]
+            found += [("quote", a or c) for a, c in _QUOTED.findall(prose)]
+            for kind, value in found:
+                if value.lower() not in own_text:
+                    where = "elsewhere in chapter" if value.lower() in source_text else "nowhere"
+                    bad.append(f"{b['beat_id']}.{f} {kind} not in own spans ({where})")
+    add("prose_terms_grounded_in_own_spans", bad)
+
+    # Advisory: a rare word (one source unit in the whole chapter) that sits in another
+    # beat or an omitted unit. Rare words are only a hint, paraphrase can share them.
+    unit_words: dict[str, set[str]] = {}
+    for e in entries:
+        for w in _LONG_WORD.findall(e["text"]):
+            unit_words.setdefault(_stem(w), set()).add(e["id"])
+    rare = []
+    for b in beats:
+        units = {uid(s) for s in b["spans"]}
+        mine = {_stem(w) for u in units for w in _LONG_WORD.findall(by_id[u]["text"])}
+        for f in _PROSE_FIELDS:
+            for w in set(_LONG_WORD.findall(b[f])):
+                stem = _stem(w)
+                if w.lower() in _COMMON or stem in mine or len(unit_words.get(stem, ())) != 1:
+                    continue
+                rare.append(f"{b['beat_id']}.{f}")
+    add("prose_rare_words_from_other_beats (heuristic)", rare, advisory=True)
 
     own = []
     for b in beats:
