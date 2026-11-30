@@ -77,6 +77,12 @@ def image_spec() -> modal.Image:
 app = modal.App(os.environ.get("CLIPPER_MODAL_APP_NAME", APP_NAME))
 
 
+# Defaults are the original, unmeasured 80 GB-class choice. A smaller card is a paid trial that
+# needs its own approval; both values can be overridden for that trial only.
+WAN_GPU = os.environ.get("CLIPPER_WAN_GPU", "A100-80GB")
+MIN_VRAM_GIB = int(os.environ.get("CLIPPER_WAN_MIN_VRAM_GIB", "79"))
+
+
 def check_request(reference: bytes, wav: bytes, source_sha: str, audio_sha: str) -> None:
     if not 0 < len(reference) <= 20_000_000:
         raise ValueError("Reference image must be an approved, detailed original")
@@ -90,7 +96,7 @@ def check_request(reference: bytes, wav: bytes, source_sha: str, audio_sha: str)
 
 @app.function(
     image=image_spec(),
-    gpu="A100-80GB",
+    gpu=WAN_GPU,
     cpu=8,
     memory=65536,
     timeout=24 * 60 * 60,  # Modal's platform maximum; not a Clipper-imposed 2h cap.
@@ -117,8 +123,8 @@ def generate_s2v(
     if not torch.cuda.is_available():
         raise RuntimeError("Modal A100 worker has no CUDA device")
     gpu = torch.cuda.get_device_properties(0)
-    if gpu.total_memory < 79 * 1024**3:
-        raise RuntimeError("Wan S2V requires an 80 GB-class GPU")
+    if gpu.total_memory < MIN_VRAM_GIB * 1024**3:
+        raise RuntimeError(f"Wan S2V needs at least {MIN_VRAM_GIB} GiB of GPU memory")
     with Image.open(io.BytesIO(reference)) as source:
         source.verify()
     with Image.open(io.BytesIO(reference)) as source:

@@ -153,3 +153,13 @@ def test_matching_remote_response_stays_human_review_candidate(
     assert evidence["status"] == "CANDIDATE_GENERATED_NOT_VISUALLY_APPROVED"
     assert evidence["publish_eligible"] is False
     assert evidence["video_sha256"] == hashlib.sha256(video).hexdigest()
+
+
+def test_wan_gpu_and_vram_floor_are_configurable_with_unchanged_defaults() -> None:
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / "scripts/modal_wan_s2v.py").read_text()
+    assert 'os.environ.get("CLIPPER_WAN_GPU", "A100-80GB")' in text
+    assert 'os.environ.get("CLIPPER_WAN_MIN_VRAM_GIB", "79")' in text
+    assert "gpu=WAN_GPU," in text
+    assert "MIN_VRAM_GIB * 1024**3" in text
