@@ -1,0 +1,21 @@
+{
+  "run": 20,
+  "launched": "2026-11-30T03:25+02:00",
+  "commit": "49c92d8466afde7bf0ee98eab1a529d5dfc4a1ce",
+  "phase": "brief",
+  "chapter": 1,
+  "manifest_sha256": "d75e5bec0144581437bc24c01842ad02a6fa6dc1c12875e70eb458f10d95dae8",
+  "bundle_sha256": "1be639792896410daee92ef874cfc66a2f24e471bcf0a71e23f83110bc6d620c",
+  "section_manifest_sha256": "51665912dfcd57f296d48710ada8b279242b731e2a555c94636c42d6ef612cae",
+  "work_units": 101,
+  "skipped_units": 1,
+  "ledger_units": 102,
+  "source_archive_sha256": "eeafb2ae6891a2625358e927d40b9577c15ce75793fec392ba5ab705eceed42b",
+  "model_profile": "qwen3.5-4b-constrained-audit",
+  "accelerator": "L4",
+  "timeout_seconds": 3600,
+  "modal_app_id": "ap-AJXEZlxBInOFNaifQIott3",
+  "modal_call_id": "fc-01M8N0XWEPED1H3NJPZZDY1V3X",
+  "drive_folder_id": "1K1Jbn9r48xMRcb-zd_8D1XeomMLBdQnV",
+  "outcome": "pending"
+}
