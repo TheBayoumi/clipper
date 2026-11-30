@@ -1613,31 +1613,59 @@ def _parallel_openers(first: str, second: str) -> bool:
     return len(a) == 2 and a == b and not set(a) <= _FUNCTION_WORDS
 
 
+def _clean_parallel_cut(
+    slices: list[tuple[int, int, str]],
+    index: int,
+    weight_starts: list[int],
+    retained: list[dict[str, Any]],
+) -> list[tuple[int, int, str]] | None:
+    """Slices for the beat at index and its successor with no parallel cut, or None."""
+
+    def parallel(boundary: int) -> bool:
+        return _parallel_openers(
+            retained[weight_starts[boundary] - 1]["text"], retained[weight_starts[boundary]]["text"]
+        )
+
+    first, last, boundary = slices[index]
+    next_last, next_boundary = slices[index + 1][1:]
+    # Push the run into the next beat: it stays together at the start of that beat and the
+    # next beat keeps its own ending.
+    cut = last
+    while parallel(cut) and cut - first > MIN_WEIGHTED_BEAT_SIZE:
+        cut -= 1
+    if not parallel(cut) and next_last - cut <= CONSTRAINED_BEAT_SIZE:
+        return [(first, cut, boundary), (cut, next_last, next_boundary)]
+    # Pull the run into this beat.
+    cut = last
+    while parallel(cut) and next_last - cut > MIN_WEIGHTED_BEAT_SIZE:
+        cut += 1
+    if not parallel(cut) and cut - first <= CONSTRAINED_BEAT_SIZE:
+        return [(first, cut, boundary), (cut, next_last, next_boundary)]
+    if next_last - first <= CONSTRAINED_BEAT_SIZE:
+        return [(first, next_last, next_boundary)]
+    return None
+
+
 def _keep_parallel_openers_together(
     slices: list[tuple[int, int, str]], weight_starts: list[int], retained: list[dict[str, Any]]
 ) -> None:
-    """Pull the first unit of a beat back when it parallels the previous beat's last unit."""
+    """Move a parallel run out of a beat boundary, or merge the beats, when one of those fits."""
     index = 0
     while index < len(slices) - 1:
-        first, last, boundary = slices[index]
-        next_last, next_boundary = slices[index + 1][1:]
-        paralleled = _parallel_openers(
+        last = slices[index][1]
+        if not _parallel_openers(
             retained[weight_starts[last] - 1]["text"], retained[weight_starts[last]]["text"]
-        )
-        if not paralleled:
+        ):
             index += 1
-        elif last - first > MIN_WEIGHTED_BEAT_SIZE and next_last - last < CONSTRAINED_BEAT_SIZE:
-            # Push the last unit into the next beat, so the run stays together at the start of
-            # it and the next beat keeps its own ending. Look again: a run can be longer.
-            slices[index] = (first, last - 1, boundary)
-            slices[index + 1] = (last - 1, next_last, next_boundary)
-        elif next_last - last > MIN_WEIGHTED_BEAT_SIZE:
-            slices[index] = (first, last + 1, boundary)
-            slices[index + 1] = (last + 1, next_last, next_boundary)
-        elif next_last - first <= CONSTRAINED_BEAT_SIZE:
-            slices[index : index + 2] = [(first, next_last, next_boundary)]
-        else:
+            continue
+        fixed = _clean_parallel_cut(slices, index, weight_starts, retained)
+        if fixed is None:
             index += 1
+            continue
+        slices[index : index + 2] = fixed
+        if len(fixed) == 1:
+            continue
+        index += 1
 
 
 def _attach_headings_forward(

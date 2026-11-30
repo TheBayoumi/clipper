@@ -5139,10 +5139,10 @@ def _parallel_fixture(count: int) -> tuple[list[dict[str, str]], list[int]]:
     return [{"text": t} for t in texts], list(range(count + 1))
 
 
-def test_parallel_cut_pulls_unit_back_when_next_beat_stays_large() -> None:
+def test_parallel_cut_pulls_unit_back_when_next_beat_cannot_take_the_run() -> None:
     size = hybrid.MIN_WEIGHTED_BEAT_SIZE
+    cut = size + 2
     retained, starts = _parallel_fixture(size * 4)
-    cut = size * 2
     retained[cut - 1]["text"] = "First reason is cost."
     retained[cut]["text"] = "First reason is speed."
     slices = [(0, cut, "a"), (cut, size * 4, "b")]
