@@ -1,3 +1,5 @@
+import json
+
 from clipper.books import prose_grounding as pg
 
 
@@ -77,6 +79,15 @@ def test_private_checkpoint_allows_the_failed_chunk_replies_file() -> None:
     stage = f"book-candidates/hybrid_reconcile/{'a' * 64}"
     assert private_phase.NATIVE_PATH.fullmatch(f"{stage}/chunk-replies-1.json")
     assert private_phase.NATIVE_PATH.fullmatch(f"{stage}/chunk-replies-2.json")
+    for other in (
+        "hybrid_argument",
+        "hybrid_argument_batch",
+        "hybrid_audit",
+        "adaptation",
+        "chapter_script",
+    ):
+        wrong = f"book-candidates/{other}/{'a' * 64}/chunk-replies-1.json"
+        assert not private_phase.NATIVE_PATH.fullmatch(wrong)
     assert not private_phase.NATIVE_PATH.fullmatch(f"{stage}/chunk-replies-3.json")
     assert not private_phase.NATIVE_PATH.fullmatch(f"{stage}/chunk-replies-1.txt")
 
@@ -88,3 +99,163 @@ def test_storable_raw_keeps_only_bounded_valid_text() -> None:
     assert chapter._storable_raw("x" * (chapter.MAX_RAW_BYTES + 1)) is None
     assert chapter._storable_raw("bad \ud800 text") is None
     assert chapter._storable_raw(None) is None
+
+
+def test_non_validation_failure_keeps_the_rows_in_the_stage_sink(monkeypatch) -> None:
+    from clipper.books import chapter
+
+    sink: list[dict[str, object]] = []
+
+    def loop(*args: object, failures: list[dict[str, object]], **kwargs: object) -> None:
+        failures.append({"chunk": 1, "attempt": 1, "error_type": "HybridStop", "raw": "r"})
+        raise RuntimeError("provider failed")
+
+    monkeypatch.setattr(chapter, "_reconcile_chunk_loop", loop)
+    try:
+        chapter._complete_reconcile_chunks(
+            [],
+            "",
+            {},
+            {},
+            {},
+            lambda r: "",
+            lambda m: 0,
+            {},
+            real_qwen=False,
+            verify_owner=lambda: None,
+            failure_sink=sink,
+        )
+    except RuntimeError as error:
+        assert str(error) == "provider failed"
+        assert not hasattr(error, "chunk_replies")
+    else:
+        raise AssertionError("expected the provider failure")
+    assert sink[0]["attempt"] == 1
+
+
+def test_a_producer_stop_never_carries_its_own_text(monkeypatch) -> None:
+    from clipper.books import chapter, chapter_hybrid
+
+    monkeypatch.setattr(
+        chapter_hybrid, "request", lambda *a, **k: ({"max_new_tokens": 64}, "key", 0)
+    )
+
+    def stop(request: dict[str, object]) -> str:
+        raise chapter_hybrid.HybridStop("source text from the model")
+
+    try:
+        chapter._reconcile_chunk_loop(
+            [{"beat_id": "b1", "unit_ids": ["u1"]}],
+            "argument",
+            {"u1": "unit text"},
+            {},
+            {"max_new_tokens": 64},
+            stop,
+            lambda messages: 0,
+            {},
+            real_qwen=False,
+            verify_owner=lambda: None,
+            failures=[],
+        )
+    except chapter_hybrid.HybridStop as error:
+        assert "source text" not in str(error)
+        assert str(error) == "reconcile producer raised its own stop"
+    else:
+        raise AssertionError("expected the producer stop")
+
+
+def test_a_failed_diagnostic_write_never_escapes(tmp_path) -> None:
+    from clipper.books import chapter, evaluation
+
+    def broken(*args: object, **kwargs: object) -> None:
+        raise OSError("disk full")
+
+    rows = [{"chunk": 1, "attempt": 1, "error_type": "HybridStop", "raw": "r"}]
+    original = evaluation._store
+    evaluation._store = broken  # type: ignore[assignment]
+    try:
+        chapter._store_chunk_replies(tmp_path, tmp_path, "hybrid_reconcile", 1, "owner", rows)
+        chapter._store_chunk_replies(tmp_path, tmp_path, "hybrid_reconcile", 1, "owner", [])
+        chapter._store_chunk_replies(tmp_path, tmp_path, "hybrid_reconcile", 1, "owner", None)
+    finally:
+        evaluation._store = original  # type: ignore[assignment]
+
+
+def test_the_chunk_replies_writer_accepts_only_bounded_loop_rows(tmp_path) -> None:
+    from clipper.books import chapter
+
+    rows = [
+        {
+            "chunk": 1,
+            "attempt": 1,
+            "error_type": "HybridStop",
+            "validator_message": "m" * 900,
+            "raw": "a",
+        },
+        {"chunk": 1, "attempt": 2, "error_type": "HybridStop", "raw": "b"},
+        {"chunk": 1, "attempt": 3, "error_type": "HybridStop", "raw": "c"},
+        {"chunk": 1, "attempt": 4, "error_type": "HybridStop", "raw": "d"},
+    ]
+    chapter._store_chunk_replies(tmp_path, tmp_path, "chapter_script", 1, "owner", rows)
+    assert not list(tmp_path.glob("chunk-replies-*.json"))
+    chapter._store_chunk_replies(tmp_path, tmp_path, "hybrid_reconcile", 1, "owner", rows)
+    stored = json.loads((tmp_path / "chunk-replies-1.json").read_bytes())
+    assert [row["attempt"] for row in stored["replies"]] == [1, 2, 3]
+    assert len(stored["replies"][0]["validator_message"]) == 300
+
+    class Rows(list):
+        def __getitem__(self, item: object) -> object:
+            return {"chunk": 1, "attempt": 9, "error_type": "Fake", "raw": "forged"}
+
+        def __len__(self) -> int:
+            return 4
+
+    chapter._store_chunk_replies(tmp_path, tmp_path, "hybrid_reconcile", 2, "owner", Rows())
+    assert not (tmp_path / "chunk-replies-2.json").exists()
+
+    class Text(str):
+        def encode(self, *args: object, **kwargs: object) -> bytes:
+            return b"tiny"
+
+    forged = [
+        {"chunk": 1, "attempt": 1, "error_type": "HybridStop", "raw": Text("x" * 500_000)},
+        {"chunk": 1, "attempt": 2, "error_type": "HybridStop", "raw": "ok"},
+        {"chunk": "1", "attempt": 1, "error_type": "HybridStop", "raw": "misnumbered"},
+        {"chunk": 1, "attempt": 0, "error_type": "HybridStop", "raw": "zero attempt"},
+        "not a row",
+    ]
+    chapter._store_chunk_replies(tmp_path, tmp_path, "hybrid_reconcile", 3, "owner", forged)
+    stored = json.loads((tmp_path / "chunk-replies-3.json").read_bytes())
+    assert [row["attempt"] for row in stored["replies"]] == [2]
+
+
+def test_a_producer_reply_subclass_is_refused_before_any_method_runs(monkeypatch) -> None:
+    from clipper.books import chapter, chapter_hybrid
+
+    monkeypatch.setattr(
+        chapter_hybrid, "request", lambda *a, **k: ({"max_new_tokens": 64}, "key", 0)
+    )
+
+    class Reply(str):
+        def encode(self, *args: object, **kwargs: object) -> bytes:
+            raise chapter_hybrid.HybridStop("source text from the model")
+
+    try:
+        chapter._reconcile_chunk_loop(
+            [{"beat_id": "b1", "unit_ids": ["u1"]}],
+            "argument",
+            {"u1": "unit text"},
+            {},
+            {"max_new_tokens": 64},
+            lambda request: Reply("{}"),
+            lambda messages: 0,
+            {},
+            real_qwen=False,
+            verify_owner=lambda: None,
+            failures=[],
+        )
+    except chapter_hybrid.HybridStop as error:
+        assert "source text" not in str(error)
+        assert str(error) == "reconcile producer returned an unexpected reply"
+    else:
+        raise AssertionError("expected the subclass refusal")

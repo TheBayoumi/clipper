@@ -413,6 +413,47 @@ def test_chunk_retries_exhaust_without_later_calls(tmp_path: Path, case: str, me
     assert all(row["error_type"] in reasons[0] for row in replies[-1:])
 
 
+def test_a_recovered_chunk_leaves_no_diagnostic_file(tmp_path: Path) -> None:
+    seen = {"chunk": 0}
+
+    def fault(stage: str, data: dict[str, Any], reply: dict[str, Any]) -> str | None:
+        if stage != "chunk":
+            return None
+        seen["chunk"] += 1
+        if seen["chunk"] == 1:
+            reply["beats"].pop()
+        return None
+
+    texts = chapter_texts()
+    model = Model(texts, fault=fault)
+    waiting = model.run(selected_source(tmp_path, texts))
+    assert waiting["status"] == "BRIEF_READY_UNREVIEWED"
+    assert not list(tmp_path.rglob("chunk-replies-*.json"))
+    assert stages(model).count("chunk") == 5
+
+
+def test_a_later_chunk_records_its_own_number(tmp_path: Path) -> None:
+    seen = {"chunk": 0}
+
+    def fault(stage: str, data: dict[str, Any], reply: dict[str, Any]) -> str | None:
+        if stage != "chunk":
+            return None
+        seen["chunk"] += 1
+        if seen["chunk"] > 1:
+            reply["beats"].pop()
+        return None
+
+    texts = chapter_texts()
+    model = Model(texts, fault=fault)
+    with pytest.raises(hybrid.HybridStop, match=r"chunk 2"):
+        model.run(selected_source(tmp_path, texts))
+    stored = [json.loads(path.read_bytes()) for path in tmp_path.rglob("chunk-replies-*.json")]
+    assert len(stored) == 1
+    # The file is numbered by reconcile stage attempt; the replies carry the chunk number.
+    assert [row["attempt"] for row in stored[0]["replies"]] == [1, 2, 3]
+    assert {row["chunk"] for row in stored[0]["replies"]} == {2}
+
+
 @pytest.mark.parametrize(
     "count,includes_expected_ids",
     [

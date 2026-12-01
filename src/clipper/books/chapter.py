@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import json
@@ -1488,6 +1489,94 @@ def _complete_reconcile_chunks(
     *,
     real_qwen: bool,
     verify_owner: Callable[[], None],
+    failure_sink: list[dict[str, object]] | None = None,
+) -> tuple[str, list[dict[str, object]], int]:
+    # The caller owns the sink, so a failed chunk's replies reach the private evidence writer
+    # through stage state: nothing here reads or writes the exception object.
+    failures: list[dict[str, object]] = [] if failure_sink is None else failure_sink
+    return _reconcile_chunk_loop(
+        groups,
+        argument,
+        source_text,
+        beat_contract,
+        request,
+        completion,
+        token_count,
+        producer,
+        real_qwen=real_qwen,
+        verify_owner=verify_owner,
+        failures=failures,
+    )
+
+
+def _chunk_reply_rows(failures: object) -> list[dict[str, object]]:
+    """Copy only the reconcile loop's own bounded reply rows; anything else is dropped."""
+    if type(failures) is not list or not failures:
+        return []
+    rows: list[dict[str, object]] = []
+    for row in failures[: chapter_hybrid.RECONCILE_CHUNK_ATTEMPTS]:
+        if type(row) is not dict:
+            continue
+        raw = row.get("raw")
+        if type(raw) is not str or _storable_raw(raw) is None:
+            continue
+        chunk = row.get("chunk")
+        attempt = row.get("attempt")
+        if type(chunk) is not int or type(attempt) is not int or chunk < 1 or attempt < 1:
+            continue
+        error_type = row.get("error_type")
+        message = row.get("validator_message")
+        rows.append(
+            {
+                "chunk": chunk,
+                "attempt": attempt,
+                "error_type": error_type if type(error_type) is str else None,
+                "validator_message": message[:300] if type(message) is str else None,
+                "raw": raw,
+            }
+        )
+    return rows
+
+
+def _store_chunk_replies(
+    root: Path,
+    directory: Path,
+    stage_name: str,
+    index: int,
+    owner: str,
+    failures: object,
+) -> None:
+    """Keep the failed reconcile chunk's raw replies in the private stage directory only.
+
+    The rows come from the loop's own sink and are bounded like the other raw evidence. Every
+    error here is dropped: a diagnostic must never replace the failure it describes.
+    """
+    if stage_name != "hybrid_reconcile":
+        return
+    with contextlib.suppress(Exception):
+        rows = _chunk_reply_rows(failures)
+        if not rows:
+            return
+        evaluation._store(
+            root,
+            directory / f"chunk-replies-{index}.json",
+            {"attempt": index, "owner": owner, "replies": rows},
+        )
+
+
+def _reconcile_chunk_loop(
+    groups: list[dict[str, Any]],
+    argument: str,
+    source_text: dict[str, str],
+    beat_contract: object,
+    request: dict[str, object],
+    completion: Callable[[dict[str, object]], str | scripting.PinnedQwenRawReceipt],
+    token_count: Callable[[list[dict[str, str]]], int | dict[str, object]],
+    producer: dict[str, object],
+    *,
+    real_qwen: bool,
+    verify_owner: Callable[[], None],
+    failures: list[dict[str, object]],
 ) -> tuple[str, list[dict[str, object]], int]:
     size = chapter_hybrid.RECONCILE_CHUNK_SIZE
     budget = cast(int, request["max_new_tokens"])
@@ -1495,6 +1584,7 @@ def _complete_reconcile_chunks(
     receipts: list[dict[str, object]] = []
     model_calls = 0
     for offset in range(0, len(groups), size):
+        failures.clear()
         chunk = groups[offset : offset + size]
         ids = [group["beat_id"] for group in chunk]
         chunk_text = " ".join(source_text[sid] for group in chunk for sid in group["unit_ids"])
@@ -1509,7 +1599,6 @@ def _complete_reconcile_chunks(
             ],
             "response_contract": {"beats": beat_contract},
         }
-        failures: list[dict[str, object]] = []
         for attempt in range(1, chapter_hybrid.RECONCILE_CHUNK_ATTEMPTS + 1):
             chunk_request, _, _ = chapter_hybrid.request(
                 "reconcile",
@@ -1525,11 +1614,21 @@ def _complete_reconcile_chunks(
             )
             verify_owner()
             model_calls += 1
-            response = completion(chunk_request)
+            try:
+                response = completion(chunk_request)
+            except chapter_hybrid.HybridStop:
+                # Only this loop's fixed diagnostics may reach the stop reason; a producer's own
+                # message is replaced so no model or source text can travel there.
+                raise chapter_hybrid.HybridStop("reconcile producer raised its own stop") from None
             receipt = None
+            if not real_qwen and type(response) is not str:
+                # Exact type only: a subclass could run code inside the validator's encode().
+                raise chapter_hybrid.HybridStop("reconcile producer returned an unexpected reply")
             if real_qwen:
                 if not isinstance(response, scripting.PinnedQwenRawReceipt):
                     raise ChapterStop("actual chapter chunk token/EOS receipt unavailable")
+                if type(response.raw) is not str:
+                    raise ChapterStop("actual chapter chunk receipt carries an unexpected reply")
                 receipt = _token_receipt(response)
                 if (
                     not _valid_token_receipt(receipt, budget)
@@ -1603,10 +1702,7 @@ def _complete_reconcile_chunks(
                         "hybrid reconcile chunk exhausted all attempts: "
                         f"{reason} ({type(error).__name__}, chunk {offset // size + 1})"
                     )
-                    stop = chapter_hybrid.HybridStop(message, expected_ids=ids)
-                    # Private evidence for the failed chunk only; never part of the message.
-                    stop.chunk_replies = failures  # type: ignore[attr-defined]
-                    raise stop from None
+                    raise chapter_hybrid.HybridStop(message, expected_ids=ids) from None
                 payload["retry_feedback"] = {
                     **feedback,
                     "expected_ids": ids,
@@ -1644,6 +1740,7 @@ def _stage(
         [dict[str, object], bool, Callable[[], None]], tuple[str, list[dict[str, object]], int]
     ]
     | None = None,
+    failure_sink: list[dict[str, object]] | None = None,
 ) -> tuple[dict[str, Any], str, str, int]:
     """Reserve each irreversible provider attempt before calling any producer."""
     plan.validate()
@@ -1860,6 +1957,7 @@ def _stage(
                     **({"attempt_request": attempt_receipt} if attempt_receipt else {}),
                 },
             )
+            _store_chunk_replies(root, directory, stage, index, owner, failure_sink)
             _verified_owner(root, marker, stage_key, index, owner)
             raise ChapterStop("chapter generation ended without EOS; no retry") from None
         except Exception as error:
@@ -1880,14 +1978,7 @@ def _stage(
                     **({"attempt_request": attempt_receipt} if attempt_receipt else {}),
                 },
             )
-            replies = getattr(error, "chunk_replies", None)
-            if isinstance(replies, list) and replies:
-                # Raw replies come from the book text, so they stay in the private checkpoint.
-                evaluation._store(
-                    root,
-                    directory / f"chunk-replies-{index}.json",
-                    {"attempt": index, "owner": owner, "replies": replies},
-                )
+            _store_chunk_replies(root, directory, stage, index, owner, failure_sink)
             _verified_owner(root, marker, stage_key, index, owner)
             if merged_completion is not None and isinstance(error, chapter_hybrid.HybridStop):
                 raise
@@ -2921,6 +3012,7 @@ def _evaluate_hybrid_chapter(
             [dict[str, object], bool, Callable[[], None]], tuple[str, list[dict[str, object]], int]
         ]
         | None = None,
+        failure_sink: list[dict[str, object]] | None = None,
     ) -> tuple[dict[str, Any], str, str, int]:
         config_name = {
             "audit": "audits",
@@ -3003,6 +3095,7 @@ def _evaluate_hybrid_chapter(
             tokenizer_context=retained_context,
             retry_builder=retry_builder,
             merged_completion=merged_completion,
+            failure_sink=failure_sink,
         )
         if configured is not None:
             if result[3] or configured_results.get(config_name) == "RAN":
@@ -3262,6 +3355,7 @@ def _evaluate_hybrid_chapter(
         }
         if reconcile_completion is None:
             raise ChapterHostBlocked("chapter reconciliation completion unavailable")
+        chunk_failures: list[dict[str, object]] = []
         complete_chunks = functools.partial(
             _complete_reconcile_chunks,
             brief["revised_host_beats"],
@@ -3271,6 +3365,7 @@ def _evaluate_hybrid_chapter(
             completion=reconcile_completion,
             token_count=tokens,
             producer=producer,
+            failure_sink=chunk_failures,
         )
 
         def merged_completion(
@@ -3294,6 +3389,7 @@ def _evaluate_hybrid_chapter(
             reconcile_completion,
             replay_only=replay,
             merged_completion=merged_completion,
+            failure_sink=chunk_failures,
         )
         brief_attempts += refresh_attempts
         summary["reconciliation_proposal_identity"] = proposal_key
