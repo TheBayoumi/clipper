@@ -10,7 +10,7 @@ import hashlib
 import json
 import re
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from itertools import groupby
 from typing import Any
 
@@ -150,8 +150,9 @@ def digest(value: object) -> str:
     return hashlib.sha256(_canonical(value)).hexdigest()
 
 
-def _object(value: object, fields: set[str]) -> dict[str, Any]:
-    if not isinstance(value, dict) or set(value) != fields:
+def _object(value: object, fields: set[str], optional: set[str] | None = None) -> dict[str, Any]:
+    allowed = fields | (optional or set())
+    if not isinstance(value, dict) or not fields <= set(value) or not set(value) <= allowed:
         raise HybridStop("hybrid response has unexpected fields")
     return value
 
@@ -2284,7 +2285,12 @@ def validate_human_review(
     """Mandatory explicit per-beat AND per-source semantic approval."""
     human_review_packet(brief, ledger)
     entries = validate_ledger(ledger)
-    doc = _object(raw, {"schema", "brief_sha256", "reviewer", "unit_decisions", "beat_decisions"})
+    doc = _object(
+        raw,
+        {"schema", "brief_sha256", "reviewer", "unit_decisions", "beat_decisions"},
+        optional={"loop_question"},
+    )
+    reviewed_loop_question(doc)
     if doc["schema"] != REVIEW_SCHEMA or doc["brief_sha256"] != brief["brief_sha256"]:
         raise HybridStop("hybrid human approval was not for the exact coherent brief")
     _text(doc["reviewer"], 100)
@@ -2409,6 +2415,62 @@ def validate_script(
             }
         )
     return {**script, "scenes": annotated, "brief_sha256": brief["brief_sha256"]}
+
+
+def reviewed_loop_question(review: Mapping[str, Any]) -> str | None:
+    """The chapter's closing question, only when the human review supplied one.
+
+    The rewrite stage may not invent the sentence that carries the listener into the next
+    chapter, so a review without a question leaves the stage skipped and says so.
+    """
+    value = review.get("loop_question")
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip().endswith("?"):
+        raise HybridStop("reviewed loop question must be a question")
+    return value.strip()
+
+
+def narration_script(brief: Mapping[str, Any], loop_question: str | None) -> dict[str, Any] | None:
+    """Build the source-bound narration script, or None when no question was reviewed.
+
+    Fails closed: a script that cannot pass its own source-binding checks stops the run
+    instead of reaching adaptation.
+    """
+    if loop_question is None:
+        return None
+    from . import editorial
+
+    try:
+        plan = editorial.plan(brief, loop_question=loop_question)
+        script = editorial.extractive(brief, plan)
+        report = editorial.validate(script, brief, plan)
+    except editorial.EditorialStop as error:
+        raise HybridStop("editorial narration script could not be built") from error
+    if not report["passed"]:
+        raise HybridStop("editorial narration script failed its source-bound checks")
+    return {"plan": plan, "script": script, "report": report}
+
+
+def narration_text(narration: Mapping[str, Any] | None) -> list[dict[str, Any]] | None:
+    """The spoken segments per beat, as adaptation receives them."""
+    if narration is None:
+        return None
+    script = narration.get("script")
+    if not isinstance(script, Mapping):
+        raise HybridStop("narration script is missing")
+    beats = script.get("beats")
+    if not isinstance(beats, list):
+        raise HybridStop("narration script has no beats")
+    return [
+        {
+            "beat_id": beat["beat_id"],
+            "function": beat["function"],
+            "text": " ".join(segment["text"] for segment in beat["segments"]),
+        }
+        for beat in beats
+        if isinstance(beat, Mapping)
+    ]
 
 
 def __getattr__(name: str) -> int:

@@ -811,6 +811,27 @@ def _direction_validate(
     return obj
 
 
+def _narration_script(reviewer: dict[str, Any], brief: dict[str, Any]) -> dict[str, Any] | None:
+    """Build the reviewed chapter's narration script when the source-span route can carry one.
+
+    Returns None when the review supplied no closing question or the brief has no spans, so
+    the stage is skipped explicitly instead of inventing the sentence that ends the chapter.
+    """
+    from . import chapter_hybrid
+
+    beats = brief.get("beats")
+    if (
+        not isinstance(beats, list)
+        or not beats
+        or not all(isinstance(beat, dict) and beat.get("spans") for beat in beats)
+    ):
+        return None
+    question = chapter_hybrid.reviewed_loop_question(reviewer)
+    if question is None:
+        return None
+    return chapter_hybrid.narration_script(brief, question)
+
+
 def _request(
     stage: str, payload: dict[str, Any], plan: ChapterPlan, *, exact_context: bool = False
 ) -> dict[str, object]:
@@ -2510,15 +2531,23 @@ def evaluate_chapter(
         return {**summary, "status": "AWAITING_EXPLICIT_CPU_CHAPTER_ADAPTATION"}
     if on_stage_progress is not None:
         on_stage_progress("ADAPTATION_IN_FLIGHT", None)
+    narration = _narration_script(reviewer, brief)
+    spoken = chapter_hybrid.narration_text(narration)
+    adapt_payload: dict[str, Any] = {
+        "schema": ADAPT_SCHEMA,
+        "brief": brief,
+        "source": source,
+        "human_review": reviewer,
+    }
+    if spoken is not None:
+        adapt_payload["narration"] = spoken
+    summary["narration_status"] = (
+        "APPLIED" if spoken is not None else "SKIPPED_NO_REVIEWED_QUESTION"
+    )
     treatment, adapt_key, adapt_origin, adapt_attempts = _stage(
         root,
         "adaptation",
-        {
-            "schema": ADAPT_SCHEMA,
-            "brief": brief,
-            "source": source,
-            "human_review": reviewer,
-        },
+        adapt_payload,
         limits,
         lambda x: _adapt_validate(x, brief, decisions, limits, human_review=reviewer),
         adaptation_completion,
