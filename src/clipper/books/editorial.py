@@ -374,6 +374,20 @@ def validate(
     if not isinstance(plan_beats, list) or not plan_beats:
         raise EditorialStop("editorial plan has no beats")
 
+    # A passing report must mean the script carries exactly the plan's beats, in order:
+    # no extra, missing, duplicated or reordered rows.
+    expected_ids = [str(row.get("beat_id")) for row in plan_beats if isinstance(row, Mapping)]
+    actual_ids = [str(beat.get("beat_id")) for beat in script_beats if isinstance(beat, Mapping)]
+    if actual_ids != expected_ids:
+        findings.append(
+            {
+                "code": "beat_inventory",
+                "beat_id": "",
+                "detail": "script beat inventory differs from the plan",
+            }
+        )
+    reviewed_question = str(plan_record.get("loop_question") or "")
+
     glue_words = 0
     total_words = 0
     summary: list[dict[str, Any]] = []
@@ -407,6 +421,12 @@ def validate(
                 glue_words += count
                 if not text.rstrip().endswith("?"):
                     flag("glue_not_question", beat_id, f"segment {position} is not a question")
+                if not (index == len(plan_beats) - 1 and position == len(segments) - 1):
+                    flag(
+                        "glue_misplaced",
+                        beat_id,
+                        f"segment {position} is glue outside the closing question's slot",
+                    )
             else:
                 flag("sentence_kind", beat_id, f"segment {position} has kind {kind!r}")
         total_words += words
@@ -422,6 +442,12 @@ def validate(
             last = segments[-1] if segments else {}
             if str(last.get("kind")) != "glue" or not str(last.get("text") or "").endswith("?"):
                 flag("loop_not_closed", beat_id, "the final beat must end on a question")
+            elif str(last.get("text") or "") != reviewed_question:
+                flag(
+                    "loop_question_differs",
+                    beat_id,
+                    "the closing question is not the reviewed one",
+                )
         summary.append({"beat_id": beat_id, "function": row.get("function"), "words": words})
 
     ratio = round(glue_words / total_words, 4) if total_words else 0.0

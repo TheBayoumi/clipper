@@ -811,27 +811,6 @@ def _direction_validate(
     return obj
 
 
-def _narration_script(reviewer: dict[str, Any], brief: dict[str, Any]) -> dict[str, Any] | None:
-    """Build the reviewed chapter's narration script when the source-span route can carry one.
-
-    Returns None when the review supplied no closing question or the brief has no spans, so
-    the stage is skipped explicitly instead of inventing the sentence that ends the chapter.
-    """
-    from . import chapter_hybrid
-
-    beats = brief.get("beats")
-    if (
-        not isinstance(beats, list)
-        or not beats
-        or not all(isinstance(beat, dict) and beat.get("spans") for beat in beats)
-    ):
-        return None
-    question = chapter_hybrid.reviewed_loop_question(reviewer)
-    if question is None:
-        return None
-    return chapter_hybrid.narration_script(brief, question)
-
-
 def _request(
     stage: str, payload: dict[str, Any], plan: ChapterPlan, *, exact_context: bool = False
 ) -> dict[str, object]:
@@ -2531,23 +2510,15 @@ def evaluate_chapter(
         return {**summary, "status": "AWAITING_EXPLICIT_CPU_CHAPTER_ADAPTATION"}
     if on_stage_progress is not None:
         on_stage_progress("ADAPTATION_IN_FLIGHT", None)
-    narration = _narration_script(reviewer, brief)
-    spoken = chapter_hybrid.narration_text(narration)
-    adapt_payload: dict[str, Any] = {
-        "schema": ADAPT_SCHEMA,
-        "brief": brief,
-        "source": source,
-        "human_review": reviewer,
-    }
-    if spoken is not None:
-        adapt_payload["narration"] = spoken
-    summary["narration_status"] = (
-        "APPLIED" if spoken is not None else "SKIPPED_NO_REVIEWED_QUESTION"
-    )
     treatment, adapt_key, adapt_origin, adapt_attempts = _stage(
         root,
         "adaptation",
-        adapt_payload,
+        {
+            "schema": ADAPT_SCHEMA,
+            "brief": brief,
+            "source": source,
+            "human_review": reviewer,
+        },
         limits,
         lambda x: _adapt_validate(x, brief, decisions, limits, human_review=reviewer),
         adaptation_completion,
@@ -3488,21 +3459,33 @@ def _evaluate_hybrid_chapter(
         return {**summary, "status": "AWAITING_EXPLICIT_CPU_CHAPTER_ADAPTATION"}
     if on_stage_progress is not None:
         on_stage_progress("ADAPTATION_IN_FLIGHT", None)
+    # The human-approved narration script feeds adaptation on the hybrid route, the path the
+    # real chapter runs take. It is built only from the exact reviewed question and the frozen
+    # brief's own spans, and it fails closed: a script that cannot pass its source-binding
+    # checks stops the run before adaptation instead of reaching it.
+    narration = chapter_hybrid.narration_script(brief, chapter_hybrid.reviewed_loop_question(human))
+    spoken = chapter_hybrid.narration_text(narration)
+    summary["narration_status"] = (
+        "APPLIED" if spoken is not None else "SKIPPED_NO_REVIEWED_QUESTION"
+    )
+    adapt_request: dict[str, Any] = {
+        "schema": ADAPT_SCHEMA,
+        "brief": brief,
+        "human_semantic_review": human,
+        "response_contract": (
+            "Existing chapter adaptation JSON with exactly these top-level keys: throughline, "
+            "narrative_form, choice_reason, beats, characters, locations, props. "
+            "Each beat has exactly: beat_id, decision (keep, compress or omit), reason, "
+            "qualification, illustration (BOOK_GROUNDED or INVENTED_ILLUSTRATION). "
+            "Each character, location and prop has exactly: id, name, initial_state."
+        ),
+    }
+    if spoken is not None:
+        adapt_request["narration"] = spoken
     treatment, adapt_key, adapt_origin, adapt_attempts = stage(
         "adaptation",
         "adaptation",
-        {
-            "schema": ADAPT_SCHEMA,
-            "brief": brief,
-            "human_semantic_review": human,
-            "response_contract": (
-                "Existing chapter adaptation JSON with exactly these top-level keys: throughline, "
-                "narrative_form, choice_reason, beats, characters, locations, props. "
-                "Each beat has exactly: beat_id, decision (keep, compress or omit), reason, "
-                "qualification, illustration (BOOK_GROUNDED or INVENTED_ILLUSTRATION). "
-                "Each character, location and prop has exactly: id, name, initial_state."
-            ),
-        },
+        adapt_request,
         lambda raw: chapter_hybrid.validate_adaptation(raw, brief, stage_plan("adaptation")),
         adaptation_completion,
     )

@@ -2428,7 +2428,12 @@ def reviewed_loop_question(review: Mapping[str, Any]) -> str | None:
         return None
     if not isinstance(value, str) or not value.strip().endswith("?"):
         raise HybridStop("reviewed loop question must be a question")
-    return value.strip()
+    question = value.strip()
+    # Same 200-character contract the editorial planner enforces, applied at the review
+    # boundary so an over-long question stops at intake instead of mid-pipeline.
+    if len(question) > 200:
+        raise HybridStop("reviewed loop question is too long")
+    return question
 
 
 def narration_script(brief: Mapping[str, Any], loop_question: str | None) -> dict[str, Any] | None:
