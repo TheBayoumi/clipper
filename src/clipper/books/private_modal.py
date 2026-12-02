@@ -276,8 +276,9 @@ def factory(
     )
     profile = profile or model_profile.get(model_profile.DEFAULT_PROFILE)
     gpu = manifest["accelerator"] in ("L4", "L4:2")
-    # The FP8 profile needs torch.float8_e8m0fnu (first shipped in torch 2.7).
-    torch_version = "2.7.1" if "fp8" in profile.name else "2.6.0"
+    # The FP8 profile needs torch.float8_e8m0fnu (torch >= 2.7) and the Hub kernel needs
+    # triton >= 3.5 (JITFunction exported from triton.runtime.autotuner), shipped with torch 2.9.
+    torch_version = "2.9.0" if "fp8" in profile.name else "2.6.0"
     torch_install = (
         # PyPI torch wheels carry their own CUDA runtime libraries.
         f"python -m pip install --no-cache-dir torch=={torch_version}"
