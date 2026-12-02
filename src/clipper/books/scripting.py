@@ -383,7 +383,7 @@ def _pinned_qwen_snapshot() -> Path:
             return path
         index = path / "model.safetensors.index.json"
         try:
-            if not index.is_file() or index.stat().st_size > 2_000_000:
+            if not index.is_file() or index.stat().st_size > 8_000_000:
                 raise PinnedQwenSnapshotError(
                     "pinned Qwen snapshot incomplete: weight index missing or oversized"
                 )
