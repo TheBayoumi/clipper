@@ -99,6 +99,10 @@ class ModelProfile:
     tokenizer_files: tuple[str, ...] = DEFAULT_TOKENIZER_FILES
 
     constrain_audit_json: bool = False
+    # Shadow-experiment loader facts: shard the weights across all GPUs (device_map) and the
+    # GPU count the private phase must request. Empty/1 keeps every existing profile unchanged.
+    load_device_map: str = ""
+    gpu_count: int = 1
 
     def __post_init__(self) -> None:
         if not all(
@@ -202,6 +206,8 @@ class ModelProfile:
             }
         if self.constrain_audit_json:
             material["constrain_audit_json"] = True
+        if (self.load_device_map, self.gpu_count) != ("", 1):
+            material["placement"] = {"device_map": self.load_device_map, "gpus": self.gpu_count}
         return hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()
 
     def auto_output_tokens(self, prompt_tokens: int) -> int:
@@ -269,11 +275,23 @@ QWEN3_5_4B_CONSTRAINED = dataclasses.replace(
     QWEN3_5_4B, name="qwen3.5-4b-constrained-audit", constrain_audit_json=True
 )
 
+# Shadow experiment only: the official Qwen FP8 checkpoint sharded over two L4 GPUs.
+QWEN3_6_35B_A3B_FP8 = dataclasses.replace(
+    QWEN3_5_4B,
+    name="qwen3.6-35b-a3b-fp8-constrained-audit",
+    model="Qwen/Qwen3.6-35B-A3B-FP8",
+    revision="c653bba46dfa06e9658dcc0b0dc87fe4685f14a2",
+    constrain_audit_json=True,
+    load_device_map="auto",
+    gpu_count=2,
+)
+
 DEFAULT_PROFILE = QWEN3_1_7B.name
 _PROFILES: dict[str, ModelProfile] = {
     QWEN3_1_7B.name: QWEN3_1_7B,
     QWEN3_5_4B.name: QWEN3_5_4B,
     QWEN3_5_4B_CONSTRAINED.name: QWEN3_5_4B_CONSTRAINED,
+    QWEN3_6_35B_A3B_FP8.name: QWEN3_6_35B_A3B_FP8,
 }
 _active: ContextVar[ModelProfile] = ContextVar("clipper_active_model_profile", default=QWEN3_1_7B)
 

@@ -598,6 +598,15 @@ def _script_pipeline_cached(profile_fingerprint: str) -> tuple[Any, Any]:
     _public_cpu_smoke_phase("tokenizer_initialization_complete")
     _public_cpu_smoke_phase("cpu_weight_loading_start")
     loader = getattr(transformers, model_profile.active().model_class)
+    device_map = model_profile.active().load_device_map
+    if device_map:
+        if _qwen_device() != "cuda" or not torch.cuda.is_available():
+            raise NicheVideoError("CUDA device requested but unavailable")
+        model = loader.from_pretrained(
+            snapshot, local_files_only=True, dtype="auto", device_map=device_map
+        ).eval()
+        _public_cpu_smoke_phase("cpu_weight_loading_complete")
+        return model, tokenizer
     model = loader.from_pretrained(snapshot, local_files_only=True, dtype="auto").eval()
     _public_cpu_smoke_phase("cpu_weight_loading_complete")
     if _qwen_device() == "cuda":

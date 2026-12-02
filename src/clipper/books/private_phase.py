@@ -139,6 +139,7 @@ def unpack(packet: bytes) -> dict[str, bytes]:
 RESOURCE_APPROVALS = (
     ("none", "EXPLICIT_PRIVATE_CPU_PHASE"),
     ("L4", "EXPLICIT_PRIVATE_L4_PHASE"),
+    ("L4:2", "EXPLICIT_PRIVATE_L4_PHASE"),
 )
 
 

@@ -155,7 +155,9 @@ def _execute_in_container(
         raise RuntimeError("remote source commit mismatch")
     import os
 
-    os.environ["CLIPPER_QWEN_DEVICE"] = "cuda" if manifest["accelerator"] == "L4" else "cpu"
+    os.environ["CLIPPER_QWEN_DEVICE"] = (
+        "cuda" if manifest["accelerator"] in ("L4", "L4:2") else "cpu"
+    )
     report, raw = execute_private_phase(
         manifest,
         packet,
@@ -255,7 +257,7 @@ def factory(
         'test -z "$(git -C /opt/clipper status --porcelain=v1 --untracked-files=all)"'
     )
     profile = profile or model_profile.get(model_profile.DEFAULT_PROFILE)
-    gpu = manifest["accelerator"] == "L4"
+    gpu = manifest["accelerator"] in ("L4", "L4:2")
     torch_install = (
         # PyPI's torch 2.6.0 wheel carries its own CUDA 12.4 runtime libraries.
         "python -m pip install --no-cache-dir torch==2.6.0"
@@ -276,6 +278,7 @@ def factory(
             f"transformers=={profile.transformers_requirement}",
             f"huggingface_hub=={profile.huggingface_hub_requirement}",
             "lm-format-enforcer==0.11.3",
+            "accelerate==1.16.0",
         )
         .run_commands(torch_install)
         .env({"PYTHONPATH": "/opt/clipper/src", "HF_HOME": "/opt/hf"})
@@ -291,7 +294,7 @@ def factory(
         include_source=False,
         cpu=(4, 4),
         memory=(16384, 16384),
-        gpu="L4" if gpu else None,
+        gpu=manifest["accelerator"] if gpu else None,
         block_network=True,
         restrict_modal_access=restrict_access,
         single_use_containers=True,
