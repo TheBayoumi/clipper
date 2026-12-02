@@ -112,6 +112,24 @@ def close_client(client: Any) -> bool:
     return True
 
 
+FP8_KERNEL_REPO = "kernels-community/finegrained-fp8"
+# Commit that kernel-repo branch v4 pointed to when the experiment was prepared.
+FP8_KERNEL_V4_COMMIT = "d46ff509c2cad46f4390ca41fe9d7dcbb1559d92"
+
+
+def _kernel_prefetch_commands(profile_name: str) -> tuple[str, ...]:
+    """Build-time (network allowed) download of the one pinned Hub kernel an FP8 profile
+    needs, so the network-blocked run loads it from the image cache. No-op otherwise."""
+    if "fp8" not in profile_name:
+        return ()
+    program = (
+        "from huggingface_hub import snapshot_download; "
+        f"p = snapshot_download({FP8_KERNEL_REPO!r}, repo_type='kernel', revision='v4'); "
+        f"assert p.rstrip('/').endswith({FP8_KERNEL_V4_COMMIT!r}), p"
+    )
+    return (f"python -c {shlex.quote(program)}",)
+
+
 def _snapshot_command(profile_name: str) -> str:
     """Shell command that pre-downloads the pinned snapshot for one profile.
 
@@ -279,10 +297,12 @@ def factory(
             f"huggingface_hub=={profile.huggingface_hub_requirement}",
             "lm-format-enforcer==0.11.3",
             "accelerate==1.16.0",
+            *(("kernels==0.18.3",) if "fp8" in profile.name else ()),
         )
         .run_commands(torch_install)
         .env({"PYTHONPATH": "/opt/clipper/src", "HF_HOME": "/opt/hf"})
         .run_commands(_snapshot_command(profile.name))
+        .run_commands(*_kernel_prefetch_commands(profile.name))
         .env({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"})
     )
     app = modal.App(include_source=False)

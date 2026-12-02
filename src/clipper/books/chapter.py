@@ -1972,7 +1972,7 @@ def _stage(
                     # source text); keep them so a failed private run can be diagnosed.
                     **(
                         {"stop_reason": str(error)[:300]}
-                        if isinstance(error, chapter_hybrid.HybridStop)
+                        if isinstance(error, (chapter_hybrid.HybridStop, ImportError))
                         else {"error_type": type(error).__name__}
                     ),
                     **({"attempt_request": attempt_receipt} if attempt_receipt else {}),
