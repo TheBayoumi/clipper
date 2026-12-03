@@ -87,13 +87,22 @@ def _ensure_image_packages() -> list[str]:
     if added:
         # The image's environment goes in front: Modal vendors its own copies of common
         # libraries under /__modal/deps, and those older copies shadow the image's (that is
-        # how an import of `typing_extensions.Sentinel` fails inside vLLM).
+        # how an import of `typing_extensions.Sentinel` fails inside vLLM, and how a protobuf
+        # runtime older than the image's generated code raises a gencode/runtime error).
         sys.path[:0] = added
-        # Modal has already imported its vendored `typing_extensions` by the time the
-        # function runs, so a new sys.path order alone is not enough: drop the module so the
-        # next import resolves to the image's newer copy. Code that already holds the older
-        # module object keeps working; nothing here mutates it.
-        sys.modules.pop("typing_extensions", None)
+        # Modal has already imported its vendored copies by the time the function runs, so a
+        # new sys.path order alone is not enough: a module already in sys.modules keeps being
+        # reused. Drop the vendored copies that the image also ships, so the next import
+        # resolves to the image's own version. Vendored modules the image does not ship, which
+        # is what Modal itself runs on, are left alone.
+        for name in list(sys.modules):
+            module = sys.modules.get(name)
+            origin = getattr(module, "__file__", None) or ""
+            if not origin.startswith("/__modal/deps"):
+                continue
+            top = name.split(".")[0]
+            if any(os.path.exists(os.path.join(path, top)) for path in added):
+                sys.modules.pop(name, None)
     return added
 
 
