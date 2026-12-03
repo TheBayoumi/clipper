@@ -1,0 +1,80 @@
+# Engine probes: vLLM and llama.cpp
+
+Why these exist, what they measure, and what each one costs. Nothing here runs by itself:
+each probe is a separate, explicit launch on free credit only, with billed cost at zero.
+
+## The measurement we are comparing against
+
+The transformers probe (`clipper.books.profile_probe`) ran on 2x L4 at commit 96fc24a5 and
+reported, for Qwen3.6-35B-A3B-FP8:
+
+| Measurement | Value |
+| --- | --- |
+| Timed decode, 256 tokens | 6.93 tok/s (36.95 s) |
+| Baseline decode | 143.3 ms/token (6.98 tok/s) |
+| Kernel launches per step | 8,871.7 (106,460 in 12 steps) |
+| CPU time per step | 155.4 ms |
+| CUDA time per step | 59.3 ms |
+| Device busy fraction | 0.158 |
+| Expert backend | `grouped_mm`, already the fastest of the three |
+| Variants, 64-token decode | eager 2.30 tok/s, batched_mm 6.03 tok/s, grouped_mm 6.98 tok/s |
+
+The step is launch-bound: the CPU spends 2.6x longer issuing work than the GPU spends doing
+it, and the GPU sits idle about 84% of the time. No profile setting fixes that. The engine
+probes answer whether a different engine does.
+
+## vLLM probe
+
+Code: `clipper.books.vllm_probe`. Same made-up sentence, same decode lengths, same two L4s.
+
+- Image: `debian_slim` python 3.12, `vllm==0.34.0` (latest on PyPI; the model recipe requires
+  at least 0.17.0), `huggingface_hub[hf_transfer]==2.5.0`, with
+  `Qwen/Qwen3.6-35B-A3B-FP8` at revision `c653bba4` baked into `/opt/hf` at build time.
+- Runtime: network blocked, `HF_HUB_OFFLINE=1`, tensor parallel 2, `language_model_only` so
+  the vision encoder is not loaded, `max_model_len` 8192 for a probe, greedy sampling,
+  `ignore_eos` so the token counts are exact.
+- Reports: vLLM and torch versions, load seconds, 24-token warmup, 64-token decode,
+  256-token timed decode, peak GiB per GPU, and the same text digest shape as the
+  transformers probe.
+- Launch: `--execute --detach` writes a call id next to the journal root; `--collect <id>`
+  fetches the result later. A non-detached probe dies with its client, which is what killed
+  every earlier attempt.
+
+Risks, stated before spending:
+
+1. L4 (SM89) is not in vLLM's verified hardware list for this model. The FP8 MoE kernels may
+   fall back to a slower path or refuse to load; that outcome is itself the answer.
+2. The image build and the 35 GB weights download are the expensive part, in both wall time
+   and free credit. A failed build still consumes build minutes.
+3. This checkpoint needs `trust_remote_code`. That runs the model repo's code inside a
+   network-blocked container with no credentials, which is why it is acceptable at all, but
+   it is a difference from the pinned stack, which does not use it.
+
+## llama.cpp probe
+
+This one is not a drop-in comparison, and the plan says so up front.
+
+- llama.cpp does not load FP8 safetensors. It needs a GGUF conversion, and the practical
+  path is converting to `Q4_K_M` or `Q8_0`, which is a different quantization from the FP8
+  checkpoint. A win or loss against the transformers FP8 number would therefore mix engine
+  effect with quantization effect, and could not be read as "llama.cpp is faster".
+- A like-for-like attempt would be Q8_0, which is roughly 37 GB for 35B parameters and still
+  not FP8. The conversion runs on CPU and needs disk for both the source snapshot and the
+  GGUF.
+- What a llama.cpp probe can honestly answer: does a CPU/GPU hybrid or a smaller-quant GGUF
+  produce usable tokens per second on the hardware we already have, at a quality cost the
+  human review step can judge? That is a product question, not an engine benchmark.
+- Cost: one conversion job (CPU only, no GPU, cheap) plus one GPU probe with the same
+  measurement shape. The conversion is the part that cannot be done inside the network-blocked
+  pinned image.
+
+## Guard rails for both
+
+- Free credit only. If billed cost moves off $0.00, stop the app immediately and report.
+- Detached launch, so a probe outlives the client that started it, with a journal marker that
+  refuses a second start of the same plan.
+- One launch at a time; no probe runs while another probe holds the two L4s.
+- The probe prompt is a made-up public sentence. No book text, no private packet, no private
+  artifact leaves the volume.
+- A probe result qualifies the engine, never the chapter pipeline: `narrative_complete` and
+  the human review pause are untouched by anything measured here.
