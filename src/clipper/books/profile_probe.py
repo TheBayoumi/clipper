@@ -310,6 +310,8 @@ def run(
     accelerator: str = "L4",
     speed: bool = False,
     breakdown: bool = False,
+    detach: bool = False,
+    collect: str | None = None,
 ) -> dict[str, Any]:
     plan = {
         "commit": commit,
@@ -326,6 +328,13 @@ def run(
         raise private_phase.PrivatePhaseError("probe journal root required")
     # Reviewed workspace identity first (same check the private phase uses), then a one-shot
     # marker: the same probe plan cannot start twice.
+    if collect is not None:
+        # A detached probe outlives the client that started it: fetch its result later.
+        modal, client = private_modal.identify()
+        try:
+            return dict(modal.FunctionCall.from_id(collect).get())
+        finally:
+            private_modal.close_client(client)
     modal, client = private_modal.identify()
     try:
         journal_root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -338,6 +347,14 @@ def run(
             raise private_phase.PrivatePhaseError("this probe plan already started") from None
         os.close(descriptor)
         app, function = build(modal, commit, profile_name, timeout_seconds, accelerator)
+        if detach:
+            # The probe has to survive the client: a client that exits takes a non-detached
+            # app with it, which is what killed every earlier attempt mid-load.
+            with app.run(client=client, detach=True, environment_name="main"):
+                call = function.spawn(profile_name, speed, breakdown)
+            handle = {"call_id": call.object_id, "app_id": app.app_id}
+            (journal_root / "call.json").write_text(json.dumps(handle, sort_keys=True))
+            return {"status": "PROBE_DETACHED", **handle, "plan": plan}
         with app.run(client=client, detach=False, environment_name="main"):
             result = function.remote(profile_name, speed, breakdown)
     finally:
@@ -355,6 +372,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--speed", action="store_true")
     parser.add_argument("--breakdown", action="store_true")
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--detach", action="store_true")
+    parser.add_argument("--collect", default=None)
     args = parser.parse_args(argv)
     try:
         result = run(
@@ -366,12 +385,14 @@ def main(argv: list[str] | None = None) -> int:
             accelerator=args.accelerator,
             speed=args.speed,
             breakdown=args.breakdown,
+            detach=args.detach,
+            collect=args.collect,
         )
     except Exception as exc:
         print(json.dumps({"status": "PROBE_FAILED", "error": type(exc).__name__}))
         return 2
     print(json.dumps(result, sort_keys=True, default=str))
-    return 0 if result.get("status") in ("PLAN_ONLY", "PROBE_OK") else 2
+    return 0 if result.get("status") in ("PLAN_ONLY", "PROBE_OK", "PROBE_DETACHED") else 2
 
 
 if __name__ == "__main__":
