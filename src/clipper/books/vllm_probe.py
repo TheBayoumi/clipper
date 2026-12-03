@@ -23,7 +23,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-
 PROBE_PROMPT = "Reply with one short sentence about why the sky looks blue."
 PROBE_TOKENS = 24  # same short generate as the transformers probe
 TIMED_TOKENS = 256  # same timed decode length as the transformers probe
