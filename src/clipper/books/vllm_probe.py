@@ -132,14 +132,15 @@ def import_check() -> dict[str, Any]:
             lazy[name] = "ok"
         except Exception as exc:
             lazy[name] = f"{type(exc).__name__}: {exc}"[:200]
+    extensions = importlib.import_module("typing_extensions")
     return {
         "status": "IMPORT_OK",
         "python": sys.version.split()[0],
         "version_torch": metadata.version("torch"),
         "version_vllm": metadata.version("vllm"),
         "torch_cuda": torch.version.cuda,
-        "typing_extensions": importlib.import_module("typing_extensions").__version__,
-        "has_sentinel": hasattr(importlib.import_module("typing_extensions"), "Sentinel"),
+        "typing_extensions": getattr(extensions, "__version__", "unknown"),
+        "has_sentinel": hasattr(extensions, "Sentinel"),
         "lazy_imports": lazy,
         "added_paths": added,
         "inputs": "none",
