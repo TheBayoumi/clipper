@@ -1839,7 +1839,7 @@ def _hybrid_output_manifest(
                 raw,
                 ledger_obj,
                 scoped,
-                constrained_json=model_profile.active().constrain_audit_json,
+                constrained_json=chapter_hybrid.audit_is_constrained(),
             )
 
         audits.append(verified_stage("hybrid_audit", identity, validate_local))

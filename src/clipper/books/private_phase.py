@@ -410,7 +410,7 @@ def recovery_snapshot(root: Path, label: str) -> None:
     try:
         target = Path(directory)
         target.mkdir(parents=True, exist_ok=True, mode=0o700)
-        output, _omitted, _truncated = partial_checkpoint(root)
+        output, omitted, truncated = partial_checkpoint(root)
         if output is None:
             return
         temporary = target / f".{label}.tmp"
@@ -421,6 +421,24 @@ def recovery_snapshot(root: Path, label: str) -> None:
         latest.write_bytes(output)
         latest.chmod(0o600)
         latest.replace(target / "latest.bin")
+        # The archive itself cannot say whether it is whole: record what was left out, so a
+        # recovered snapshot is never mistaken for a complete one.
+        manifest = target / f"{label}.json"
+        manifest_tmp = target / f".{label}.json.tmp"
+        manifest_tmp.write_bytes(
+            evaluation._json_bytes(
+                {
+                    "label": label,
+                    "bytes": len(output),
+                    "sha256": hashlib.sha256(output).hexdigest(),
+                    "omitted": omitted,
+                    "truncated": bool(truncated),
+                    "complete": omitted == 0 and not truncated,
+                }
+            )
+        )
+        manifest_tmp.chmod(0o600)
+        manifest_tmp.replace(manifest)
     except Exception:
         return
 

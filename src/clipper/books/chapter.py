@@ -3059,6 +3059,25 @@ def _evaluate_hybrid_chapter(
         if config_name == "audits":
             effective = cap_audit_budget(effective)
         stage_thinking = chapter_hybrid.thinking_for(request_stage)
+        stage_token_count: Callable[[list[dict[str, str]]], int | dict[str, object]]
+        if authentic:
+            # Exact-token preflight must render with this stage's own thinking mode, on the
+            # first attempt and on the retry, not with whatever scope happens to be active.
+            def _stage_token_count(
+                messages: list[dict[str, str]],
+                *,
+                _thinking: bool = stage_thinking,
+                _tokenizer: Any | None = (
+                    retained_context[0] if retained_context is not None else None
+                ),
+            ) -> int | dict[str, object]:
+                return scripting._chapter_prompt_encoding(
+                    messages, tokenizer=_tokenizer, thinking=_thinking
+                )
+
+            stage_token_count = _stage_token_count
+        else:
+            stage_token_count = tokens
         stage_producer = {
             **producer,
             "thinking_enabled": stage_thinking,
@@ -3081,7 +3100,7 @@ def _evaluate_hybrid_chapter(
                     request_stage,
                     payload,
                     output_tokens=effective.max_new_tokens,
-                    token_count=tokens,
+                    token_count=stage_token_count,
                     producer_identity=stage_producer,
                     auto_output=(
                         config_name != "audits"
@@ -3116,7 +3135,7 @@ def _evaluate_hybrid_chapter(
                     _stage,
                     {**_payload, "retry_feedback": feedback},
                     output_tokens=_ceiling,
-                    token_count=tokens,
+                    token_count=stage_token_count,
                     producer_identity=_producer,
                     auto_output=_auto,
                     seed=chapter_hybrid.RETRY_ATTEMPT_SEED,

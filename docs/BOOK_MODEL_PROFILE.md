@@ -93,3 +93,13 @@ after every finished audit window (`private_phase.recovery_snapshot`, enabled by
 while the phase is still running, so a container death keeps the windows already done. It is a
 recovery artifact, not a resume path: the resumable checkpoint stays checksum-bound to the
 manifest and is still written once, at the end.
+
+Two things to know when reading old artifacts:
+
+- Every request now records its own `thinking` and chat-template contract, so request
+  identities differ from runs made before the per-stage switch existed, for every profile.
+  Previously validated stages are not reused across that boundary; a run started after this
+  change rebuilds them.
+- The tightened audit reply limits apply to both the constrained and the unconstrained audit
+  validator, so an audit stored with more than two evidence links or a longer reason now
+  fails validation. Those rows are only rejected, never silently accepted.

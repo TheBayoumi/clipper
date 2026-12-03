@@ -783,9 +783,17 @@ def _chapter_tokenizer_material(tokenizer: Any) -> dict[str, str]:
 
 
 def _chapter_prompt_encoding(
-    messages: list[dict[str, str]], *, tokenizer: Any | None = None
+    messages: list[dict[str, str]],
+    *,
+    tokenizer: Any | None = None,
+    thinking: bool | None = None,
 ) -> dict[str, object]:
-    """Exact rendered token IDs plus effective-template/config digests; no weights."""
+    """Exact rendered token IDs plus effective-template/config digests; no weights.
+
+    ``thinking`` is the request's own decision when the caller knows it. Exact-token
+    verification must render with the same thinking mode the request was hashed with, so
+    it is passed explicitly instead of being read from an enclosing scope.
+    """
     if tokenizer is None:
         tokenizer, _limit = _public_book_context()
     ids = model_profile.template_token_ids(
@@ -793,7 +801,7 @@ def _chapter_prompt_encoding(
             messages,
             tokenize=True,
             add_generation_prompt=True,
-            **_request_template_kwargs(),
+            **_request_template_kwargs({"thinking": thinking} if thinking is not None else None),
         )
     )
     if (
@@ -874,7 +882,9 @@ def _chapter_context_tokens(
     try:
         if "verified_input_encoding" in request:
             encoded = _chapter_prompt_encoding(
-                cast(list[dict[str, str]], request["messages"]), tokenizer=tokenizer
+                cast(list[dict[str, str]], request["messages"]),
+                tokenizer=tokenizer,
+                thinking=_request_thinking(request),
             )
             receipt = _chapter_encoding_receipt(encoded)
             if receipt != request["verified_input_encoding"]:

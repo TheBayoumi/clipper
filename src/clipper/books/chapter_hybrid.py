@@ -2077,7 +2077,12 @@ def reconcile(
     windows = audit_windows(ledger)
     if len(audits) != len(windows):
         raise HybridStop("hybrid audits are incomplete")
-    constrained_reconcile = model_profile.active().constrain_audit_json
+    # The audit rows were produced and validated under the audit-stage contract, which can
+    # differ from the reconcile-stage one: a thinking-off audit is JSON-constrained and its
+    # retained rows carry a beat role. Revalidate them the way they were written.
+    constrained_reconcile = audit_is_constrained()
+    # Stored rows are the validated ones, so their evidence already carries canonical spans.
+    stored_evidence_reconcile = constrained_reconcile
     beat_limit = MAX_BEATS if max_beats is None else max_beats
     original: dict[str, dict[str, Any]] = {}
     disputes: set[str] = set()
@@ -2087,7 +2092,7 @@ def reconcile(
             ledger,
             window,
             constrained_json=constrained_reconcile,
-            stored_evidence=constrained_reconcile,
+            stored_evidence=stored_evidence_reconcile,
         )
         for decision in checked["decisions"]:
             sid = decision["id"]

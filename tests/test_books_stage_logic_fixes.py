@@ -199,3 +199,77 @@ def test_recovery_snapshot_never_raises_on_a_bad_root(
     monkeypatch.setenv(private_phase.RECOVERY_DIR_ENV, str(tmp_path / "recovery"))
     private_phase.recovery_snapshot(tmp_path / "missing", "audit-01")
     private_phase.recovery_snapshot(tmp_path, "../escape")
+
+
+class _ModeTokenizer:
+    """A tokenizer whose rendering really does differ between thinking modes."""
+
+    name_or_path = ""
+    chat_template = "template"
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        tokenize: bool,
+        add_generation_prompt: bool,
+        **kwargs: object,
+    ) -> list[int]:
+        assert tokenize is True and add_generation_prompt is True
+        width = 40 if kwargs.get("enable_thinking") else 12
+        return [5] * width
+
+
+def test_exact_token_preflight_renders_with_the_request_thinking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verification must render like the request it verifies, not like the profile."""
+    from clipper.books import constrained, scripting
+
+    monkeypatch.setattr(
+        scripting,
+        "_chapter_tokenizer_material",
+        lambda _tokenizer: {
+            "tokenizer_config_sha256": "a" * 64,
+            "chat_template_sha256": "b" * 64,
+            "tokenizer_json_sha256": constrained.PINNED_TOKENIZER_SHA256,
+        },
+    )
+    tokenizer = _ModeTokenizer()
+    messages = [{"role": "user", "content": "audit this window"}]
+    with model_profile.use(THINKING_PROFILE):
+        encoding = scripting._chapter_prompt_encoding(messages, tokenizer=tokenizer, thinking=False)
+        assert len(encoding["token_ids"]) == 12
+        # The profile-wide default is thinking on, which renders differently.
+        assert (
+            len(scripting._chapter_prompt_encoding(messages, tokenizer=tokenizer)["token_ids"])
+            == 40
+        )
+        request: dict[str, object] = {
+            "model": scripting.SCRIPT_MODEL,
+            "revision": scripting.SCRIPT_REVISION,
+            "seed": 42,
+            "max_new_tokens": 2048,
+            "messages": messages,
+            "thinking": False,
+            "verified_input_encoding": scripting._chapter_encoding_receipt(encoding),
+        }
+        assert (
+            scripting._chapter_context_tokens(request, tokenizer_context=(tokenizer, 100_000)) == 12
+        )
+
+
+def test_recovery_snapshot_records_whether_it_is_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    root = _recovery_root(tmp_path)
+    directory = tmp_path / "recovery"
+    monkeypatch.setenv(private_phase.RECOVERY_DIR_ENV, str(directory))
+    private_phase.recovery_snapshot(root, "audit-01")
+    manifest = json.loads((directory / "audit-01.json").read_text())
+    assert manifest["label"] == "audit-01"
+    assert manifest["bytes"] == (directory / "audit-01.bin").stat().st_size
+    assert manifest["complete"] is True
+    assert (directory / "audit-01.json").stat().st_mode & 0o777 == 0o600

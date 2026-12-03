@@ -5334,3 +5334,70 @@ def test_parallel_cut_left_alone_when_nothing_fits() -> None:
     hybrid._keep_parallel_openers_together(slices, starts, retained)
     assert slices[0][0] == 0
     assert slices[-1][1] == end
+
+
+def _constrained_audits(ledger: dict[str, object]) -> list[dict[str, Any]]:
+    entries = {entry["id"]: entry for entry in hybrid.validate_ledger(ledger)}
+    outputs: list[dict[str, Any]] = []
+    for window in hybrid.audit_windows(ledger):
+        decisions: list[dict[str, Any]] = []
+        for sid in window["core_ids"]:
+            entry = entries[sid]
+            if entry["kind"] == "CANONICAL_WORK_UNIT" and entry["text"]:
+                decisions.append(
+                    {
+                        "id": sid,
+                        "decision": "keep",
+                        "reason": hybrid.CONSTRAINED_REASONS[0],
+                        "evidence": [{"id": sid, "role": "ASSERTION"}],
+                        "beat_role": "setup",
+                    }
+                )
+            else:
+                decisions.append(
+                    {
+                        "id": sid,
+                        "decision": "omit",
+                        "reason": hybrid.GAP_REASON,
+                        "evidence": [],
+                    }
+                )
+        outputs.append(
+            {
+                "audit_id": window["audit_id"],
+                "core_ids": window["core_ids"],
+                "decisions": decisions,
+                "disagreements": [],
+            }
+        )
+    return outputs
+
+
+def test_thinking_profile_reconciles_the_constrained_audits_it_wrote() -> None:
+    """A retained constrained row carries a beat role; reconcile must read it the same way."""
+    from clipper.books import model_profile
+
+    ledger = _ledger()
+    audits = _constrained_audits(ledger)
+    windows = hybrid.audit_windows(ledger)
+    with model_profile.use("qwen3.6-35b-a3b-fp8-thinking-constrained-audit"):
+        for audit, window in zip(audits, windows, strict=True):
+            hybrid.validate_audit(audit, ledger, window, constrained_json=True)
+        groups = hybrid.constrained_beat_plan(ledger, audits, hybrid.MAX_BEATS)
+        response = {
+            "argument": "A revisable, grounded throughline with a counterexample.",
+            "amendments": [],
+            "resolutions": [],
+            "beats": [
+                {
+                    "beat_id": group["beat_id"],
+                    "meaning": "A connected argument which remains subject to review.",
+                    "qualification": "Scope and counterexamples need human attestation.",
+                    "causal_link": "The following cases narrow the opening hypothesis.",
+                }
+                for group in groups
+            ],
+        }
+        brief = hybrid.reconcile(response, ledger, _argument(ledger), audits)
+    assert brief["beats"]
+    assert any(row["decision"] == "keep" for row in brief["coverage"])
