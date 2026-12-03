@@ -33,12 +33,36 @@ def test_thinking_profile_renders_thinking_on_and_keeps_json_unconstrained() -> 
     assert profile.model == model_profile.get("qwen3.6-35b-a3b-fp8-constrained-audit").model
 
 
-def test_strip_thinking_keeps_only_the_reply_after_the_last_block() -> None:
+class _Tok:
+    unk_token_id = 0
+
+    def __init__(self, close: int = 9) -> None:
+        self.close = close
+
+    def convert_tokens_to_ids(self, token: str) -> int:
+        return self.close
+
+
+def test_split_reasoning_uses_the_first_close_token_id() -> None:
     from clipper.books import scripting
 
-    assert scripting._strip_thinking("plan</think>\n\n{}") == "{}"
-    assert scripting._strip_thinking("a</think>b</think>  {x}") == "{x}"
-    assert scripting._strip_thinking("never closed") == ""
+    count, reply = scripting._split_reasoning(_Tok(), [5, 6, 9, 7, 9, 8])
+    assert count == 3
+    assert list(reply) == [7, 9, 8]
+
+
+def test_split_reasoning_fails_without_close_or_without_a_single_close_token() -> None:
+    import pytest
+
+    from clipper.books import scripting
+
+    with pytest.raises(scripting.ThinkingBoundaryFailure) as missing:
+        scripting._split_reasoning(_Tok(), [5, 6, 7])
+    assert (missing.value.status, missing.value.total_tokens) == ("NO_CLOSE", 3)
+    assert missing.value.raw == ""
+    with pytest.raises(scripting.ThinkingBoundaryFailure) as unknown:
+        scripting._split_reasoning(_Tok(close=0), [5, 9])
+    assert unknown.value.status == "NO_CLOSE_TOKEN"
 
 
 def test_hybrid_receipts_follow_the_profile_thinking_switch() -> None:

@@ -334,6 +334,16 @@ class IncompleteConstrainedResponse(NicheVideoError):
         self.raw = raw
 
 
+class ThinkingBoundaryFailure(IncompleteConstrainedResponse):
+    """Thinking-mode generation without a usable reply; carries counts, never reasoning text."""
+
+    def __init__(self, status: str, total_tokens: int, reasoning_tokens: int) -> None:
+        super().__init__("")
+        self.status = status
+        self.total_tokens = total_tokens
+        self.reasoning_tokens = reasoning_tokens
+
+
 class PinnedQwenSnapshotError(NicheVideoError):
     """Missing or incomplete exact-revision model cache, without revision fallback."""
 
@@ -1053,11 +1063,16 @@ def _local_chapter_completion(request: dict[str, object]) -> PinnedQwenRawReceip
             **kwargs,
         )
     ids = output[0][inputs["input_ids"].shape[-1] :]
-    raw: str = tokenizer.decode(ids, skip_special_tokens=True)
     thinking = model_profile.active().template_kwargs.get("enable_thinking") is True
+    reasoning_tokens = 0
+    reply_ids = ids
     if thinking:
-        # The reasoning block is dropped here, inside the container, and never stored.
-        raw = _strip_thinking(raw)
+        # Split on the close token id before decoding, so a close marker spelled inside the
+        # reply text can never cut it. Reasoning text is dropped here, never stored.
+        reasoning_tokens, reply_ids = _split_reasoning(tokenizer, ids)
+    raw: str = tokenizer.decode(reply_ids, skip_special_tokens=True)
+    if thinking:
+        raw = raw.lstrip()
     configured = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
     if configured is None:
         configured = tokenizer.eos_token_id
@@ -1068,6 +1083,8 @@ def _local_chapter_completion(request: dict[str, object]) -> PinnedQwenRawReceip
     )
     if len(ids) == 0 or int(ids[-1]) not in eos:
         raise IncompleteConstrainedResponse(raw)
+    if thinking and not raw:
+        raise ThinkingBoundaryFailure("EMPTY_REPLY", len(ids), reasoning_tokens)
     return PinnedQwenRawReceipt(
         raw=raw,
         raw_sha256=hashlib.sha256(raw.encode("utf-8")).hexdigest(),
@@ -1080,12 +1097,21 @@ def _local_chapter_completion(request: dict[str, object]) -> PinnedQwenRawReceip
 THINK_CLOSE = "</think>"
 
 
-def _strip_thinking(raw: str) -> str:
-    """Return the reply after the final reasoning block, or "" when it never closed."""
-    _head, sep, tail = raw.rpartition(THINK_CLOSE)
-    if not sep:
-        return ""
-    return tail.lstrip()
+def _split_reasoning(tokenizer: Any, ids: Any) -> tuple[int, Any]:
+    """Split generated token ids at the first close-of-reasoning token.
+
+    Returns the reasoning token count (including the close token) and the reply ids. Raises
+    ThinkingBoundaryFailure when the pinned tokenizer has no single close token or the model
+    never emitted one.
+    """
+    close = tokenizer.convert_tokens_to_ids(THINK_CLOSE)
+    unknown = getattr(tokenizer, "unk_token_id", None)
+    if type(close) is not int or close < 0 or close == unknown:
+        raise ThinkingBoundaryFailure("NO_CLOSE_TOKEN", len(ids), 0)
+    position = next((index for index, value in enumerate(ids) if int(value) == close), None)
+    if position is None:
+        raise ThinkingBoundaryFailure("NO_CLOSE", len(ids), len(ids))
+    return position + 1, ids[position + 1 :]
 
 
 # Pin the actual implementation's identity; an injected callable must never

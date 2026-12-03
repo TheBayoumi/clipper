@@ -1960,7 +1960,15 @@ def _stage(
                 {
                     "attempt": index,
                     "owner": owner,
-                    "status": "MISSING_EOS",
+                    "status": getattr(exc, "status", "MISSING_EOS"),
+                    **(
+                        {
+                            "total_tokens": exc.total_tokens,
+                            "reasoning_tokens": exc.reasoning_tokens,
+                        }
+                        if isinstance(exc, scripting.ThinkingBoundaryFailure)
+                        else {}
+                    ),
                     **({"attempt_request": attempt_receipt} if attempt_receipt else {}),
                 },
             )
