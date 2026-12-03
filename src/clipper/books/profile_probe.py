@@ -25,9 +25,14 @@ from . import model_profile, private_modal, private_phase
 PROBE_PROMPT = "Reply with one short sentence about why the sky looks blue."
 PROBE_TOKENS = 24
 MAX_TIMEOUT = 900  # the approved invocation ceiling for the load probe
+BREAKDOWN_TOKENS = 64  # fixed decode length for every variant comparison
+BREAKDOWN_PROFILE_TOKENS = 12  # steps captured by the profiler, on top of a warmup
+EXPERTS_BACKENDS = ("eager", "batched_mm", "grouped_mm")
 
 
-def probe_in_container(profile_name: str, speed: bool = False) -> dict[str, object]:
+def probe_in_container(
+    profile_name: str, speed: bool = False, breakdown: bool = False
+) -> dict[str, object]:
     """Runs inside the container. Returns facts only; generated text is hashed, not kept."""
     import os
 
@@ -69,6 +74,8 @@ def probe_in_container(profile_name: str, speed: bool = False) -> dict[str, obje
             report["peak_gpu_gib"] = round(torch.cuda.max_memory_allocated() / 2**30, 2)
         if speed:
             report["speed"] = _speed_probe(model, tokenizer, torch)
+        if breakdown:
+            report["breakdown"] = _breakdown_probe(model, tokenizer, torch)
     report["scope"] = "load and basic generate only; not chapter-generator qualification"
     # An empty generation is a failed probe, not a pass.
     report["status"] = "PROBE_OK" if report.get("generated_chars") else "PROBE_EMPTY_GENERATION"
@@ -146,6 +153,140 @@ def _speed_probe(model: Any, tokenizer: Any, torch: Any) -> dict[str, object]:
     return result
 
 
+def _text_config(model: Any) -> Any:
+    """The config the expert modules read their dispatch backend from (text config if nested)."""
+    config = getattr(model, "config", None)
+    nested = getattr(config, "text_config", None)
+    return nested if nested is not None else config
+
+
+def _experts_backend(model: Any) -> str | None:
+    """The experts implementation the model will dispatch to, read, never guessed."""
+    value = getattr(_text_config(model), "_experts_implementation", None)
+    return value if isinstance(value, str) else None
+
+
+def _set_experts_backend(model: Any, name: str) -> None:
+    """Point the expert modules at another registered implementation (no weight change)."""
+    for config in (getattr(model, "config", None), _text_config(model)):
+        if config is not None:
+            config._experts_implementation = name
+
+
+def _device_map_order(model: Any) -> list[str]:
+    """The ordered device map, so a split is reported as it actually runs."""
+    mapping = getattr(model, "hf_device_map", None) or {}
+    return [f"{name}:{device}" for name, device in mapping.items()]
+
+
+def _timed_generate(model: Any, ids: Any, torch: Any, tokens: int) -> dict[str, object]:
+    """Fixed-length greedy generation, timed on the wall clock with a sync at both ends."""
+    torch.cuda.synchronize()
+    started = time.monotonic()
+    with torch.inference_mode():
+        out = model.generate(**ids, max_new_tokens=tokens, min_new_tokens=tokens, do_sample=False)
+    torch.cuda.synchronize()
+    seconds = time.monotonic() - started
+    new = int(out.shape[-1]) - int(ids["input_ids"].shape[-1])
+    return {
+        "new_tokens": new,
+        "seconds": round(seconds, 2),
+        "tok_s": round(new / seconds, 2),
+        "ms_per_token": round(seconds * 1000 / max(new, 1), 1),
+    }
+
+
+def _profile_decode(
+    model: Any, ids: Any, torch: Any, baseline: dict[str, object]
+) -> dict[str, object]:
+    """Where the per-token time goes: kernel launches, device time, CPU time, top kernels."""
+    from torch.profiler import ProfilerActivity, profile
+
+    torch.cuda.synchronize()
+    started = time.monotonic()
+    with (
+        profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof,
+        torch.inference_mode(),
+    ):
+        out = model.generate(
+            **ids,
+            max_new_tokens=BREAKDOWN_PROFILE_TOKENS,
+            min_new_tokens=BREAKDOWN_PROFILE_TOKENS,
+            do_sample=False,
+        )
+    torch.cuda.synchronize()
+    seconds = time.monotonic() - started
+    steps = int(out.shape[-1]) - int(ids["input_ids"].shape[-1])
+    events = prof.key_averages()
+    kernels = [event for event in events if getattr(event, "self_device_time_total", 0) > 0]
+    launches = sum(int(event.count) for event in kernels)
+    cuda_us = sum(event.self_device_time_total for event in kernels)
+    cpu_us = sum(event.self_cpu_time_total for event in events)
+    top = sorted(kernels, key=lambda event: event.self_device_time_total, reverse=True)[:12]
+    step_us = seconds * 1e6 / max(steps, 1)
+    return {
+        "steps": steps,
+        "profiled_seconds": round(seconds, 2),
+        "kernel_launches_total": launches,
+        "kernel_launches_per_step": round(launches / max(steps, 1), 1),
+        "cuda_time_per_step_us": round(cuda_us / max(steps, 1)),
+        "cpu_time_per_step_us": round(cpu_us / max(steps, 1)),
+        "step_us_from_profile_wall": round(step_us),
+        "device_busy_fraction": round(cuda_us / max(step_us * steps, 1), 3),
+        "baseline_ms_per_token": baseline.get("ms_per_token"),
+        "top_kernels": [
+            {
+                "key": event.key,
+                "count": int(event.count),
+                "cuda_us": round(event.self_device_time_total),
+            }
+            for event in top
+        ],
+    }
+
+
+def _breakdown_probe(model: Any, tokenizer: Any, torch: Any) -> dict[str, object]:
+    """Measures the decode path: actual experts backend, device split, profiled per-step cost,
+    and the same fixed decode under each registered experts backend. Counts and timings only;
+    generated text is neither kept nor returned."""
+    messages = [{"role": "user", "content": PROBE_PROMPT + " Then keep writing in plain words."}]
+    ids = tokenizer.apply_chat_template(
+        messages, add_generation_prompt=True, return_tensors="pt", return_dict=True
+    )
+    ids = {k: v.to(model.device) for k, v in ids.items()}
+    original = _experts_backend(model)
+    result: dict[str, object] = {
+        "expert_backend": original,
+        "device_map_order": _device_map_order(model),
+    }
+    with torch.inference_mode():
+        model.generate(**ids, max_new_tokens=16, min_new_tokens=16, do_sample=False)
+    baseline = _timed_generate(model, ids, torch, BREAKDOWN_TOKENS)
+    result["baseline"] = baseline
+    result["profile"] = _profile_decode(model, ids, torch, baseline)
+    variants: list[dict[str, object]] = []
+    for name in EXPERTS_BACKENDS:
+        entry: dict[str, object] = {"backend": name}
+        if name == original:
+            entry["note"] = "already active"
+            entry.update(baseline)
+            variants.append(entry)
+            continue
+        try:
+            _set_experts_backend(model, name)
+            with torch.inference_mode():
+                model.generate(**ids, max_new_tokens=8, min_new_tokens=8, do_sample=False)
+            entry.update(_timed_generate(model, ids, torch, BREAKDOWN_TOKENS))
+        except Exception as exc:  # a backend that cannot run here is a result, not a failure
+            entry["error"] = type(exc).__name__
+        finally:
+            if original is not None:
+                _set_experts_backend(model, original)
+        variants.append(entry)
+    result["variants"] = variants
+    return result
+
+
 def build(
     modal: Any, commit: str, profile_name: str, timeout_seconds: int, accelerator: str = "L4"
 ) -> tuple[Any, Any]:
@@ -168,12 +309,14 @@ def run(
     journal_root: Path | None = None,
     accelerator: str = "L4",
     speed: bool = False,
+    breakdown: bool = False,
 ) -> dict[str, Any]:
     plan = {
         "commit": commit,
         "profile": profile_name,
         "accelerator": accelerator,
         "speed": speed,
+        "breakdown": breakdown,
         "timeout_seconds": timeout_seconds,
         "inputs": "made-up public sentence only",
     }
@@ -196,7 +339,7 @@ def run(
         os.close(descriptor)
         app, function = build(modal, commit, profile_name, timeout_seconds, accelerator)
         with app.run(client=client, detach=False, environment_name="main"):
-            result = function.remote(profile_name, speed)
+            result = function.remote(profile_name, speed, breakdown)
     finally:
         private_modal.close_client(client)
     return {**result, "plan": plan}
@@ -210,6 +353,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--journal-root", type=Path)
     parser.add_argument("--accelerator", default="L4")
     parser.add_argument("--speed", action="store_true")
+    parser.add_argument("--breakdown", action="store_true")
     parser.add_argument("--execute", action="store_true")
     args = parser.parse_args(argv)
     try:
@@ -221,6 +365,7 @@ def main(argv: list[str] | None = None) -> int:
             journal_root=args.journal_root,
             accelerator=args.accelerator,
             speed=args.speed,
+            breakdown=args.breakdown,
         )
     except Exception as exc:
         print(json.dumps({"status": "PROBE_FAILED", "error": type(exc).__name__}))

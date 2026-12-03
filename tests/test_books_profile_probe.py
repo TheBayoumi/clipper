@@ -148,7 +148,7 @@ def test_the_same_probe_plan_cannot_start_twice(
             return contextlib.nullcontext()
 
     class Function:
-        def remote(self, name: str, speed: bool = False) -> dict[str, Any]:
+        def remote(self, name: str, speed: bool = False, breakdown: bool = False) -> dict[str, Any]:
             return {"status": "PROBE_OK"}
 
     closed: list[Any] = []
@@ -199,3 +199,20 @@ def test_cli_exits_nonzero_unless_the_probe_passed(
     assert profile_probe.main(["--commit", SHA, "--profile", "qwen3.5-4b"]) == 2
     monkeypatch.setattr(profile_probe, "run", lambda *a, **k: {"status": "PROBE_OK"})
     assert profile_probe.main(["--commit", SHA, "--profile", "qwen3.5-4b"]) == 0
+
+
+def test_breakdown_flag_reaches_the_plan_without_allocating() -> None:
+    result = profile_probe.run(SHA, "qwen3.5-4b", 900, execute=False, breakdown=True)
+    assert result["status"] == "PLAN_ONLY" and result["breakdown"] is True
+
+
+def test_experts_backend_round_trips_on_a_text_config() -> None:
+    config = types.SimpleNamespace(
+        text_config=types.SimpleNamespace(_experts_implementation="eager")
+    )
+    model = types.SimpleNamespace(config=config, hf_device_map={"model.layers.0": 0})
+    assert profile_probe._experts_backend(model) == "eager"
+    profile_probe._set_experts_backend(model, "batched_mm")
+    assert profile_probe._experts_backend(model) == "batched_mm"
+    assert config.text_config._experts_implementation == "batched_mm"
+    assert profile_probe._device_map_order(model) == ["model.layers.0:0"]
