@@ -44,8 +44,13 @@ def _image(modal: Any) -> Any:
     published image is a pull (a minute or two inside the container's startup) and the
     checkpoint is fetched at start instead of baked.
     """
-    return modal.Image.from_registry("vllm/vllm-openai:v0.34.0", add_python=None).env(
-        {"HF_HOME": "/root/hf"}
+    return modal.Image.from_registry("vllm/vllm-openai:v0.34.0", add_python="3.12").env(
+        {
+            "HF_HOME": "/root/hf",
+            # Modal installs its own 3.12 interpreter; vLLM's wheels live in the image's
+            # site-packages, so point this interpreter at them.
+            "PYTHONPATH": "/usr/local/lib/python3.12/site-packages",
+        }
     )
 
 
@@ -135,10 +140,9 @@ def probe_in_container(profile_name: str, speed: bool, breakdown: bool) -> dict[
 
 
 def build(modal: Any, timeout_seconds: int, accelerator: str) -> tuple[Any, Any]:
-    app = modal.App(include_source=False)
+    app = modal.App()
     function = app.function(
         image=_image(modal),
-        include_source=False,
         cpu=(4, 4),
         memory=(32768, 32768),
         gpu=accelerator,
