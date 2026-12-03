@@ -148,7 +148,7 @@ def test_the_same_probe_plan_cannot_start_twice(
             return contextlib.nullcontext()
 
     class Function:
-        def remote(self, name: str) -> dict[str, Any]:
+        def remote(self, name: str, speed: bool = False) -> dict[str, Any]:
             return {"status": "PROBE_OK"}
 
     closed: list[Any] = []

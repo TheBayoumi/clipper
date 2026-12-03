@@ -27,7 +27,7 @@ PROBE_TOKENS = 24
 MAX_TIMEOUT = 900  # the approved invocation ceiling for the load probe
 
 
-def probe_in_container(profile_name: str) -> dict[str, object]:
+def probe_in_container(profile_name: str, speed: bool = False) -> dict[str, object]:
     """Runs inside the container. Returns facts only; generated text is hashed, not kept."""
     import os
 
@@ -67,20 +67,95 @@ def probe_in_container(profile_name: str) -> dict[str, object]:
         report["generated_chars"] = len(str(raw))
         if torch.cuda.is_available():
             report["peak_gpu_gib"] = round(torch.cuda.max_memory_allocated() / 2**30, 2)
+        if speed:
+            report["speed"] = _speed_probe(model, tokenizer, torch)
     report["scope"] = "load and basic generate only; not chapter-generator qualification"
     # An empty generation is a failed probe, not a pass.
     report["status"] = "PROBE_OK" if report.get("generated_chars") else "PROBE_EMPTY_GENERATION"
     return report
 
 
-def build(modal: Any, commit: str, profile_name: str, timeout_seconds: int) -> tuple[Any, Any]:
+def _gpu_samples(stop: Any, out: list[list[int]]) -> None:
+    """Sample per-GPU utilization percent with nvidia-smi until stop is set (counts only)."""
+    import subprocess
+
+    while not stop.is_set():
+        try:
+            text = subprocess.run(
+                ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+            out.append([int(x) for x in text.split()])
+        except Exception:
+            out.append([])
+        stop.wait(0.5)
+
+
+def _speed_probe(model: Any, tokenizer: Any, torch: Any) -> dict[str, object]:
+    """Timed fixed-length generation on a made-up public prompt: tokens per second, per-GPU
+    utilization and memory, device placement. Generated text is neither kept nor returned."""
+    import threading
+
+    messages = [{"role": "user", "content": PROBE_PROMPT + " Then keep writing in plain words."}]
+    ids = tokenizer.apply_chat_template(
+        messages, add_generation_prompt=True, return_tensors="pt", return_dict=True
+    )
+    ids = {k: v.to(model.device) for k, v in ids.items()}
+    placement: dict[str, int] = {}
+    for device in getattr(model, "hf_device_map", {}).values():
+        placement[str(device)] = placement.get(str(device), 0) + 1
+    result: dict[str, object] = {"placement_modules_per_device": placement}
+    runs: list[dict[str, object]] = []
+    for label, count in (("warmup", 32), ("timed_256", 256)):
+        stop = threading.Event()
+        samples: list[list[int]] = []
+        thread = threading.Thread(target=_gpu_samples, args=(stop, samples), daemon=True)
+        thread.start()
+        torch.cuda.synchronize()
+        started = time.monotonic()
+        with torch.inference_mode():
+            out = model.generate(**ids, max_new_tokens=count, min_new_tokens=count, do_sample=False)
+        torch.cuda.synchronize()
+        seconds = time.monotonic() - started
+        stop.set()
+        thread.join(timeout=2)
+        new = int(out.shape[-1]) - int(ids["input_ids"].shape[-1])
+        per_gpu: dict[str, list[int]] = {}
+        for sample in samples:
+            for index, value in enumerate(sample):
+                per_gpu.setdefault(str(index), []).append(value)
+        runs.append(
+            {
+                "label": label,
+                "new_tokens": new,
+                "seconds": round(seconds, 2),
+                "tok_s": round(new / seconds, 2),
+                "util_mean_pct": {k: round(sum(v) / len(v), 1) for k, v in per_gpu.items() if v},
+                "util_max_pct": {k: max(v) for k, v in per_gpu.items() if v},
+                "samples": len(samples),
+            }
+        )
+    result["runs"] = runs
+    result["gpu_count"] = torch.cuda.device_count()
+    result["peak_gib_per_gpu"] = [
+        round(torch.cuda.max_memory_allocated(i) / 2**30, 2)
+        for i in range(torch.cuda.device_count())
+    ]
+    return result
+
+
+def build(
+    modal: Any, commit: str, profile_name: str, timeout_seconds: int, accelerator: str = "L4"
+) -> tuple[Any, Any]:
     """The reviewed private-phase image with the probe as the entry point (L4, no network)."""
     if re.fullmatch(r"[0-9a-f]{40}", commit) is None:
         raise private_phase.PrivatePhaseError("invalid source commit")
     if not 60 <= timeout_seconds <= MAX_TIMEOUT:
         raise private_phase.PrivatePhaseError("probe timeout out of range")
     profile = model_profile.get(profile_name)
-    manifest = {"commit": commit, "accelerator": "L4", "timeout_seconds": timeout_seconds}
+    manifest = {"commit": commit, "accelerator": accelerator, "timeout_seconds": timeout_seconds}
     return private_modal.factory(modal, manifest, profile=profile, entry=probe_in_container)
 
 
@@ -91,11 +166,14 @@ def run(
     *,
     execute: bool,
     journal_root: Path | None = None,
+    accelerator: str = "L4",
+    speed: bool = False,
 ) -> dict[str, Any]:
     plan = {
         "commit": commit,
         "profile": profile_name,
-        "accelerator": "L4",
+        "accelerator": accelerator,
+        "speed": speed,
         "timeout_seconds": timeout_seconds,
         "inputs": "made-up public sentence only",
     }
@@ -116,9 +194,9 @@ def run(
         except FileExistsError:
             raise private_phase.PrivatePhaseError("this probe plan already started") from None
         os.close(descriptor)
-        app, function = build(modal, commit, profile_name, timeout_seconds)
+        app, function = build(modal, commit, profile_name, timeout_seconds, accelerator)
         with app.run(client=client, detach=False, environment_name="main"):
-            result = function.remote(profile_name)
+            result = function.remote(profile_name, speed)
     finally:
         private_modal.close_client(client)
     return {**result, "plan": plan}
@@ -130,6 +208,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile", required=True)
     parser.add_argument("--timeout-seconds", type=int, default=900)
     parser.add_argument("--journal-root", type=Path)
+    parser.add_argument("--accelerator", default="L4")
+    parser.add_argument("--speed", action="store_true")
     parser.add_argument("--execute", action="store_true")
     args = parser.parse_args(argv)
     try:
@@ -139,6 +219,8 @@ def main(argv: list[str] | None = None) -> int:
             args.timeout_seconds,
             execute=args.execute,
             journal_root=args.journal_root,
+            accelerator=args.accelerator,
+            speed=args.speed,
         )
     except Exception as exc:
         print(json.dumps({"status": "PROBE_FAILED", "error": type(exc).__name__}))
