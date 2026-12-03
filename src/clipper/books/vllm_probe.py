@@ -1,0 +1,236 @@
+"""vLLM engine probe: the same synthetic decode, measured under vLLM instead of transformers.
+
+The transformers probe (`profile_probe`) showed what the pinned stack costs on 2x L4: about
+8,872 kernel launches per decode step, 155 ms of CPU per step against 59 ms of CUDA, and a
+15.8% device-busy fraction. That is a launch-bound step, which is what continuous batching
+plus CUDA graphs are supposed to remove. This probe answers the question directly: with the
+same checkpoint, the same made-up sentence and the same decode length, how many tokens per
+second does vLLM produce on the same two L4s?
+
+It is deliberately isolated from the pinned image: vLLM pins its own torch and CUDA kernels,
+so it must not share the private phase's environment. Nothing here reads book text, and
+nothing runs without --execute.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from . import private_modal, private_phase
+
+PROBE_PROMPT = "Reply with one short sentence about why the sky looks blue."
+PROBE_TOKENS = 24  # same short generate as the transformers probe
+TIMED_TOKENS = 256  # same timed decode length as the transformers probe
+BREAKDOWN_TOKENS = 64  # same short decode length as the transformers breakdown
+MAX_TIMEOUT = 1800  # vLLM needs longer than the transformers probe: graph capture is slow
+DEFAULT_ACCELERATOR = "L4:2"
+WEIGHTS_DIR = "/opt/hf/Qwen3.6-35B-A3B-FP8"
+MODEL_ID = "Qwen/Qwen3.6-35B-A3B-FP8"
+REVISION = "c653bba46dfa06e9658dcc0b0dc87fe4685f14a2"
+
+
+def _image(modal: Any) -> Any:
+    """A vLLM image with the FP8 checkpoint baked in and the network closed at run time."""
+    return (
+        modal.Image.debian_slim(python_version="3.12")
+        .pip_install("vllm==0.34.0", "huggingface_hub[hf_transfer]==2.5.0")
+        .env({"HF_HOME": "/opt/hf", "HF_HUB_ENABLE_HF_TRANSFER": "1"})
+        .run_commands(
+            'python -c "from huggingface_hub import snapshot_download; '
+            f"snapshot_download('{MODEL_ID}', revision='{REVISION}', "
+            f"local_dir='{WEIGHTS_DIR}')\""
+        )
+        .env({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"})
+    )
+
+
+def _measure(vllm: Any, torch: Any, llm: Any, prompt: str) -> dict[str, Any]:
+    """Warm up, then time the same decode lengths the transformers probe reports."""
+    sampling = vllm.SamplingParams
+
+    def run(tokens: int) -> dict[str, Any]:
+        started = time.monotonic()
+        output = llm.generate(
+            [prompt], sampling(temperature=0.0, max_tokens=tokens, ignore_eos=True)
+        )
+        elapsed = time.monotonic() - started
+        completion = output[0].outputs[0]
+        produced = len(completion.token_ids)
+        return {
+            "requested_tokens": tokens,
+            "new_tokens": produced,
+            "seconds": round(elapsed, 2),
+            "tok_s": round(produced / elapsed, 2) if elapsed > 0 and produced else 0.0,
+            "ms_per_token": round(elapsed * 1000 / produced, 1) if produced else None,
+            "text_sha256": hashlib.sha256(completion.text.encode()).hexdigest(),
+            "chars": len(completion.text),
+        }
+
+    warmup = run(PROBE_TOKENS)
+    breakdown = run(BREAKDOWN_TOKENS)
+    timed = run(TIMED_TOKENS)
+    return {
+        "warmup": warmup,
+        "breakdown": breakdown,
+        "timed_256": timed,
+        "peak_gib_per_gpu": [
+            round(torch.cuda.max_memory_allocated(index) / 1024**3, 2)
+            for index in range(torch.cuda.device_count())
+        ],
+    }
+
+
+def probe_in_container(profile_name: str, speed: bool, breakdown: bool) -> dict[str, Any]:
+    """Runs inside the GPU container. Synthetic prompt only; no private input."""
+    import importlib
+    import importlib.metadata as metadata
+
+    torch = importlib.import_module("torch")
+    vllm = importlib.import_module("vllm")
+
+    started = time.monotonic()
+    llm = vllm.LLM(
+        model=WEIGHTS_DIR,
+        tokenizer=WEIGHTS_DIR,
+        tensor_parallel_size=2,
+        language_model_only=True,
+        max_model_len=8192,
+        gpu_memory_utilization=0.85,
+        trust_remote_code=True,
+        disable_log_stats=True,
+    )
+    load_seconds = round(time.monotonic() - started, 2)
+    measured = _measure(vllm, torch, llm, PROBE_PROMPT)
+    return {
+        "status": "PROBE_OK",
+        "engine": "vllm",
+        "profile": profile_name,
+        "model": MODEL_ID,
+        "revision": REVISION,
+        "cuda": torch.cuda.get_device_name(0),
+        "gpu_count": torch.cuda.device_count(),
+        "version_vllm": metadata.version("vllm"),
+        "version_torch": metadata.version("torch"),
+        "load_seconds": load_seconds,
+        "speed": speed,
+        "breakdown": breakdown,
+        "measured": measured,
+        "scope": "engine comparison only; not chapter-generator qualification",
+        "inputs": "made-up public sentence only",
+    }
+
+
+def build(modal: Any, timeout_seconds: int, accelerator: str) -> tuple[Any, Any]:
+    app = modal.App(include_source=False)
+    function = app.function(
+        image=_image(modal),
+        include_source=False,
+        cpu=(4, 4),
+        memory=(32768, 32768),
+        gpu=accelerator,
+        block_network=True,
+        single_use_containers=True,
+        min_containers=0,
+        max_containers=1,
+        buffer_containers=0,
+        retries=0,
+        startup_timeout=1800,
+        timeout=timeout_seconds,
+        scaledown_window=2,
+    )(probe_in_container)
+    return app, function
+
+
+def run(
+    profile_name: str,
+    timeout_seconds: int,
+    *,
+    execute: bool,
+    journal_root: Path | None = None,
+    accelerator: str = DEFAULT_ACCELERATOR,
+    speed: bool = False,
+    breakdown: bool = False,
+    detach: bool = False,
+    collect: str | None = None,
+) -> dict[str, Any]:
+    plan = {
+        "engine": "vllm",
+        "model": MODEL_ID,
+        "revision": REVISION,
+        "accelerator": accelerator,
+        "speed": speed,
+        "breakdown": breakdown,
+        "timeout_seconds": timeout_seconds,
+        "inputs": "made-up public sentence only",
+    }
+    if not execute:
+        return {"status": "PLAN_ONLY", **plan}
+    if journal_root is None:
+        raise private_phase.PrivatePhaseError("probe journal root required")
+    modal, client = private_modal.identify()
+    try:
+        if collect is not None:
+            return dict(modal.FunctionCall.from_id(collect).get())
+        journal_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        marker = journal_root / (
+            hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest() + ".started"
+        )
+        try:
+            descriptor = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            raise private_phase.PrivatePhaseError("this probe plan already started") from None
+        os.close(descriptor)
+        app, function = build(modal, timeout_seconds, accelerator)
+        if detach:
+            with app.run(client=client, detach=True, environment_name="main"):
+                call = function.spawn(profile_name, speed, breakdown)
+            handle = {"call_id": call.object_id, "app_id": app.app_id}
+            (journal_root / "call.json").write_text(json.dumps(handle, sort_keys=True))
+            return {"status": "PROBE_DETACHED", **handle, "plan": plan}
+        with app.run(client=client, detach=False, environment_name="main"):
+            result = function.remote(profile_name, speed, breakdown)
+    finally:
+        private_modal.close_client(client)
+    return {**result, "plan": plan}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", default="qwen3.6-35b-a3b-fp8-constrained-audit")
+    parser.add_argument("--timeout-seconds", type=int, default=MAX_TIMEOUT)
+    parser.add_argument("--journal-root", type=Path)
+    parser.add_argument("--accelerator", default=DEFAULT_ACCELERATOR)
+    parser.add_argument("--speed", action="store_true")
+    parser.add_argument("--breakdown", action="store_true")
+    parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--detach", action="store_true")
+    parser.add_argument("--collect", default=None)
+    args = parser.parse_args(argv)
+    try:
+        result = run(
+            args.profile,
+            args.timeout_seconds,
+            execute=args.execute,
+            journal_root=args.journal_root,
+            accelerator=args.accelerator,
+            speed=args.speed,
+            breakdown=args.breakdown,
+            detach=args.detach,
+            collect=args.collect,
+        )
+    except Exception as exc:
+        print(json.dumps({"status": "PROBE_FAILED", "error": type(exc).__name__}))
+        return 2
+    print(json.dumps(result, sort_keys=True, default=str))
+    return 0 if result.get("status") in ("PLAN_ONLY", "PROBE_OK", "PROBE_DETACHED") else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
