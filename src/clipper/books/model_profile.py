@@ -293,14 +293,14 @@ QWEN3_6_35B_A3B_FP8_PROBE = dataclasses.replace(
 )
 
 # Shadow experiment only: same checkpoint with the chat template's thinking mode ON. Sampling is
-# the model card's thinking setting (temperature 1.0, top_p 0.95, top_k 20; presence_penalty is not
-# implemented by generate()). The audit JSON constraint is off because it would force the first
+# the model card's thinking precise-task setting (temperature 0.6, top_p 0.95, top_k 20;
+# presence_penalty is not implemented by generate()). The audit JSON constraint is off because it would force the first
 # generated token to be JSON and suppress the reasoning block; replies are still schema-validated.
 QWEN3_6_35B_A3B_FP8_THINKING = dataclasses.replace(
     QWEN3_6_35B_A3B_FP8,
     name="qwen3.6-35b-a3b-fp8-thinking-constrained-audit",
     chat_template_kwargs={"enable_thinking": True},
-    generation_settings={"do_sample": True, "temperature": 1.0, "top_p": 0.95, "top_k": 20},
+    generation_settings={"do_sample": True, "temperature": 0.6, "top_p": 0.95, "top_k": 20},
     constrain_audit_json=False,
 )
 

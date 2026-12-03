@@ -29,7 +29,7 @@ def test_thinking_profile_renders_thinking_on_and_keeps_json_unconstrained() -> 
     profile = model_profile.get("qwen3.6-35b-a3b-fp8-thinking-constrained-audit")
     assert profile.template_kwargs == {"enable_thinking": True}
     assert profile.constrain_audit_json is False
-    assert profile.sampling["temperature"] == 1.0
+    assert profile.sampling["temperature"] == 0.6
     assert profile.model == model_profile.get("qwen3.6-35b-a3b-fp8-constrained-audit").model
 
 
