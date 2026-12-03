@@ -23,7 +23,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import private_modal, private_phase
 
 PROBE_PROMPT = "Reply with one short sentence about why the sky looks blue."
 PROBE_TOKENS = 24  # same short generate as the transformers probe
@@ -189,6 +188,11 @@ def run(
     }
     if not execute:
         return {"status": "PLAN_ONLY", **plan}
+    # Imported here, not at module scope: the GPU container imports this module to run
+    # `probe_in_container`, and the private-phase package needs the pinned stack's
+    # dependencies (yaml, numpy, opencv), which the vLLM image does not carry.
+    from . import private_modal, private_phase
+
     if journal_root is None:
         raise private_phase.PrivatePhaseError("probe journal root required")
     modal, client = private_modal.identify()
