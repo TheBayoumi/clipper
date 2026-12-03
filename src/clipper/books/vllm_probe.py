@@ -101,7 +101,15 @@ def _ensure_image_packages() -> list[str]:
             if not origin.startswith("/__modal/deps"):
                 continue
             top = name.split(".")[0]
-            if any(os.path.exists(os.path.join(path, top)) for path in added):
+            # A package is a directory in the image; a single-file module such as
+            # `typing_extensions.py` is not, and missing that distinction leaves the older
+            # vendored copy in place.
+            shipped = any(
+                os.path.isdir(os.path.join(path, top))
+                or os.path.isfile(os.path.join(path, f"{top}.py"))
+                for path in added
+            )
+            if shipped:
                 sys.modules.pop(name, None)
     return added
 
