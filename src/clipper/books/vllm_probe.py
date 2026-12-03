@@ -111,7 +111,7 @@ def probe_in_container(profile_name: str, speed: bool, breakdown: bool) -> dict[
     )
     load_seconds = round(time.monotonic() - started, 2)
     measured = _measure(vllm, torch, llm, PROBE_PROMPT)
-    return {
+    result = {
         "status": "PROBE_OK",
         "engine": "vllm",
         "profile": profile_name,
@@ -129,6 +129,9 @@ def probe_in_container(profile_name: str, speed: bool, breakdown: bool) -> dict[
         "scope": "engine comparison only; not chapter-generator qualification",
         "inputs": "made-up public sentence only",
     }
+    # A detached call has no client to return to: the log line is how the result survives.
+    print(json.dumps(result, sort_keys=True, default=str), flush=True)
+    return result
 
 
 def build(modal: Any, timeout_seconds: int, accelerator: str) -> tuple[Any, Any]:
