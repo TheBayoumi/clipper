@@ -62,3 +62,34 @@ error. The resolved integer is what the request, stage key, receipts and replay 
 so the same prompt always gives the same budget, and a different prompt gives a different
 request identity. The limit is the profile's safe context (32768 for Qwen3-1.7B), not the
 40960 window.
+
+## Audit window budget and per-stage thinking
+
+A local audit window answers a short fixed-shape decision list: eight core units, one
+decision row each with a short reason and up to two source links, plus at most two
+disagreements. Measured on a completed chapter it is about 600 output tokens. Two rules keep
+a window inside that shape:
+
+- **The audit budget is capped.** `chapter.AUDIT_OUTPUT_TOKENS` (2048) caps the audit stage's
+  output budget whatever the configuration asks for above it, and `"auto"` is not resolved
+  for that stage. Context arithmetic is not a generation allowance: a window that could
+  generate 16,384 tokens will eventually try.
+- **The audit runs without thinking.** `stage_thinking` on a profile maps a stage name to
+  `enable_thinking`, so a thinking profile can keep thinking for the argument and reconcile
+  stages while the local audit runs without it. Reasoning and the reply share one budget, so
+  an audit that reasons can spend the whole budget and return no reply; the phase treats a
+  reply with no closing thinking token as terminal, not as a retry.
+
+An audit that runs without thinking is constrained to its JSON shape from the first token
+(`audit_json_constrained`), which is what keeps the reply short and parseable. That switch is
+audit-only: it does not change how the reconcile stage is prompted or validated, which stays
+on `constrain_audit_json`.
+
+## Recovery snapshots
+
+A detached run writes a bounded recovery archive to its Volume after the argument stage and
+after every finished audit window (`private_phase.recovery_snapshot`, enabled by
+`CLIPPER_RECOVERY_DIR`). It is the same partial archive the failure envelope carries, written
+while the phase is still running, so a container death keeps the windows already done. It is a
+recovery artifact, not a resume path: the resumable checkpoint stays checksum-bound to the
+manifest and is still written once, at the end.

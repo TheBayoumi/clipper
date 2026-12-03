@@ -4174,7 +4174,14 @@ def test_configured_auto_output_budget_reaches_every_brief_request(
     )
     assert waiting["status"] == "BRIEF_READY_UNREVIEWED"
     assert {kind for kind, _ in seen} == {"argument", "audit", "reconcile"}
-    assert {budget for _, budget in seen} == {expected}
+    # Auto reaches the argument and reconcile stages; an audit window is capped so context
+    # arithmetic can never become a generation allowance for a short local decision list.
+    audit_budget = min(expected, chapter.AUDIT_OUTPUT_TOKENS)
+    assert {kind: budget for kind, budget in seen} == {
+        "argument": expected,
+        "audit": audit_budget,
+        "reconcile": expected,
+    }
 
 
 _ARGUMENT_CONTRACT = {
@@ -5177,7 +5184,9 @@ def test_constrained_audit_schema_choices_pass_validation(eligible_text: str) ->
     properties = evidence["items"]["properties"]
     sid = reply["decisions"][0]["id"]
     assert properties["id"]["enum"] == [sid]
-    links = [{"id": sid, "role": role} for role in properties["role"]["enum"]]
+    links = [{"id": sid, "role": role} for role in properties["role"]["enum"]][
+        : hybrid.CONSTRAINED_MAX_LINKS
+    ]
     assert evidence["minItems"] == 1
     assert evidence["maxItems"] == len(links) == hybrid.CONSTRAINED_MAX_LINKS
     for reason in retain["reason"]["enum"]:

@@ -13,7 +13,9 @@ import re
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError
@@ -638,6 +640,37 @@ class PinnedQwenRawReceipt:
     eos_decision: str
 
 
+_REQUEST_THINKING: ContextVar[bool | None] = ContextVar("clipper_request_thinking", default=None)
+
+
+def _request_thinking(request: Mapping[str, object] | None = None) -> bool:
+    """Thinking for this exact request: its own decision, else the stage scope, else profile."""
+    value = request.get("thinking") if request else None
+    if type(value) is bool:
+        return value
+    scoped = _REQUEST_THINKING.get()
+    if scoped is not None:
+        return scoped
+    return model_profile.active().thinking
+
+
+def _request_template_kwargs(request: Mapping[str, object] | None = None) -> dict[str, Any]:
+    """Pinned template kwargs with this request's thinking decision applied."""
+    kwargs = model_profile.active().template_kwargs
+    kwargs["enable_thinking"] = _request_thinking(request)
+    return kwargs
+
+
+@contextmanager
+def request_thinking_scope(thinking: bool) -> Iterator[None]:
+    """Scope a stage's thinking decision over the pinned-tokenizer preflight."""
+    token = _REQUEST_THINKING.set(thinking)
+    try:
+        yield
+    finally:
+        _REQUEST_THINKING.reset(token)
+
+
 def _run_pinned_qwen(
     request: dict[str, object], *, normalize_script: bool, capture_receipt: bool = False
 ) -> str | PinnedQwenRawReceipt:
@@ -658,7 +691,7 @@ def _run_pinned_qwen(
         request["messages"],
         tokenize=True,
         add_generation_prompt=True,
-        **model_profile.active().template_kwargs,
+        **_request_template_kwargs(request),
         return_dict=True,
         return_tensors="pt",
     )
@@ -760,7 +793,7 @@ def _chapter_prompt_encoding(
             messages,
             tokenize=True,
             add_generation_prompt=True,
-            **model_profile.active().template_kwargs,
+            **_request_template_kwargs(),
         )
     )
     if (
@@ -853,7 +886,7 @@ def _chapter_context_tokens(
                     request["messages"],
                     tokenize=True,
                     add_generation_prompt=True,
-                    **model_profile.active().template_kwargs,
+                    **_request_template_kwargs(request),
                 )
             )
             count = len(tokens)
@@ -1014,7 +1047,7 @@ def _local_chapter_completion(request: dict[str, object]) -> PinnedQwenRawReceip
         request["messages"],
         tokenize=True,
         add_generation_prompt=True,
-        **model_profile.active().template_kwargs,
+        **_request_template_kwargs(request),
         return_dict=True,
         return_tensors="pt",
     )
@@ -1055,7 +1088,7 @@ def _local_chapter_completion(request: dict[str, object]) -> PinnedQwenRawReceip
             ),
         )
     inputs = _to_model_device(inputs, model)
-    thinking = model_profile.active().template_kwargs.get("enable_thinking") is True
+    thinking = _request_thinking(request)
     if thinking:
         progress = _progress_criteria(torch, int(inputs["input_ids"].shape[-1]))
         if progress is not None:

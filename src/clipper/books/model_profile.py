@@ -99,6 +99,15 @@ class ModelProfile:
     tokenizer_files: tuple[str, ...] = DEFAULT_TOKENIZER_FILES
 
     constrain_audit_json: bool = False
+    # Audit-only shape constraint. None keeps the profile-wide constrain_audit_json decision,
+    # so a profile can constrain the local audit reply without changing how the reconcile
+    # stage is prompted and validated.
+    audit_json_constrained: bool | None = None
+    # Per-stage thinking override: stage name -> enable_thinking. A stage that is absent keeps
+    # the template's own setting. The audit stage is the one that needs this: a local window
+    # answer is a short fixed-shape decision list, so letting it reason inside the same output
+    # budget can spend the whole budget and return no reply at all.
+    stage_thinking: Mapping[str, Any] = dataclasses.field(default_factory=dict)
     # Shadow-experiment loader facts: shard the weights across all GPUs (device_map) and the
     # GPU count the private phase must request. Empty/1 keeps every existing profile unchanged.
     load_device_map: str = ""
@@ -162,12 +171,41 @@ class ModelProfile:
             raise ModelProfileError("profile model class unsupported")
         if type(self.constrain_audit_json) is not bool:
             raise ModelProfileError("profile audit constraint switch must be boolean")
+        if (
+            self.audit_json_constrained is not None
+            and type(self.audit_json_constrained) is not bool
+        ):
+            raise ModelProfileError("profile audit-only constraint switch must be boolean or unset")
+        if not isinstance(self.stage_thinking, Mapping) or any(
+            not isinstance(stage, str) or type(value) is not bool
+            for stage, value in self.stage_thinking.items()
+        ):
+            raise ModelProfileError("profile stage thinking override must map stage to a boolean")
+        object.__setattr__(self, "stage_thinking", _freeze(self.stage_thinking))
         object.__setattr__(self, "chat_template_kwargs", _freeze(self.chat_template_kwargs))
         object.__setattr__(self, "generation_settings", _freeze(self.generation_settings))
 
     @property
     def template_kwargs(self) -> dict[str, Any]:
         return cast(dict[str, Any], _thaw(self.chat_template_kwargs))
+
+    @property
+    def thinking(self) -> bool:
+        """The profile-wide thinking setting, before any per-stage override."""
+        return self.chat_template_kwargs.get("enable_thinking") is True
+
+    def thinking_for(self, stage: str | None) -> bool:
+        """Whether this stage renders the chat template with thinking on."""
+        if stage is None:
+            return self.thinking
+        override = self.stage_thinking.get(stage)
+        return self.thinking if override is None else cast(bool, override)
+
+    def template_kwargs_for(self, stage: str | None) -> dict[str, Any]:
+        """Template kwargs with the stage's thinking setting applied."""
+        kwargs = self.template_kwargs
+        kwargs["enable_thinking"] = self.thinking_for(stage)
+        return kwargs
 
     @property
     def sampling(self) -> dict[str, Any]:
@@ -206,6 +244,10 @@ class ModelProfile:
             }
         if self.constrain_audit_json:
             material["constrain_audit_json"] = True
+        if self.audit_json_constrained is not None:
+            material["audit_json_constrained"] = self.audit_json_constrained
+        if self.stage_thinking:
+            material["stage_thinking"] = _thaw(self.stage_thinking)
         if (self.load_device_map, self.gpu_count) != ("", 1):
             material["placement"] = {"device_map": self.load_device_map, "gpus": self.gpu_count}
         return hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()
@@ -303,6 +345,11 @@ QWEN3_6_35B_A3B_FP8_THINKING = dataclasses.replace(
     chat_template_kwargs={"enable_thinking": True},
     generation_settings={"do_sample": True, "temperature": 0.7, "top_p": 0.8, "top_k": 20},
     constrain_audit_json=False,
+    # The local audit runs with thinking off and the JSON constraint on. A window answer is
+    # eight short decisions; with thinking on it can spend the whole budget reasoning and
+    # return nothing, which the phase treats as a terminal failure rather than a retry.
+    stage_thinking={"audit": False},
+    audit_json_constrained=True,
 )
 
 DEFAULT_PROFILE = QWEN3_1_7B.name

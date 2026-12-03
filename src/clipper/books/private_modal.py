@@ -239,6 +239,13 @@ def _remote_phase_volume(manifest: dict[str, Any], volume: str) -> tuple[dict[st
     packet = (root / VOLUME_PACKET).read_bytes()
     prior = root / "prior.bin"
     checkpoint = prior.read_bytes() if prior.exists() else None
+    # Finished stages are written here as they complete, so a container death keeps the
+    # work already done instead of only whatever the failure envelope captured.
+    import os
+
+    recovery = root / "recovery"
+    recovery.mkdir(mode=0o700, exist_ok=True)
+    os.environ["CLIPPER_RECOVERY_DIR"] = str(recovery)
     report, raw = _execute_in_container(manifest, packet, checkpoint)
     if raw is not None:
         blob = compress_checkpoint(raw)

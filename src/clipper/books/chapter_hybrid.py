@@ -41,7 +41,7 @@ CONSTRAINED_REASONS = (
 OMIT_REASON = "This does not carry the chapter's argument."
 _ALL_TEXT_OMITTED = "ALL_TEXT_OMITTED"
 _UNGROUNDED_AMENDMENT = "hybrid amendment not an explicit grounded change"
-CONSTRAINED_MAX_LINKS = 4
+CONSTRAINED_MAX_LINKS = 2
 MAX_ARGUMENT_LINKS = 24
 MAX_ARGUMENT_BATCHES = 32
 MAX_BATCH_POINTS = 8
@@ -83,17 +83,46 @@ BEAT_ROLES = {
     "loop": ("payoff", "ASSERTION", False),
 }
 MAX_AUDIT_RAW_BYTES = 100_000
+# Audit reply contract. A window is eight local decisions with a short reason and a few
+# source links; the measured reply is about 600 tokens. These limits keep the reply inside
+# that shape instead of permitting a long essay that no consumer of the audit can use.
+MAX_AUDIT_REASON_CHARS = 240
+MAX_AUDIT_DECISION_LINKS = CONSTRAINED_MAX_LINKS
+MAX_AUDIT_DISAGREEMENTS = 2
+MAX_AUDIT_ISSUE_CHARS = 240
+MAX_AUDIT_CHANGE_CHARS = 320
 CHAT_TEMPLATE_CONTRACT = "pinned-qwen-chat-enable-thinking-false-v1"
 CHAT_TEMPLATE_CONTRACT_THINKING = "pinned-qwen-chat-enable-thinking-true-v1"
 
 
-def _thinking_enabled() -> bool:
-    """Whether the active profile renders the chat template with thinking on."""
-    return model_profile.active().template_kwargs.get("enable_thinking") is True
+def thinking_for(stage: str | None = None) -> bool:
+    """Whether the active profile renders the chat template with thinking on for this stage."""
+    return model_profile.active().thinking_for(stage)
 
 
-def _template_contract() -> str:
-    return CHAT_TEMPLATE_CONTRACT_THINKING if _thinking_enabled() else CHAT_TEMPLATE_CONTRACT
+def template_contract(stage: str | None = None) -> str:
+    """The template contract name a stage's requests are bound to."""
+    return CHAT_TEMPLATE_CONTRACT_THINKING if thinking_for(stage) else CHAT_TEMPLATE_CONTRACT
+
+
+def _thinking_enabled(stage: str | None = None) -> bool:
+    return thinking_for(stage)
+
+
+def _template_contract(stage: str | None = None) -> str:
+    return CHAT_TEMPLATE_CONTRACT_THINKING if _thinking_enabled(stage) else CHAT_TEMPLATE_CONTRACT
+
+
+def audit_is_constrained() -> bool:
+    """Whether the audit reply is constrained to its JSON shape from the first token.
+
+    A profile can ask for it directly, and an audit stage that runs without thinking must
+    have it: the shape constraint is what keeps a local window answer short and parseable.
+    """
+    profile = model_profile.active()
+    if profile.audit_json_constrained is not None:
+        return profile.audit_json_constrained
+    return profile.constrain_audit_json
 
 
 MAX_REQUEST_BYTES = 280_000
@@ -319,6 +348,7 @@ def producer_identity(
     selected_bundle_sha256: str,
     plan_fingerprint: str,
     model_producer: dict[str, object],
+    stage: str | None = None,
 ) -> dict[str, object]:
     """Bind each private chapter attempt to exact producer/runtime material."""
     identifiers = (
@@ -348,9 +378,9 @@ def producer_identity(
         "model": scripting.SCRIPT_MODEL,
         "revision": scripting.SCRIPT_REVISION,
         "tokenizer_sha256": constrained.PINNED_TOKENIZER_SHA256,
-        "chat_template_contract": _template_contract(),
+        "chat_template_contract": _template_contract(stage),
         "generation_settings": scripting.QWEN_GENERATION_SETTINGS,
-        "thinking_enabled": _thinking_enabled(),
+        "thinking_enabled": _thinking_enabled(stage),
         "combined_context_limit": model_profile.active().safe_context_tokens,
         "stage_schemas": [ARGUMENT_SCHEMA, AUDIT_SCHEMA, BRIEF_SCHEMA],
     }
@@ -422,7 +452,7 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
         f"This request is for the {stage} step. "
         "No conclusions are approved without human review."
     )
-    constrained_audit = stage == "audit" and model_profile.active().constrain_audit_json
+    constrained_audit = stage == "audit" and audit_is_constrained()
     if constrained_audit:
         shape = (
             "Reply with one JSON object in this key order: audit_id, core_ids, decisions, "
@@ -917,9 +947,10 @@ def request(
         "seed": seed,
         "max_new_tokens": output_tokens,
         "messages": messages,
+        "thinking": model_profile.active().thinking_for(stage),
         **({"verified_input_encoding": encoding} if encoding is not None else {}),
     }
-    if stage == "audit" and model_profile.active().constrain_audit_json:
+    if stage == "audit" and audit_is_constrained():
         window = payload.get("window")
         if not isinstance(window, dict):
             raise HybridStop("hybrid audit schema requires a window")
@@ -929,7 +960,7 @@ def request(
             "contract": f"hybrid-{stage}-v1",
             "request": result,
             "tokenizer_sha256": constrained.PINNED_TOKENIZER_SHA256,
-            "template": _template_contract(),
+            "template": _template_contract(stage),
             "safe_context": model_profile.active().safe_context_tokens,
             "producer_identity": producer_identity,
             "generation_settings": scripting.QWEN_GENERATION_SETTINGS,
@@ -1558,11 +1589,11 @@ def validate_audit(
         ):
             raise HybridStop("hybrid audit source decision missing or duplicated")
         seen.add(sid)
-        if _text(item["reason"], 800) == REASON_PLACEHOLDER:
+        if _text(item["reason"], MAX_AUDIT_REASON_CHARS) == REASON_PLACEHOLDER:
             raise HybridStop("hybrid audit reason is the unfilled template text")
         if source[sid]["kind"] != "CANONICAL_WORK_UNIT" and item["decision"] != "omit":
             raise HybridStop("hybrid unresolved original gap cannot be retained")
-        evidence = _list(item["evidence"], 12)
+        evidence = _list(item["evidence"], MAX_AUDIT_DECISION_LINKS)
         if constrained_json:
             if source[sid]["kind"] != "CANONICAL_WORK_UNIT":
                 if evidence or item["reason"] != GAP_REASON:
@@ -1594,14 +1625,14 @@ def validate_audit(
         and all(row["decision"] == "omit" for row in decisions)
     ):
         raise HybridStop(_ALL_TEXT_OMITTED)
-    disagreements = _list(data["disagreements"], 0 if constrained_json else 24)
+    disagreements = _list(data["disagreements"], 0 if constrained_json else MAX_AUDIT_DISAGREEMENTS)
     for index, value in enumerate(disagreements, 1):
         item = _object(value, {"id", "issue", "proposed_change", "evidence"})
         if item["id"] != f"{window['audit_id']}-d{index:02d}":
             raise HybridStop("hybrid disagreement identity changed")
-        _text(item["issue"], 800)
-        _text(item["proposed_change"], 1000)
-        if not _list(item["evidence"], 12):
+        _text(item["issue"], MAX_AUDIT_ISSUE_CHARS)
+        _text(item["proposed_change"], MAX_AUDIT_CHANGE_CHARS)
+        if not _list(item["evidence"], MAX_AUDIT_DECISION_LINKS):
             raise HybridStop("hybrid disagreement has no source support")
         check_links(item["evidence"])
         item["evidence"][:] = _canonical_spans(

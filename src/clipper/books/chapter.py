@@ -64,6 +64,18 @@ class ChapterReviewPending(ChapterStop):
     """Missing, invalid, or insufficient human attestation; review stays open."""
 
 
+# A local audit window answers with a short fixed-shape decision list: eight rows with a
+# reason and a few source links, measured at about 600 tokens on this chapter. The window
+# budget is capped here so context arithmetic can never turn into a generation allowance,
+# and so the cap applies whatever the configuration asks for above it.
+AUDIT_OUTPUT_TOKENS = 2048
+
+
+def cap_audit_budget(plan: ChapterPlan) -> ChapterPlan:
+    """Cap one audit window's output budget, whatever the configuration asks for above it."""
+    return replace(plan, max_new_tokens=min(plan.max_new_tokens, AUDIT_OUTPUT_TOKENS))
+
+
 @dataclass(frozen=True)
 class ChapterPlan:
     brief_cpu: bool = False
@@ -2688,6 +2700,13 @@ def evaluate_hybrid_chapter(*args: Any, **kwargs: Any) -> dict[str, object]:
         return _evaluate_hybrid_chapter(*args, **kwargs)
 
 
+def _recovery_snapshot(root: Path, label: str) -> None:
+    """Write finished work to the volume as it completes; never affects the phase outcome."""
+    from . import private_phase
+
+    private_phase.recovery_snapshot(root, label)
+
+
 def _evaluate_hybrid_chapter(
     runner: BookOrchestrator,
     selected_scope_path: Path,
@@ -2962,7 +2981,7 @@ def _evaluate_hybrid_chapter(
         return summary
 
     ledger_entries = chapter_hybrid.validate_ledger(ledger)
-    if model_profile.active().constrain_audit_json:
+    if chapter_hybrid.audit_is_constrained():
         chapter_hybrid.preflight_narratable_source(ledger_entries)
 
     # A test callback never replaces pinned tokenizer proof for the actual CPU producer.
@@ -3037,30 +3056,39 @@ def _evaluate_hybrid_chapter(
             "argument_batch": "argument",
         }.get(request_stage, request_stage)
         effective = stage_plan(config_name)
-        stage_producer = producer
+        if config_name == "audits":
+            effective = cap_audit_budget(effective)
+        stage_thinking = chapter_hybrid.thinking_for(request_stage)
+        stage_producer = {
+            **producer,
+            "thinking_enabled": stage_thinking,
+            "chat_template_contract": chapter_hybrid.template_contract(request_stage),
+        }
         local_limits: dict[str, object] | None = None
         if configured is not None:
             local_limits = pipeline_plan.canonical_semantic(
                 configured["stages"][config_name]["semantic"]
             )
             stage_producer = {
-                **producer,
+                **stage_producer,
                 "configured_stage_lineage": configured_lineage[config_name],
                 "configured_stage_contract": "CONFIGURED_HYBRID_STAGE_V1",
             }
             replay_only = replay_only or config_name in configured_replay
         try:
-            prepared, request_key, _count = chapter_hybrid.request(
-                request_stage,
-                payload,
-                output_tokens=effective.max_new_tokens,
-                token_count=tokens,
-                producer_identity=stage_producer,
-                auto_output=(
-                    local_limits is not None
-                    and local_limits.get("max_new_tokens") == pipeline_plan.AUTO_OUTPUT
-                ),
-            )
+            with scripting.request_thinking_scope(stage_thinking):
+                prepared, request_key, _count = chapter_hybrid.request(
+                    request_stage,
+                    payload,
+                    output_tokens=effective.max_new_tokens,
+                    token_count=tokens,
+                    producer_identity=stage_producer,
+                    auto_output=(
+                        config_name != "audits"
+                        and local_limits is not None
+                        and local_limits.get("max_new_tokens") == pipeline_plan.AUTO_OUTPUT
+                    ),
+                )
         except chapter_hybrid.HybridStop as error:
             raise ChapterStop("hybrid pinned-token request preflight refused") from error
         # The resolved request budget is the stage budget: receipts and replay check against it.
@@ -3068,7 +3096,8 @@ def _evaluate_hybrid_chapter(
         # resolves its own output budget against its own (larger) prompt.
         output_ceiling = effective.max_new_tokens
         auto_policy = (
-            local_limits is not None
+            config_name != "audits"
+            and local_limits is not None
             and local_limits.get("max_new_tokens") == pipeline_plan.AUTO_OUTPUT
         )
         effective = replace(effective, max_new_tokens=cast(int, prepared["max_new_tokens"]))
@@ -3241,16 +3270,19 @@ def _evaluate_hybrid_chapter(
     )
     if any(origin != argument_origin for origin in batch_origins):
         raise ChapterStop("argument batch provenance differs from argument")
+    _recovery_snapshot(root, "argument")
     audits: list[dict[str, Any]] = []
     audit_keys: list[str] = []
     audit_attempts = 0
+    audit_constrained = chapter_hybrid.audit_is_constrained()
+    # The audit-only constraint does not change how reconcile is prompted or validated.
     constrain_audit_json = model_profile.active().constrain_audit_json
     windows = chapter_hybrid.audit_windows(ledger)
     for window in windows:
 
         def validate_local(raw: object, scoped: dict[str, object] = window) -> dict[str, Any]:
             return chapter_hybrid.validate_audit(
-                raw, ledger, scoped, constrained_json=constrain_audit_json
+                raw, ledger, scoped, constrained_json=audit_constrained
             )
 
         audit, identity, origin, attempts = stage(
@@ -3261,7 +3293,7 @@ def _evaluate_hybrid_chapter(
                 "ledger_sha256": ledger["ledger_sha256"],
                 "initial_hypothesis": argument,
                 "window": window,
-                **({"last_audit_id": windows[-1]["audit_id"]} if constrain_audit_json else {}),
+                **({"last_audit_id": windows[-1]["audit_id"]} if audit_constrained else {}),
                 "response_contract": {
                     "audit_id": window["audit_id"],
                     "core_ids": window["core_ids"],
@@ -3282,6 +3314,7 @@ def _evaluate_hybrid_chapter(
         )
         audits.append(audit)
         audit_keys.append(identity)
+        _recovery_snapshot(root, f"audit-{len(audits):02d}")
         audit_attempts += attempts
         if origin != argument_origin:
             raise ChapterStop("hybrid argument/audit producer provenance changed")

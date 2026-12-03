@@ -393,6 +393,38 @@ def partial_checkpoint(root: Path) -> tuple[bytes | None, int, bool]:
     return None, omitted, truncated
 
 
+RECOVERY_DIR_ENV = "CLIPPER_RECOVERY_DIR"
+_RECOVERY_LABEL = re.compile(r"[a-z0-9][a-z0-9-]{0,40}\Z")
+
+
+def recovery_snapshot(root: Path, label: str) -> None:
+    """Write the finished work so far to the volume, so a container death keeps it.
+
+    This is a recovery artifact, not a resume path: it is the same bounded partial archive
+    the failure envelope carries, written while the phase is still running. It never raises,
+    because a recovery write must not be able to end a phase that is otherwise healthy.
+    """
+    directory = os.environ.get(RECOVERY_DIR_ENV, "")
+    if not directory or _RECOVERY_LABEL.fullmatch(label) is None:
+        return
+    try:
+        target = Path(directory)
+        target.mkdir(parents=True, exist_ok=True, mode=0o700)
+        output, _omitted, _truncated = partial_checkpoint(root)
+        if output is None:
+            return
+        temporary = target / f".{label}.tmp"
+        temporary.write_bytes(output)
+        temporary.chmod(0o600)
+        temporary.replace(target / f"{label}.bin")
+        latest = target / ".latest.tmp"
+        latest.write_bytes(output)
+        latest.chmod(0o600)
+        latest.replace(target / "latest.bin")
+    except Exception:
+        return
+
+
 def failed_phase(
     root: Path, run: dict[str, Any], result: dict[str, object]
 ) -> tuple[dict[str, object], bytes | None]:
