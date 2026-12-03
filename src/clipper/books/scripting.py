@@ -12,6 +12,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
@@ -1054,6 +1055,12 @@ def _local_chapter_completion(request: dict[str, object]) -> PinnedQwenRawReceip
             ),
         )
     inputs = _to_model_device(inputs, model)
+    thinking = model_profile.active().template_kwargs.get("enable_thinking") is True
+    if thinking:
+        progress = _progress_criteria(torch, int(inputs["input_ids"].shape[-1]))
+        if progress is not None:
+            kwargs["stopping_criteria"] = progress
+    started = time.monotonic()
     with torch.inference_mode():
         output = model.generate(
             **inputs,
@@ -1063,7 +1070,11 @@ def _local_chapter_completion(request: dict[str, object]) -> PinnedQwenRawReceip
             **kwargs,
         )
     ids = output[0][inputs["input_ids"].shape[-1] :]
-    thinking = model_profile.active().template_kwargs.get("enable_thinking") is True
+    if thinking:
+        print(
+            f"GEN_DONE new_tokens={len(ids)} seconds={time.monotonic() - started:.0f}",
+            flush=True,
+        )
     reasoning_tokens = 0
     reply_ids = ids
     if thinking:
@@ -1092,6 +1103,37 @@ def _local_chapter_completion(request: dict[str, object]) -> PinnedQwenRawReceip
         terminal_token_id=int(ids[-1]),
         eos_decision="EOS_VERIFIED",
     )
+
+
+def _progress_criteria(torch: Any, prompt_tokens: int, every: int = 256) -> Any | None:
+    """Return a stopping criterion that never stops and prints counts only (no text).
+
+    Used on thinking runs so a long generation shows tokens and tokens per second in the
+    container log. Returns None when transformers is unavailable; progress is never required.
+    """
+    try:
+        base = importlib.import_module("transformers").StoppingCriteria
+    except (ImportError, AttributeError):
+        return None
+
+    class _Progress(base):  # type: ignore[misc,valid-type]
+        def __init__(self) -> None:
+            self.t0 = time.monotonic()
+            self.last = 0
+            print(f"GEN_START prompt_tokens={prompt_tokens}", flush=True)
+
+        def __call__(self, input_ids: Any, scores: Any, **_: Any) -> Any:
+            new = int(input_ids.shape[-1]) - prompt_tokens
+            if new - self.last >= every:
+                self.last = new
+                secs = max(time.monotonic() - self.t0, 1e-9)
+                print(
+                    f"GEN_PROGRESS new_tokens={new} seconds={secs:.0f} tok_s={new / secs:.2f}",
+                    flush=True,
+                )
+            return torch.zeros(input_ids.shape[0], dtype=torch.bool, device=input_ids.device)
+
+    return _Progress()
 
 
 THINK_CLOSE = "</think>"

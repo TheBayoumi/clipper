@@ -1,6 +1,10 @@
 """Shadow-experiment profile: two-GPU FP8 placement facts and unchanged existing profiles."""
 
-from clipper.books import model_profile, private_phase
+from typing import Any
+
+import pytest
+
+from clipper.books import model_profile, private_phase, scripting
 
 SHADOW = "qwen3.6-35b-a3b-fp8-constrained-audit"
 
@@ -74,3 +78,40 @@ def test_hybrid_receipts_follow_the_profile_thinking_switch() -> None:
     with model_profile.use(model_profile.get("qwen3.6-35b-a3b-fp8-thinking-constrained-audit")):
         assert chapter_hybrid._thinking_enabled() is True
         assert chapter_hybrid._template_contract() == chapter_hybrid.CHAT_TEMPLATE_CONTRACT_THINKING
+
+
+def test_progress_criteria_prints_counts_only(monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    import importlib
+    import types
+
+    class _Base:
+        pass
+
+    fake = types.SimpleNamespace(StoppingCriteria=_Base)
+    real = importlib.import_module
+    monkeypatch.setattr(
+        scripting.importlib,
+        "import_module",
+        lambda name: fake if name == "transformers" else real(name),
+    )
+
+    class _Torch:
+        bool = "bool"
+
+        @staticmethod
+        def zeros(n: int, dtype: object, device: object) -> tuple[int, object]:
+            return (n, dtype)
+
+    class _Ids:
+        def __init__(self, n: int) -> None:
+            self.shape = (1, n)
+            self.device = "cpu"
+
+    crit = scripting._progress_criteria(_Torch, 10, every=5)
+    assert crit is not None
+    assert crit(_Ids(12), None) == (1, "bool")
+    assert crit(_Ids(16), None) == (1, "bool")
+    out = capsys.readouterr().out
+    assert "GEN_START prompt_tokens=10" in out
+    assert "GEN_PROGRESS new_tokens=6" in out
+    assert out.count("GEN_PROGRESS") == 1
