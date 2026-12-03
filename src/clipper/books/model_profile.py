@@ -292,6 +292,18 @@ QWEN3_6_35B_A3B_FP8_PROBE = dataclasses.replace(
     QWEN3_6_35B_A3B_FP8, name="qwen3.6-35b-a3b-fp8-probe-constrained-audit"
 )
 
+# Shadow experiment only: same checkpoint with the chat template's thinking mode ON. Sampling is
+# the model card's thinking setting (temperature 1.0, top_p 0.95, top_k 20; presence_penalty is not
+# implemented by generate()). The audit JSON constraint is off because it would force the first
+# generated token to be JSON and suppress the reasoning block; replies are still schema-validated.
+QWEN3_6_35B_A3B_FP8_THINKING = dataclasses.replace(
+    QWEN3_6_35B_A3B_FP8,
+    name="qwen3.6-35b-a3b-fp8-thinking-constrained-audit",
+    chat_template_kwargs={"enable_thinking": True},
+    generation_settings={"do_sample": True, "temperature": 1.0, "top_p": 0.95, "top_k": 20},
+    constrain_audit_json=False,
+)
+
 DEFAULT_PROFILE = QWEN3_1_7B.name
 _PROFILES: dict[str, ModelProfile] = {
     QWEN3_1_7B.name: QWEN3_1_7B,
@@ -299,6 +311,7 @@ _PROFILES: dict[str, ModelProfile] = {
     QWEN3_5_4B_CONSTRAINED.name: QWEN3_5_4B_CONSTRAINED,
     QWEN3_6_35B_A3B_FP8.name: QWEN3_6_35B_A3B_FP8,
     QWEN3_6_35B_A3B_FP8_PROBE.name: QWEN3_6_35B_A3B_FP8_PROBE,
+    QWEN3_6_35B_A3B_FP8_THINKING.name: QWEN3_6_35B_A3B_FP8_THINKING,
 }
 _active: ContextVar[ModelProfile] = ContextVar("clipper_active_model_profile", default=QWEN3_1_7B)
 

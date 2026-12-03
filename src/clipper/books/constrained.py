@@ -348,7 +348,10 @@ def check_prompt_context(request: dict[str, object], tokenizer: Any, context_lim
             raise ConstraintError("invalid pinned model context limit")
         tokens = model_profile.template_token_ids(
             tokenizer.apply_chat_template(
-                messages, tokenize=True, add_generation_prompt=True, enable_thinking=False
+                messages,
+                tokenize=True,
+                add_generation_prompt=True,
+                **model_profile.active().template_kwargs,
             )
         )
         if not isinstance(tokens, list) or any(type(token) is not int for token in tokens):

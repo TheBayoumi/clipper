@@ -84,6 +84,18 @@ BEAT_ROLES = {
 }
 MAX_AUDIT_RAW_BYTES = 100_000
 CHAT_TEMPLATE_CONTRACT = "pinned-qwen-chat-enable-thinking-false-v1"
+CHAT_TEMPLATE_CONTRACT_THINKING = "pinned-qwen-chat-enable-thinking-true-v1"
+
+
+def _thinking_enabled() -> bool:
+    """Whether the active profile renders the chat template with thinking on."""
+    return model_profile.active().template_kwargs.get("enable_thinking") is True
+
+
+def _template_contract() -> str:
+    return CHAT_TEMPLATE_CONTRACT_THINKING if _thinking_enabled() else CHAT_TEMPLATE_CONTRACT
+
+
 MAX_REQUEST_BYTES = 280_000
 SPAN_ROLES = frozenset({"ASSERTION", "AUTHOR_EXAMPLE", "COUNTEREXAMPLE", "QUALIFICATION"})
 DECISIONS = frozenset({"keep", "compress", "omit"})
@@ -336,9 +348,9 @@ def producer_identity(
         "model": scripting.SCRIPT_MODEL,
         "revision": scripting.SCRIPT_REVISION,
         "tokenizer_sha256": constrained.PINNED_TOKENIZER_SHA256,
-        "chat_template_contract": CHAT_TEMPLATE_CONTRACT,
+        "chat_template_contract": _template_contract(),
         "generation_settings": scripting.QWEN_GENERATION_SETTINGS,
-        "thinking_enabled": False,
+        "thinking_enabled": _thinking_enabled(),
         "combined_context_limit": model_profile.active().safe_context_tokens,
         "stage_schemas": [ARGUMENT_SCHEMA, AUDIT_SCHEMA, BRIEF_SCHEMA],
     }
@@ -917,7 +929,7 @@ def request(
             "contract": f"hybrid-{stage}-v1",
             "request": result,
             "tokenizer_sha256": constrained.PINNED_TOKENIZER_SHA256,
-            "template": CHAT_TEMPLATE_CONTRACT,
+            "template": _template_contract(),
             "safe_context": model_profile.active().safe_context_tokens,
             "producer_identity": producer_identity,
             "generation_settings": scripting.QWEN_GENERATION_SETTINGS,

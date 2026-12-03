@@ -1054,6 +1054,10 @@ def _local_chapter_completion(request: dict[str, object]) -> PinnedQwenRawReceip
         )
     ids = output[0][inputs["input_ids"].shape[-1] :]
     raw: str = tokenizer.decode(ids, skip_special_tokens=True)
+    thinking = model_profile.active().template_kwargs.get("enable_thinking") is True
+    if thinking:
+        # The reasoning block is dropped here, inside the container, and never stored.
+        raw = _strip_thinking(raw)
     configured = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
     if configured is None:
         configured = tokenizer.eos_token_id
@@ -1071,6 +1075,17 @@ def _local_chapter_completion(request: dict[str, object]) -> PinnedQwenRawReceip
         terminal_token_id=int(ids[-1]),
         eos_decision="EOS_VERIFIED",
     )
+
+
+THINK_CLOSE = "</think>"
+
+
+def _strip_thinking(raw: str) -> str:
+    """Return the reply after the final reasoning block, or "" when it never closed."""
+    _head, sep, tail = raw.rpartition(THINK_CLOSE)
+    if not sep:
+        return ""
+    return tail.lstrip()
 
 
 # Pin the actual implementation's identity; an injected callable must never
