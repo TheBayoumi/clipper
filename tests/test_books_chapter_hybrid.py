@@ -4546,6 +4546,134 @@ def test_retry_feedback_is_bounded_sanitized_and_renders_into_a_distinct_request
     assert hybrid.retry_feedback(bad) is None
 
 
+def test_wrong_key_retry_feedback_names_keys_and_keeps_the_rejection_digest() -> None:
+    ledger = _ledger()
+    good = _argument(ledger)
+    wrong = {("hypo" if key == "hypothesis" else key): value for key, value in good.items()}
+    with pytest.raises(hybrid.HybridStop) as caught:
+        hybrid.validate_argument(wrong, ledger)
+    # The message (and so the recorded rejection digest) is unchanged.
+    assert str(caught.value) == "hybrid response has unexpected fields"
+    feedback = hybrid.retry_feedback(caught.value)
+    assert feedback == {
+        "reason": "STRUCTURE_INVALID",
+        "message": "hybrid response has unexpected fields",
+        "misspelled_allowed_keys": ["hypothesis"],
+        "unexpected_key_count": 1,
+        "missing_keys": ["hypothesis"],
+        "allowed_keys": ["hypothesis", "questions", "source_links"],
+    }
+    payload = {"response_contract": {"hypothesis": "<h>"}, "original_source": [{"id": "s0001"}]}
+    shown = hybrid._messages("argument", {**payload, "retry_feedback": feedback})[1]["content"]
+    assert '"misspelled_allowed_keys":["hypothesis"]' in shown.replace(" ", "")
+    assert "hypo" not in shown.replace("hypothesis", "")
+    # A model key that is not a short plain label is counted but never forwarded.
+    odd = {**good, "free text with spaces and a long tail " * 3: 1}
+    with pytest.raises(hybrid.HybridStop) as caught:
+        hybrid.validate_argument(odd, ledger)
+    odd_feedback = hybrid.retry_feedback(caught.value)
+    assert odd_feedback is not None
+    assert odd_feedback["misspelled_allowed_keys"] == []
+    assert odd_feedback["unexpected_key_count"] == 1
+    assert "free text" not in json.dumps(odd_feedback)
+    # A non-object reply has no key detail: the old fixed message is the whole feedback.
+    with pytest.raises(hybrid.HybridStop) as caught:
+        hybrid.validate_argument([1], ledger)
+    assert hybrid.retry_feedback(caught.value) == {
+        "reason": "STRUCTURE_INVALID",
+        "message": "hybrid response has unexpected fields",
+    }
+
+
+def test_wrong_key_feedback_does_not_collide_with_codes_or_crowd_out_labels() -> None:
+    ledger = _ledger()
+    good = _argument(ledger)
+    crowded = {
+        **good,
+        **{f" pad{index}": 1 for index in range(9)},
+        "TOO_MANY_LINKS": 1,
+        "DEGENERATE_LINKS": 1,
+        "hypo": 1,
+    }
+    with pytest.raises(hybrid.HybridStop) as caught:
+        hybrid.validate_argument(crowded, ledger)
+    feedback = hybrid.retry_feedback(caught.value)
+    assert feedback is not None
+    # No model key is forwarded; only the code-authored allowed key it resembles.
+    assert feedback["misspelled_allowed_keys"] == ["hypothesis"]
+    assert 'hypo"' not in json.dumps(feedback) and "TOO_MANY_LINKS" not in json.dumps(feedback)
+    assert feedback["unexpected_key_count"] == 12
+    payload = {"response_contract": {"hypothesis": "<h>"}, "original_source": [{"id": "s0001"}]}
+    shown = hybrid._messages("argument", {**payload, "retry_feedback": feedback})[1]["content"]
+    assert "means you wrote more than" not in shown
+    assert "too concentrated" not in shown
+    # Real validator codes still select their guidance.
+    real = {
+        "reason": "INVALID_CITATIONS",
+        "invalid_links": [
+            {"where": "source_links", "index": 0, "id": None, "code": "TOO_MANY_LINKS"}
+        ],
+    }
+    assert (
+        "means you wrote more than"
+        in hybrid._messages("argument", {**payload, "retry_feedback": real})[1]["content"]
+    )
+    legacy = hybrid.legacy_retry_feedback(feedback)
+    assert legacy == {
+        "reason": "STRUCTURE_INVALID",
+        "message": "hybrid response has unexpected fields",
+    }
+
+
+def test_key_feedback_is_top_level_only_and_never_names_unrelated_keys() -> None:
+    with pytest.raises(hybrid.HybridStop) as caught:
+        hybrid._object({"id": "x", "bogus": 1}, {"id", "role"})
+    assert caught.value.key_detail is None
+    assert hybrid.retry_feedback(caught.value) == {
+        "reason": "STRUCTURE_INVALID",
+        "message": "hybrid response has unexpected fields",
+    }
+    with pytest.raises(hybrid.HybridStop) as caught:
+        hybrid._object({"SyntheticPrivateIdentifier": 1}, {"points"}, report_keys=True)
+    feedback = hybrid.retry_feedback(caught.value)
+    assert feedback is not None
+    assert feedback["misspelled_allowed_keys"] == [] and feedback["unexpected_key_count"] == 1
+    assert "SyntheticPrivateIdentifier" not in json.dumps(feedback)
+    # A key that merely starts with an allowed name cannot smuggle its suffix into the prompt.
+    with pytest.raises(hybrid.HybridStop) as caught:
+        hybrid._object({"pointsSyntheticSuffix": 1}, {"points"}, report_keys=True)
+    carried = json.dumps(hybrid.retry_feedback(caught.value))
+    assert "SyntheticSuffix" not in carried and '"misspelled_allowed_keys": ["points"]' in carried
+    # Both top-level stage validators opt in.
+    ledger = _ledger()
+    for name, call in (
+        ("argument", lambda: hybrid.validate_argument({"hypo": 1}, ledger)),
+        ("batch", lambda: hybrid.validate_argument_batch({"pointz": 1}, ledger, ["s0001"])),
+    ):
+        with pytest.raises(hybrid.HybridStop) as caught:
+            call()
+        assert caught.value.key_detail is not None, name
+
+
+def test_key_suggestion_ignores_empty_and_unfit_keys_and_survives_crowding() -> None:
+    with pytest.raises(hybrid.HybridStop) as caught:
+        hybrid._object({"": 0}, {"points", "source_links"}, report_keys=True)
+    empty = hybrid.retry_feedback(caught.value)
+    assert empty is not None and empty["misspelled_allowed_keys"] == []
+    crowded = (
+        {f" pad{index}": 1 for index in range(40)}
+        | {f"q{index}": 1 for index in range(40)}
+        | {f"unrelated{index}": 1 for index in range(60)}
+        | {"pointz": 1}
+    )
+    with pytest.raises(hybrid.HybridStop) as caught:
+        hybrid._object(crowded, {"points", "source_links"}, report_keys=True)
+    feedback = hybrid.retry_feedback(caught.value)
+    assert feedback is not None
+    assert feedback["misspelled_allowed_keys"] == ["points"]
+    assert feedback["unexpected_key_count"] == 141
+
+
 def test_final_beat_citation_errors_carry_actionable_diagnostics() -> None:
     ledger = _ledger()
     audits = _audit_outputs(ledger)

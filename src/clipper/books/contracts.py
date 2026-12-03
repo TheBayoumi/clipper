@@ -11,7 +11,13 @@ from clipper.stage_contracts import (
     structural_contract_fingerprint,
 )
 
-SourceKind = Literal["owner_file", "public_domain", "archive_candidate", "unresolved"]
+SourceKind = Literal[
+    "owner_file",
+    "public_domain",
+    "archive_candidate",
+    "private_user_supplied",
+    "unresolved",
+]
 
 
 @dataclass(frozen=True, slots=True)
