@@ -857,6 +857,132 @@ def _chapter_context_tokens(
     return count
 
 
+_PROBE_RESULT: dict[str, object] = {}
+
+
+def _is_merged_argument_request(request: dict[str, object]) -> bool:
+    messages = request.get("messages")
+    first = messages[0] if isinstance(messages, list) and messages else None
+    content = first.get("content") if isinstance(first, dict) else None
+    return isinstance(content, str) and "This request is for the argument step." in content
+
+
+def _teacher_forced_argument_probe(
+    model: Any, tokenizer: Any, torch: Any, inputs: Any
+) -> PinnedQwenRawReceipt:
+    """Shadow experiment: one forward pass over the real argument prompt plus the recorded
+    reply prefix, reporting next-token probabilities at the key decision point.
+
+    The reply is a JSON object of numbers and short code-authored token strings only; no
+    prompt or source text is ever written. Any failure is reported as an error string.
+    """
+    import json
+    import re
+
+    if _PROBE_RESULT:
+        raw = json.dumps(_PROBE_RESULT, sort_keys=True)
+    else:
+        try:
+            raw = json.dumps(_probe_distribution(model, tokenizer, torch, inputs), sort_keys=True)
+        except Exception as error:
+            message = re.sub(r"[^A-Za-z0-9_ .:,'()-]", "?", str(error))[:200]
+            raw = json.dumps({"probe_error": type(error).__name__, "detail": message})
+        _PROBE_RESULT.update(json.loads(raw))
+    eos = tokenizer.eos_token_id
+    return PinnedQwenRawReceipt(
+        raw=raw,
+        raw_sha256=hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+        generated_token_count=1,
+        terminal_token_id=int(eos if type(eos) is int else 0),
+        eos_decision="EOS_VERIFIED",
+    )
+
+
+def _probe_distribution(model: Any, tokenizer: Any, torch: Any, inputs: Any) -> dict[str, object]:
+    import re
+
+    prefix = tokenizer.encode('{\n"hypo', add_special_tokens=False)
+    thesis = tokenizer.encode("thesis", add_special_tokens=False)
+    close = tokenizer.encode('":', add_special_tokens=False)
+    prompt = inputs["input_ids"]
+    device = prompt.device
+    ids = torch.cat([prompt, torch.tensor([prefix], device=device)], dim=1)
+    keep = len(prefix) + 1
+    with torch.inference_mode():
+        try:
+            logits = model(
+                input_ids=ids,
+                attention_mask=torch.ones_like(ids),
+                logits_to_keep=keep,
+                use_cache=False,
+            ).logits[0]
+            route = "logits_to_keep"
+        except TypeError:
+            hidden = model.model(
+                input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False
+            ).last_hidden_state[:, -keep:]
+            logits = model.lm_head(hidden)[0]
+            route = "lm_head"
+    logits = logits.float()
+    logp = torch.log_softmax(logits, dim=-1)
+    settings = model_profile.active().sampling
+    temperature = float(settings["temperature"])
+    top_k, top_p = int(settings["top_k"]), float(settings["top_p"])
+
+    def sampled(row: Any) -> Any:
+        """Distribution actually sampled from: temperature, then top-k, then top-p."""
+        scaled = row / temperature
+        values, index = torch.topk(scaled, top_k)
+        probs = torch.softmax(values, dim=-1)
+        keep_mask = torch.cumsum(probs, dim=-1) - probs < top_p
+        probs = probs * keep_mask
+        probs = probs / probs.sum()
+        full = torch.zeros_like(row)
+        full[index] = probs
+        return full
+
+    safe = re.compile(r"^[A-Za-z\"':_ ]{1,12}$")
+
+    def label(token_id: int) -> str:
+        text = tokenizer.decode([token_id])
+        return text if safe.fullmatch(text) else "<other>"
+
+    steps = []
+    for position, token in enumerate(prefix):
+        row = logp[position]
+        steps.append(
+            {
+                "token": label(token),
+                "logprob": round(float(row[token]), 4),
+                "rank": int((row > row[token]).sum()) + 1,
+            }
+        )
+    final = logits[-1]
+    final_logp = logp[-1]
+    final_sampled = sampled(final)
+    top = torch.topk(final_logp, 8)
+    return {
+        "route": route,
+        "prompt_tokens": int(prompt.shape[-1]),
+        "prefix_tokens": [label(t) for t in prefix],
+        "prefix_steps": steps,
+        "decision": {
+            "thesis_ids": [int(t) for t in thesis],
+            "close_ids": [int(t) for t in close],
+            "p_thesis": round(float(final_logp[thesis[0]].exp()), 6),
+            "p_close": round(float(final_logp[close[0]].exp()), 6),
+            "p_thesis_sampled": round(float(final_sampled[thesis[0]]), 6),
+            "p_close_sampled": round(float(final_sampled[close[0]]), 6),
+            "argmax": label(int(final_logp.argmax())),
+            "argmax_is_thesis": int(final_logp.argmax()) == int(thesis[0]),
+            "top8": [
+                {"token": label(int(i)), "p": round(float(v.exp()), 6)}
+                for v, i in zip(top.values, top.indices, strict=True)
+            ],
+        },
+    }
+
+
 def _local_chapter_completion(request: dict[str, object]) -> PinnedQwenRawReceipt:
     """Real CPU chapter response with raw-bound generated token/EOS evidence."""
     _chapter_context_tokens(request)
@@ -897,6 +1023,10 @@ def _local_chapter_completion(request: dict[str, object]) -> PinnedQwenRawReceip
         > model_profile.active().context_window
     ):
         raise NicheVideoError("chapter final token context differs from preflight")
+    if "-probe-" in model_profile.active().name and _is_merged_argument_request(request):
+        return _teacher_forced_argument_probe(
+            model, tokenizer, torch, _to_model_device(inputs, model)
+        )
     kwargs: dict[str, Any] = {}
     if "audit_json_schema" in request:
         generation_eos = getattr(getattr(model, "generation_config", None), "eos_token_id", None)

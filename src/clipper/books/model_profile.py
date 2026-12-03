@@ -286,12 +286,19 @@ QWEN3_6_35B_A3B_FP8 = dataclasses.replace(
     gpu_count=2,
 )
 
+# Shadow experiment only: same checkpoint and settings; the name switches on a one-pass
+# teacher-forced probe of the merged argument stage (reads token probabilities, writes no text).
+QWEN3_6_35B_A3B_FP8_PROBE = dataclasses.replace(
+    QWEN3_6_35B_A3B_FP8, name="qwen3.6-35b-a3b-fp8-probe-constrained-audit"
+)
+
 DEFAULT_PROFILE = QWEN3_1_7B.name
 _PROFILES: dict[str, ModelProfile] = {
     QWEN3_1_7B.name: QWEN3_1_7B,
     QWEN3_5_4B.name: QWEN3_5_4B,
     QWEN3_5_4B_CONSTRAINED.name: QWEN3_5_4B_CONSTRAINED,
     QWEN3_6_35B_A3B_FP8.name: QWEN3_6_35B_A3B_FP8,
+    QWEN3_6_35B_A3B_FP8_PROBE.name: QWEN3_6_35B_A3B_FP8_PROBE,
 }
 _active: ContextVar[ModelProfile] = ContextVar("clipper_active_model_profile", default=QWEN3_1_7B)
 
