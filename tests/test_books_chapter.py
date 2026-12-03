@@ -2445,6 +2445,42 @@ def test_rejected_attempt_with_diagnostics_gets_a_distinct_bounded_feedback_requ
     assert again[3] == 0 and len(seen) == 2
 
 
+def test_pre_change_wrong_key_retry_receipt_still_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def validator(raw: object) -> dict:
+        chapter_hybrid._object(raw, {"hypothesis"}, report_keys=True)
+        return raw  # type: ignore[return-value]
+
+    seen: list[dict[str, object]] = []
+
+    def provider(request: dict[str, object]) -> str:
+        seen.append(request)
+        return '{"hypo": 1}' if len(seen) == 1 else '{"hypothesis": 1}'
+
+    def builder(feedback: dict[str, object]) -> tuple[dict[str, object], str]:
+        digest = hashlib.sha256(evaluation._json_bytes(feedback)).hexdigest()
+        return {**seen[0], "retry_feedback": feedback}, digest
+
+    real = chapter_hybrid.retry_feedback
+
+    def legacy(error: BaseException) -> dict[str, object] | None:
+        feedback = real(error)
+        return None if feedback is None else chapter_hybrid.legacy_retry_feedback(feedback)
+
+    args = (tmp_path / "root", "brief", {"scope": "synthetic"}, _plan(max_attempts_per_stage=2))
+    with monkeypatch.context() as old_release:
+        old_release.setattr(chapter_hybrid, "retry_feedback", legacy)
+        first = chapter._stage(*args, validator, provider, retry_builder=builder)
+    assert first[3] == 2 and "missing_keys" not in json.dumps(seen[1])
+    # The current release names the keys for new retries but still verifies the old receipt.
+    with pytest.raises(chapter_hybrid.HybridStop) as caught:
+        validator({"hypo": 1})
+    assert "missing_keys" in json.dumps(real(caught.value))
+    again = chapter._stage(*args, validator, provider, retry_builder=builder)
+    assert again[3] == 0 and len(seen) == 2
+
+
 def test_winning_retry_receipt_is_bound_into_the_artifact_identity(tmp_path: Path) -> None:
     seen: list[dict[str, object]] = []
     args, provider, builder, _built, _result = _run_feedback_stage(tmp_path / "root", seen)

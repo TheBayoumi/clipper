@@ -1369,6 +1369,13 @@ def _verified_text_artifact(
                 else:
                     expected = None
                 if (
+                    expected is not None
+                    and hashlib.sha256(evaluation._json_bytes(expected)).hexdigest()
+                    != attempt_request["feedback_sha256"]
+                ):
+                    # Receipts written before key names were added to wrong-key feedback.
+                    expected = chapter_hybrid.legacy_retry_feedback(expected)
+                if (
                     expected is None
                     or hashlib.sha256(evaluation._json_bytes(expected)).hexdigest()
                     != attempt_request["feedback_sha256"]

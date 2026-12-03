@@ -6,6 +6,7 @@ must persist the immutable source ledger and bind request and producer IDs.
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import re
@@ -105,8 +106,12 @@ class HybridStop(ValueError):
         kept_links: list[dict[str, object]] | None = None,
         expected_ids: list[str] | None = None,
         ungrounded: dict[str, list[str]] | None = None,
+        key_detail: dict[str, list[str]] | None = None,
     ):
         super().__init__(message)
+        # Top-level key names for a wrong-keys rejection: unexpected (model-authored,
+        # filtered before use), missing and allowed. Never part of the message or digest.
+        self.key_detail = key_detail
         self.ungrounded = ungrounded
         self.diagnostics = diagnostics or []
         self.expected_ids = expected_ids
@@ -150,10 +155,25 @@ def digest(value: object) -> str:
     return hashlib.sha256(_canonical(value)).hexdigest()
 
 
-def _object(value: object, fields: set[str], optional: set[str] | None = None) -> dict[str, Any]:
+def _object(
+    value: object,
+    fields: set[str],
+    optional: set[str] | None = None,
+    *,
+    report_keys: bool = False,
+) -> dict[str, Any]:
+    """Check an object's keys. Only a top-level stage reply sets report_keys, so nested
+    objects never put their own key names into a retry prompt."""
     allowed = fields | (optional or set())
     if not isinstance(value, dict) or not fields <= set(value) or not set(value) <= allowed:
-        raise HybridStop("hybrid response has unexpected fields")
+        detail: dict[str, list[str]] | None = None
+        if report_keys and isinstance(value, dict):
+            detail = {
+                "unexpected": sorted(str(key) for key in set(value) - allowed),
+                "missing": sorted(fields - set(value)),
+                "allowed": sorted(allowed),
+            }
+        raise HybridStop("hybrid response has unexpected fields", key_detail=detail)
     return value
 
 
@@ -502,6 +522,13 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
         shown: object = feedback
         if kept and isinstance(feedback, dict):
             shown = {key: value for key, value in feedback.items() if key != "kept_links"}
+        # Only validator-authored codes in invalid_links select code-specific guidance.
+        links_field = feedback.get("invalid_links") if isinstance(feedback, dict) else None
+        invalid_codes = (
+            {item.get("code") for item in links_field if isinstance(item, dict)}
+            if isinstance(links_field, list)
+            else set()
+        )
         guidance += (
             "\nYour previous answer was rejected by the source check. These citations were "
             "invalid (where, index, id, code; no text is shown): "
@@ -514,12 +541,12 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
                 f"written (id and role): {_json(kept)}. Fix or replace only the invalid "
                 f"ones, and keep the total at most {MAX_ARGUMENT_LINKS}."
             )
-        if "TOO_MANY_LINKS" in _json(feedback):
+        if "TOO_MANY_LINKS" in invalid_codes:
             guidance += (
                 f" Code TOO_MANY_LINKS means you wrote more than {MAX_ARGUMENT_LINKS} "
                 f"links. Write at most {MAX_ARGUMENT_LINKS}."
             )
-        if "DEGENERATE_LINKS" in _json(feedback):
+        if "DEGENERATE_LINKS" in invalid_codes:
             guidance += (
                 f" Code DEGENERATE_LINKS means the {MIN_LINKS_FOR_DEGENERACY} or more links were "
                 f"too concentrated: more than {MAX_TOP_UNIT_SHARE:.0%} cited one unit, or more "
@@ -593,7 +620,31 @@ def retry_feedback(error: BaseException) -> dict[str, object] | None:
         message = str(error)
         if not message or len(message) > 200 or not message.isprintable():
             return None
-        return {"reason": "STRUCTURE_INVALID", "message": message}
+        structure: dict[str, object] = {"reason": "STRUCTURE_INVALID", "message": message}
+        detail = error.key_detail
+        if isinstance(detail, dict):
+            names = {
+                name: [item for item in detail.get(name, []) if isinstance(item, str)]
+                for name in ("unexpected", "missing", "allowed")
+            }
+            # No model text is forwarded: a model key only selects which code-authored
+            # allowed key it resembles; the other keys are only counted.
+            # Every key is compared (the reply size is already bounded, each comparison is on
+            # at most 64 characters), so unrelated keys cannot crowd out a near miss.
+            candidates = [item for item in names["unexpected"] if _SAFE_LABEL.fullmatch(item)]
+            resembles = sorted(
+                {
+                    allowed
+                    for allowed in names["allowed"]
+                    if any(_near_allowed_key(item, [allowed]) for item in candidates)
+                }
+            )
+            if names["unexpected"] or names["missing"]:
+                structure["misspelled_allowed_keys"] = resembles[:16]
+                structure["unexpected_key_count"] = len(names["unexpected"])
+                structure["missing_keys"] = names["missing"][:16]
+                structure["allowed_keys"] = names["allowed"][:16]
+        return structure
     links: list[dict[str, object]] = []
     for item in diagnostics[:MAX_DIAGNOSTICS]:
         if not isinstance(item, dict) or set(item) != {"where", "index", "id", "code"}:
@@ -624,6 +675,31 @@ def retry_feedback(error: BaseException) -> dict[str, object] | None:
     if kept:
         feedback["kept_links"] = kept
     return feedback
+
+
+def _near_allowed_key(key: str, allowed: list[str]) -> bool:
+    lowered = key[:64].lower()
+    if len(lowered) < 3:
+        return False
+    return any(
+        lowered.startswith(name.lower())
+        or name.lower().startswith(lowered)
+        or difflib.SequenceMatcher(None, lowered, name.lower()).ratio() >= 0.6
+        for name in allowed
+    )
+
+
+_KEY_FEEDBACK_FIELDS = (
+    "misspelled_allowed_keys",
+    "unexpected_key_count",
+    "missing_keys",
+    "allowed_keys",
+)
+
+
+def legacy_retry_feedback(feedback: dict[str, object]) -> dict[str, object]:
+    """The feedback an earlier release wrote for the same rejection (no key names)."""
+    return {key: value for key, value in feedback.items() if key not in _KEY_FEEDBACK_FIELDS}
 
 
 def _reject_unencodable_text(value: object) -> None:
@@ -1200,7 +1276,7 @@ def validate_argument_batch(
 ) -> dict[str, Any]:
     raw = unwrap_response(raw)
     reject_template_echo(raw)
-    data = _object(raw, {"points", "source_links"})
+    data = _object(raw, {"points", "source_links"}, report_keys=True)
     points = _list(data["points"], MAX_BATCH_POINTS)
     if not points:
         raise HybridStop("hybrid argument batch has no points")
@@ -1292,7 +1368,7 @@ def validate_argument(
 ) -> dict[str, Any]:
     raw = unwrap_response(raw)
     reject_template_echo(raw)
-    data = _object(raw, {"hypothesis", "questions", "source_links"})
+    data = _object(raw, {"hypothesis", "questions", "source_links"}, report_keys=True)
     _text(data["hypothesis"], 3000)
     _list(data["questions"], 24)
     for question in data["questions"]:
