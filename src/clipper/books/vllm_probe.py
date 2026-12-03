@@ -31,23 +31,21 @@ TIMED_TOKENS = 256  # same timed decode length as the transformers probe
 BREAKDOWN_TOKENS = 64  # same short decode length as the transformers breakdown
 MAX_TIMEOUT = 1800  # vLLM needs longer than the transformers probe: graph capture is slow
 DEFAULT_ACCELERATOR = "L4:2"
-WEIGHTS_DIR = "/opt/hf/Qwen3.6-35B-A3B-FP8"
+WEIGHTS_DIR = "/root/hf/Qwen3.6-35B-A3B-FP8"
 MODEL_ID = "Qwen/Qwen3.6-35B-A3B-FP8"
 REVISION = "c653bba46dfa06e9658dcc0b0dc87fe4685f14a2"
 
 
 def _image(modal: Any) -> Any:
-    """A vLLM image with the FP8 checkpoint baked in and the network closed at run time."""
-    return (
-        modal.Image.debian_slim(python_version="3.12")
-        .pip_install("vllm==0.34.0", "huggingface_hub[hf_transfer]==2.5.0")
-        .env({"HF_HOME": "/opt/hf", "HF_HUB_ENABLE_HF_TRANSFER": "1"})
-        .run_commands(
-            'python -c "from huggingface_hub import snapshot_download; '
-            f"snapshot_download('{MODEL_ID}', revision='{REVISION}', "
-            f"local_dir='{WEIGHTS_DIR}')\""
-        )
-        .env({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"})
+    """The official vLLM image, pulled rather than built.
+
+    A pip build of vLLM plus a baked 35 GB checkpoint cannot finish inside the client window
+    this environment gives a launcher, and an interrupted build takes the app with it. The
+    published image is a pull (a minute or two inside the container's startup) and the
+    checkpoint is fetched at start instead of baked.
+    """
+    return modal.Image.from_registry("vllm/vllm-openai:v0.34.0", add_python=None).env(
+        {"HF_HOME": "/root/hf"}
     )
 
 
@@ -94,6 +92,11 @@ def probe_in_container(profile_name: str, speed: bool, breakdown: bool) -> dict[
 
     torch = importlib.import_module("torch")
     vllm = importlib.import_module("vllm")
+    hub = importlib.import_module("huggingface_hub")
+
+    download_started = time.monotonic()
+    hub.snapshot_download(MODEL_ID, revision=REVISION, local_dir=WEIGHTS_DIR)
+    download_seconds = round(time.monotonic() - download_started, 2)
 
     started = time.monotonic()
     llm = vllm.LLM(
@@ -118,6 +121,7 @@ def probe_in_container(profile_name: str, speed: bool, breakdown: bool) -> dict[
         "gpu_count": torch.cuda.device_count(),
         "version_vllm": metadata.version("vllm"),
         "version_torch": metadata.version("torch"),
+        "download_seconds": download_seconds,
         "load_seconds": load_seconds,
         "speed": speed,
         "breakdown": breakdown,
@@ -135,7 +139,7 @@ def build(modal: Any, timeout_seconds: int, accelerator: str) -> tuple[Any, Any]
         cpu=(4, 4),
         memory=(32768, 32768),
         gpu=accelerator,
-        block_network=True,
+        block_network=False,
         single_use_containers=True,
         min_containers=0,
         max_containers=1,
