@@ -1112,7 +1112,9 @@ def _progress_criteria(torch: Any, prompt_tokens: int, every: int = 256) -> Any 
     container log. Returns None when transformers is unavailable; progress is never required.
     """
     try:
-        base = importlib.import_module("transformers").StoppingCriteria
+        transformers = importlib.import_module("transformers")
+        base = transformers.StoppingCriteria
+        wrap = transformers.StoppingCriteriaList
     except (ImportError, AttributeError):
         return None
 
@@ -1133,7 +1135,7 @@ def _progress_criteria(torch: Any, prompt_tokens: int, every: int = 256) -> Any 
                 )
             return torch.zeros(input_ids.shape[0], dtype=torch.bool, device=input_ids.device)
 
-    return _Progress()
+    return wrap([_Progress()])
 
 
 THINK_CLOSE = "</think>"

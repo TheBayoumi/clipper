@@ -87,7 +87,7 @@ def test_progress_criteria_prints_counts_only(monkeypatch: pytest.MonkeyPatch, c
     class _Base:
         pass
 
-    fake = types.SimpleNamespace(StoppingCriteria=_Base)
+    fake = types.SimpleNamespace(StoppingCriteria=_Base, StoppingCriteriaList=list)
     real = importlib.import_module
     monkeypatch.setattr(
         scripting.importlib,
@@ -107,8 +107,9 @@ def test_progress_criteria_prints_counts_only(monkeypatch: pytest.MonkeyPatch, c
             self.shape = (1, n)
             self.device = "cpu"
 
-    crit = scripting._progress_criteria(_Torch, 10, every=5)
-    assert crit is not None
+    wrapped = scripting._progress_criteria(_Torch, 10, every=5)
+    assert isinstance(wrapped, list) and len(wrapped) == 1
+    crit = wrapped[0]
     assert crit(_Ids(12), None) == (1, "bool")
     assert crit(_Ids(16), None) == (1, "bool")
     out = capsys.readouterr().out
