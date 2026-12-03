@@ -44,13 +44,19 @@ def _image(modal: Any) -> Any:
     published image is a pull (a minute or two inside the container's startup) and the
     checkpoint is fetched at start instead of baked.
     """
-    return modal.Image.from_registry("vllm/vllm-openai:v0.34.0", add_python="3.12").env(
-        {
-            "HF_HOME": "/root/hf",
-            # Modal installs its own 3.12 interpreter; vLLM's wheels live in the image's
-            # site-packages, so point this interpreter at them.
-            "PYTHONPATH": "/usr/local/lib/python3.12/site-packages",
-        }
+    return (
+        modal.Image.from_registry("vllm/vllm-openai:v0.34.0", add_python="3.12")
+        # The published image's entrypoint is the `vllm` CLI; Modal needs to run its own
+        # python, so the entrypoint is cleared.
+        .entrypoint([])
+        .env(
+            {
+                "HF_HOME": "/root/hf",
+                # Modal installs its own 3.12 interpreter; vLLM's wheels live in the image's
+                # site-packages, so point this interpreter at them.
+                "PYTHONPATH": "/usr/local/lib/python3.12/site-packages",
+            }
+        )
     )
 
 
