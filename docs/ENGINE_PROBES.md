@@ -27,25 +27,31 @@ probes answer whether a different engine does.
 
 Code: `clipper.books.vllm_probe`. Same made-up sentence, same decode lengths, same two L4s.
 
-- Image: `debian_slim` python 3.12, `vllm==0.34.0` (latest on PyPI; the model recipe requires
-  at least 0.17.0), `huggingface_hub[hf_transfer]==2.5.0`, with
-  `Qwen/Qwen3.6-35B-A3B-FP8` at revision `c653bba4` baked into `/opt/hf` at build time.
-- Runtime: network blocked, `HF_HUB_OFFLINE=1`, tensor parallel 2, `language_model_only` so
-  the vision encoder is not loaded, `max_model_len` 8192 for a probe, greedy sampling,
-  `ignore_eos` so the token counts are exact.
+- Image: the published `vllm/vllm-openai:v0.34.0` image pulled from the registry (its own torch,
+  CUDA kernels and vLLM), with the entrypoint cleared so Modal can run its own interpreter. A
+  pip build of vLLM plus the 35 GB checkpoint cannot finish inside the client window this
+  environment gives a launcher, so the weights are downloaded at container start instead of
+  baked, and the image's site-packages are added to `sys.path` at import time, because Modal's
+  interpreter does not see them on its own.
+- Runtime: network allowed only for the checkpoint download, tensor parallel 2,
+  `language_model_only` so the vision encoder is not loaded, `max_model_len` 8192 for a probe,
+  greedy sampling, `ignore_eos` so the token counts are exact.
 - Reports: vLLM and torch versions, load seconds, 24-token warmup, 64-token decode,
   256-token timed decode, peak GiB per GPU, and the same text digest shape as the
   transformers probe.
 - Launch: `--execute --detach` writes a call id next to the journal root; `--collect <id>`
   fetches the result later. A non-detached probe dies with its client, which is what killed
   every earlier attempt.
+- Plumbing first: `--cpu-check --execute` runs the same image on 2 CPU cores and 4 GB, imports
+  `torch` and `vllm`, and returns their versions. It answers "does this image work under
+  Modal's interpreter" for a few cents instead of a GPU launch.
 
 Risks, stated before spending:
 
 1. L4 (SM89) is not in vLLM's verified hardware list for this model. The FP8 MoE kernels may
    fall back to a slower path or refuse to load; that outcome is itself the answer.
-2. The image build and the 35 GB weights download are the expensive part, in both wall time
-   and free credit. A failed build still consumes build minutes.
+2. The image pull and the 35 GB weights download are the expensive part, in both wall time
+   and free credit. A failed pull still consumes container start time.
 3. This checkpoint needs `trust_remote_code`. That runs the model repo's code inside a
    network-blocked container with no credentials, which is why it is acceptable at all, but
    it is a difference from the pinned stack, which does not use it.

@@ -58,6 +58,66 @@ def _image(modal: Any) -> Any:
     )
 
 
+def _ensure_image_packages() -> list[str]:
+    """Make the pulled image's own wheels importable under Modal's interpreter.
+
+    Modal runs the function with a 3.12 interpreter it installs itself, while vLLM, torch and
+    the CUDA kernels live in the image's own site-packages. The directory is not the same on
+    every tag, so it is discovered at import time. Only directories matching the running
+    interpreter's minor version are added: the compiled extensions are ABI-specific, and a
+    3.11 directory under a 3.12 interpreter would fail in a more confusing way than a miss.
+    """
+    import glob
+
+    wanted = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    patterns = (
+        f"/usr/local/lib/{wanted}/dist-packages",
+        f"/usr/local/lib/{wanted}/site-packages",
+        f"/usr/lib/{wanted}/dist-packages",
+        f"/usr/lib/{wanted}/site-packages",
+        f"/opt/*/lib/{wanted}/site-packages",
+        f"/opt/venv/lib/{wanted}/site-packages",
+        f"/root/.venv/lib/{wanted}/site-packages",
+    )
+    added: list[str] = []
+    for pattern in patterns:
+        for path in sorted(glob.glob(pattern)):
+            if os.path.isdir(path) and path not in sys.path:
+                sys.path.append(path)
+                added.append(path)
+    return added
+
+
+def import_check() -> dict[str, Any]:
+    """Runs in a CPU container: proves the image's wheels import under Modal's interpreter.
+
+    A GPU launch is the expensive way to discover an import path problem, so this mode
+    answers the same question for a few cents: does `torch` and `vllm` import here, and which
+    version does it find? It never loads the model and never touches a GPU.
+    """
+    import importlib
+    import importlib.metadata as metadata
+
+    added = _ensure_image_packages()
+    try:
+        torch = importlib.import_module("torch")
+        importlib.import_module("vllm")
+    except Exception as exc:
+        visible = [path for path in sys.path if "packages" in path]
+        raise RuntimeError(
+            f"{type(exc).__name__}: {exc}; added={added}; sys_path={visible}"
+        ) from None
+    return {
+        "status": "IMPORT_OK",
+        "python": sys.version.split()[0],
+        "version_torch": metadata.version("torch"),
+        "version_vllm": metadata.version("vllm"),
+        "torch_cuda": torch.version.cuda,
+        "added_paths": added,
+        "inputs": "none",
+    }
+
+
 def _measure(vllm: Any, torch: Any, llm: Any, prompt: str) -> dict[str, Any]:
     """Warm up, then time the same decode lengths the transformers probe reports."""
     sampling = vllm.SamplingParams
@@ -99,6 +159,7 @@ def probe_in_container(profile_name: str, speed: bool, breakdown: bool) -> dict[
     import importlib
     import importlib.metadata as metadata
 
+    _ensure_image_packages()
     torch = importlib.import_module("torch")
     vllm = importlib.import_module("vllm")
     hub = importlib.import_module("huggingface_hub")
@@ -143,13 +204,24 @@ def probe_in_container(profile_name: str, speed: bool, breakdown: bool) -> dict[
     return result
 
 
-def build(modal: Any, timeout_seconds: int, accelerator: str) -> tuple[Any, Any]:
+def build(
+    modal: Any, timeout_seconds: int, accelerator: str, *, cpu_only: bool = False
+) -> tuple[Any, Any]:
     app = modal.App()
+    if cpu_only:
+        # The import check needs no GPU and no 32 GB: two cores and 4 GB are enough to import
+        # torch and vLLM, and a CPU container cannot burn GPU credit if the import hangs.
+        resources: dict[str, Any] = {"cpu": (2, 2), "memory": (4096, 4096)}
+        target: Any = import_check
+    else:
+        resources = {
+            "cpu": (4, 4),
+            "memory": (32768, 32768),
+            "gpu": accelerator,
+        }
+        target = probe_in_container
     function = app.function(
         image=_image(modal),
-        cpu=(4, 4),
-        memory=(32768, 32768),
-        gpu=accelerator,
         block_network=False,
         single_use_containers=True,
         min_containers=0,
@@ -159,7 +231,8 @@ def build(modal: Any, timeout_seconds: int, accelerator: str) -> tuple[Any, Any]
         startup_timeout=1800,
         timeout=timeout_seconds,
         scaledown_window=2,
-    )(probe_in_container)
+        **resources,
+    )(target)
     return app, function
 
 
@@ -174,16 +247,18 @@ def run(
     breakdown: bool = False,
     detach: bool = False,
     collect: str | None = None,
+    cpu_check: bool = False,
 ) -> dict[str, Any]:
     plan = {
         "engine": "vllm",
+        "mode": "import-check" if cpu_check else "decode-probe",
         "model": MODEL_ID,
         "revision": REVISION,
-        "accelerator": accelerator,
+        "accelerator": "cpu" if cpu_check else accelerator,
         "speed": speed,
         "breakdown": breakdown,
         "timeout_seconds": timeout_seconds,
-        "inputs": "made-up public sentence only",
+        "inputs": "none" if cpu_check else "made-up public sentence only",
     }
     if not execute:
         return {"status": "PLAN_ONLY", **plan}
@@ -207,15 +282,16 @@ def run(
         except FileExistsError:
             raise private_phase.PrivatePhaseError("this probe plan already started") from None
         os.close(descriptor)
-        app, function = build(modal, timeout_seconds, accelerator)
+        app, function = build(modal, timeout_seconds, accelerator, cpu_only=cpu_check)
+        arguments: tuple[Any, ...] = () if cpu_check else (profile_name, speed, breakdown)
         if detach:
             with app.run(client=client, detach=True, environment_name="main"):
-                call = function.spawn(profile_name, speed, breakdown)
+                call = function.spawn(*arguments)
             handle = {"call_id": call.object_id, "app_id": app.app_id}
             (journal_root / "call.json").write_text(json.dumps(handle, sort_keys=True))
             return {"status": "PROBE_DETACHED", **handle, "plan": plan}
         with app.run(client=client, detach=False, environment_name="main"):
-            result = function.remote(profile_name, speed, breakdown)
+            result = function.remote(*arguments)
     finally:
         private_modal.close_client(client)
     return {**result, "plan": plan}
@@ -232,6 +308,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--detach", action="store_true")
     parser.add_argument("--collect", default=None)
+    parser.add_argument(
+        "--cpu-check",
+        action="store_true",
+        help="CPU-only import check: prove torch and vLLM import in the image, no GPU, no model",
+    )
     args = parser.parse_args(argv)
     try:
         result = run(
@@ -244,12 +325,15 @@ def main(argv: list[str] | None = None) -> int:
             breakdown=args.breakdown,
             detach=args.detach,
             collect=args.collect,
+            cpu_check=args.cpu_check,
         )
     except Exception as exc:
         print(json.dumps({"status": "PROBE_FAILED", "error": type(exc).__name__}))
         return 2
     print(json.dumps(result, sort_keys=True, default=str))
-    return 0 if result.get("status") in ("PLAN_ONLY", "PROBE_OK", "PROBE_DETACHED") else 2
+    return (
+        0 if result.get("status") in ("PLAN_ONLY", "PROBE_OK", "PROBE_DETACHED", "IMPORT_OK") else 2
+    )
 
 
 if __name__ == "__main__":
