@@ -149,6 +149,38 @@ def import_check() -> dict[str, Any]:
             lazy[name] = "ok"
         except Exception as exc:
             lazy[name] = f"{type(exc).__name__}: {exc}"[:200]
+    # Does the engine actually accept this checkpoint's architecture? That is the other half
+    # of "will this image run the model", and it fails on the GPU as an opaque
+    # "failed to be inspected", so the CPU check answers it with the traceback attached.
+    import traceback
+
+    engine: dict[str, Any] = {}
+    architecture = "Qwen3_5MoeForConditionalGeneration"
+    try:
+        registry = importlib.import_module("vllm.model_executor.models.registry")
+        names = sorted(getattr(registry, "_VLLM_MODELS", getattr(registry, "_MODELS", {})))
+        engine["qwen3_architectures"] = [name for name in names if "Qwen3" in name][:40]
+        engine["has_architecture"] = architecture in names
+        inspect = getattr(registry, "_try_inspect_model_cls", None)
+        if inspect is None:
+            engine["inspect"] = "no inspector in this version"
+        else:
+            try:
+                inspect(architecture)
+                engine["inspect"] = "ok"
+            except Exception:
+                engine["inspect"] = "RAISED " + traceback.format_exc()[-900:]
+    except Exception:
+        engine["registry"] = "RAISED " + traceback.format_exc()[-600:]
+    try:
+        transformers = importlib.import_module("transformers")
+        config = transformers.AutoConfig.from_pretrained(MODEL_ID, trust_remote_code=True)
+        engine["declared_architectures"] = getattr(config, "architectures", None)
+        engine["model_type"] = getattr(config, "model_type", None)
+        engine["version_transformers"] = transformers.__version__
+    except Exception:
+        engine["config"] = "RAISED " + traceback.format_exc()[-600:]
+
     extensions = importlib.import_module("typing_extensions")
     return {
         "status": "IMPORT_OK",
@@ -159,6 +191,7 @@ def import_check() -> dict[str, Any]:
         "typing_extensions": getattr(extensions, "__version__", "unknown"),
         "has_sentinel": hasattr(extensions, "Sentinel"),
         "lazy_imports": lazy,
+        "engine": engine,
         "added_paths": added,
         "inputs": "none",
     }
