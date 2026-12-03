@@ -83,8 +83,17 @@ def _ensure_image_packages() -> list[str]:
     for pattern in patterns:
         for path in sorted(glob.glob(pattern)):
             if os.path.isdir(path) and path not in sys.path:
-                sys.path.append(path)
                 added.append(path)
+    if added:
+        # The image's environment goes in front: Modal vendors its own copies of common
+        # libraries under /__modal/deps, and those older copies shadow the image's (that is
+        # how an import of `typing_extensions.Sentinel` fails inside vLLM).
+        sys.path[:0] = added
+        # Modal has already imported its vendored `typing_extensions` by the time the
+        # function runs, so a new sys.path order alone is not enough: drop the module so the
+        # next import resolves to the image's newer copy. Code that already holds the older
+        # module object keeps working; nothing here mutates it.
+        sys.modules.pop("typing_extensions", None)
     return added
 
 
@@ -107,12 +116,31 @@ def import_check() -> dict[str, Any]:
         raise RuntimeError(
             f"{type(exc).__name__}: {exc}; added={added}; sys_path={visible}"
         ) from None
+    # vLLM imports part of its engine lazily, so the import check walks the modules the probe
+    # reaches after the top-level import. Each failure is reported rather than raised: one CPU
+    # run should show every missing piece, not the first one.
+    lazy: dict[str, str] = {}
+    for name in (
+        "vllm.entrypoints.llm",
+        "vllm.v1.engine.llm_engine",
+        "vllm.v1.worker.gpu_worker",
+        "vllm.sampling_params",
+        "huggingface_hub",
+    ):
+        try:
+            importlib.import_module(name)
+            lazy[name] = "ok"
+        except Exception as exc:
+            lazy[name] = f"{type(exc).__name__}: {exc}"[:200]
     return {
         "status": "IMPORT_OK",
         "python": sys.version.split()[0],
         "version_torch": metadata.version("torch"),
         "version_vllm": metadata.version("vllm"),
         "torch_cuda": torch.version.cuda,
+        "typing_extensions": importlib.import_module("typing_extensions").__version__,
+        "has_sentinel": hasattr(importlib.import_module("typing_extensions"), "Sentinel"),
+        "lazy_imports": lazy,
         "added_paths": added,
         "inputs": "none",
     }
