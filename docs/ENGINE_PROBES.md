@@ -56,6 +56,21 @@ Risks, stated before spending:
    network-blocked container with no credentials, which is why it is acceptable at all, but
    it is a difference from the pinned stack, which does not use it.
 
+### What the first real run showed (2026-12-04, 01:41)
+
+The probe reached the model and stopped there: vLLM reported
+`Model architectures ['Qwen3_5MoeForConditionalGeneration'] failed to be inspected`, and its
+own pydantic error could not be serialised back to the client, so the cause was not visible.
+No tokens were produced, so there is still no vLLM tokens-per-second number.
+
+The CPU import check then narrowed it down without a GPU: vLLM 0.34.0 does ship that
+architecture, the checkpoint declares exactly it, the model class imports cleanly, and the
+image's `transformers` 5.22.2 and `torch` 2.14.0 satisfy vLLM's own pins. So the failure is
+inside vLLM's inspection step on the GPU, not a missing model and not the container plumbing.
+
+The probe now catches the load and returns the traceback as a string (`PROBE_LOAD_FAILED`),
+so the next run either produces numbers or says exactly what the engine objects to.
+
 ## llama.cpp probe
 
 This one is not a drop-in comparison, and the plan says so up front.
