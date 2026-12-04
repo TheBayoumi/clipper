@@ -90,6 +90,13 @@ def _ensure_image_packages() -> list[str]:
         # how an import of `typing_extensions.Sentinel` fails inside vLLM, and how a protobuf
         # runtime older than the image's generated code raises a gencode/runtime error).
         sys.path[:0] = added
+        # vLLM inspects a model class by running `python -m vllm.model_executor.models.registry`
+        # in a subprocess, and a fresh interpreter only knows what the environment tells it.
+        # Without this the inspection dies with `No module named 'vllm'` and vLLM reports it
+        # as the opaque "failed to be inspected".
+        inherited = os.environ.get("PYTHONPATH", "")
+        prefix = [path for path in added if path not in inherited.split(os.pathsep)]
+        os.environ["PYTHONPATH"] = os.pathsep.join(prefix + ([inherited] if inherited else []))
         # Modal has already imported its vendored copies by the time the function runs, so a
         # new sys.path order alone is not enough: a module already in sys.modules keeps being
         # reused. Drop the vendored copies that the image also ships, so the next import
