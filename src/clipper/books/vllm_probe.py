@@ -19,7 +19,10 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
 import time
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -293,67 +296,101 @@ def _measure(vllm: Any, torch: Any, llm: Any, prompt: str) -> dict[str, Any]:
     }
 
 
+@contextmanager
+def _capture_output() -> Iterator[Callable[[], str]]:
+    """Capture stdout and stderr at the descriptor level so child processes inherit them."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    with ExitStack() as cleanup:
+        log_file = cleanup.enter_context(tempfile.NamedTemporaryFile(delete=False))
+        log_path = Path(log_file.name)
+        cleanup.callback(log_path.unlink, missing_ok=True)
+
+        for fd in (1, 2):
+            original = os.dup(fd)
+            cleanup.callback(os.close, original)
+            cleanup.callback(os.dup2, original, fd, inheritable=os.get_inheritable(fd))
+            os.dup2(log_file.fileno(), fd)
+
+        def tail() -> str:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            # Read through a separate descriptor so seeking cannot move the writers' offset.
+            with log_path.open("rb") as reader:
+                size = reader.seek(0, os.SEEK_END)
+                reader.seek(max(0, size - 4 * 6000))
+                return reader.read(4 * 6000).decode("utf-8", errors="replace")[-6000:]
+
+        try:
+            yield tail
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+
+
 def probe_in_container(profile_name: str, speed: bool, breakdown: bool) -> dict[str, Any]:
     """Runs inside the GPU container. Synthetic prompt only; no private input."""
-    import importlib
-    import importlib.metadata as metadata
+    with _capture_output() as log_tail:
+        import importlib
+        import importlib.metadata as metadata
 
-    _ensure_image_packages()
-    torch = importlib.import_module("torch")
-    vllm = importlib.import_module("vllm")
-    hub = importlib.import_module("huggingface_hub")
+        _ensure_image_packages()
+        torch = importlib.import_module("torch")
+        os.environ["VLLM_LOGGING_LEVEL"] = "DEBUG"
+        vllm = importlib.import_module("vllm")
+        hub = importlib.import_module("huggingface_hub")
 
-    download_started = time.monotonic()
-    hub.snapshot_download(MODEL_ID, revision=REVISION, local_dir=WEIGHTS_DIR)
-    download_seconds = round(time.monotonic() - download_started, 2)
+        download_seconds: float | None = None
+        # Return a string traceback because vLLM exceptions may not survive serialization.
+        try:
+            download_started = time.monotonic()
+            hub.snapshot_download(MODEL_ID, revision=REVISION, local_dir=WEIGHTS_DIR)
+            download_seconds = round(time.monotonic() - download_started, 2)
 
-    started = time.monotonic()
-    # vLLM's own exceptions do not always survive the trip back to the client (its pydantic
-    # errors cannot be pickled), which turns a real cause into a one-line summary. Catching
-    # here and returning the traceback as a string is what makes a failed load diagnosable.
-    try:
-        llm = vllm.LLM(
-            model=WEIGHTS_DIR,
-            tokenizer=WEIGHTS_DIR,
-            tensor_parallel_size=2,
-            language_model_only=True,
-            max_model_len=8192,
-            gpu_memory_utilization=0.85,
-            trust_remote_code=True,
-            disable_log_stats=True,
-        )
-    except Exception:
-        import traceback
+            started = time.monotonic()
+            llm = vllm.LLM(
+                model=WEIGHTS_DIR,
+                tokenizer=WEIGHTS_DIR,
+                tensor_parallel_size=2,
+                language_model_only=True,
+                max_model_len=8192,
+                gpu_memory_utilization=0.85,
+                trust_remote_code=True,
+                disable_log_stats=True,
+            )
+        except Exception:
+            import traceback
 
-        return {
-            "status": "PROBE_LOAD_FAILED",
+            return {
+                "status": "PROBE_LOAD_FAILED",
+                "engine": "vllm",
+                "model": MODEL_ID,
+                "revision": REVISION,
+                "download_seconds": download_seconds,
+                "traceback": traceback.format_exc()[-4000:],
+                "container_log_tail": log_tail(),
+                "inputs": "made-up public sentence only",
+            }
+        load_seconds = round(time.monotonic() - started, 2)
+        measured = _measure(vllm, torch, llm, PROBE_PROMPT)
+        result = {
+            "status": "PROBE_OK",
             "engine": "vllm",
+            "profile": profile_name,
             "model": MODEL_ID,
             "revision": REVISION,
+            "cuda": torch.cuda.get_device_name(0),
+            "gpu_count": torch.cuda.device_count(),
+            "version_vllm": metadata.version("vllm"),
+            "version_torch": metadata.version("torch"),
             "download_seconds": download_seconds,
-            "traceback": traceback.format_exc()[-4000:],
+            "load_seconds": load_seconds,
+            "speed": speed,
+            "breakdown": breakdown,
+            "measured": measured,
+            "scope": "engine comparison only; not chapter-generator qualification",
             "inputs": "made-up public sentence only",
         }
-    load_seconds = round(time.monotonic() - started, 2)
-    measured = _measure(vllm, torch, llm, PROBE_PROMPT)
-    result = {
-        "status": "PROBE_OK",
-        "engine": "vllm",
-        "profile": profile_name,
-        "model": MODEL_ID,
-        "revision": REVISION,
-        "cuda": torch.cuda.get_device_name(0),
-        "gpu_count": torch.cuda.device_count(),
-        "version_vllm": metadata.version("vllm"),
-        "version_torch": metadata.version("torch"),
-        "download_seconds": download_seconds,
-        "load_seconds": load_seconds,
-        "speed": speed,
-        "breakdown": breakdown,
-        "measured": measured,
-        "scope": "engine comparison only; not chapter-generator qualification",
-        "inputs": "made-up public sentence only",
-    }
     # A detached call has no client to return to: the log line is how the result survives.
     print(json.dumps(result, sort_keys=True, default=str), flush=True)
     return result
