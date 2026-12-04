@@ -112,6 +112,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/probe-journal"
           python -m clipper.books.vllm_probe \
             --execute \
+            --workspace mahmoud-bayoumi-bb \
             --speed \
             --breakdown \
             --timeout-seconds "${{ inputs.timeout_seconds }}" \

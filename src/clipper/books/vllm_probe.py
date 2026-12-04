@@ -359,6 +359,38 @@ def probe_in_container(profile_name: str, speed: bool, breakdown: bool) -> dict[
     return result
 
 
+def _probe_client(expected_workspace: str) -> tuple[Any, Any]:
+    """Modal client for a probe, on a named workspace, from environment credentials only.
+
+    The private phase's `identify()` pins one workspace by design. A probe may run on an
+    approved backup workspace, so the expected name is an argument here and the check is
+    still a hard stop: credentials must come from the environment, no profile fallback, and
+    the resolved workspace must be exactly the one the launch named.
+    """
+    import importlib
+
+    from . import private_modal, private_phase
+
+    private_phase.require(
+        bool(os.environ.get("MODAL_TOKEN_ID"))
+        and bool(os.environ.get("MODAL_TOKEN_SECRET"))
+        and not os.environ.get("MODAL_PROFILE"),
+        "probe credentials must come from the environment",
+    )
+    private_phase.require(os.environ.get("MODAL_ENVIRONMENT") == "main", "environment must be main")
+    modal = importlib.import_module("modal")
+    client = modal.Client.from_env()
+    try:
+        workspace = modal.Workspace.from_context(client=client)
+        workspace.hydrate(client=client)
+        name = str(workspace.name)
+        private_phase.require(name == expected_workspace, f"workspace mismatch: {name}")
+    except Exception:
+        private_modal.close_client(client)
+        raise
+    return modal, client
+
+
 def build(
     modal: Any, timeout_seconds: int, accelerator: str, *, cpu_only: bool = False
 ) -> tuple[Any, Any]:
@@ -403,7 +435,13 @@ def run(
     detach: bool = False,
     collect: str | None = None,
     cpu_check: bool = False,
+    workspace: str | None = None,
 ) -> dict[str, Any]:
+    # Imported here, not at module scope: the GPU container imports this module to run
+    # `probe_in_container`, and the private-phase package needs the pinned stack's
+    # dependencies (yaml, numpy, opencv), which the vLLM image does not carry.
+    from . import private_modal, private_phase
+
     plan = {
         "engine": "vllm",
         "mode": "import-check" if cpu_check else "decode-probe",
@@ -413,18 +451,14 @@ def run(
         "speed": speed,
         "breakdown": breakdown,
         "timeout_seconds": timeout_seconds,
+        "workspace": workspace or private_phase.WORKSPACE,
         "inputs": "none" if cpu_check else "made-up public sentence only",
     }
     if not execute:
         return {"status": "PLAN_ONLY", **plan}
-    # Imported here, not at module scope: the GPU container imports this module to run
-    # `probe_in_container`, and the private-phase package needs the pinned stack's
-    # dependencies (yaml, numpy, opencv), which the vLLM image does not carry.
-    from . import private_modal, private_phase
-
     if journal_root is None:
         raise private_phase.PrivatePhaseError("probe journal root required")
-    modal, client = private_modal.identify()
+    modal, client = _probe_client(workspace or private_phase.WORKSPACE)
     try:
         if collect is not None:
             return dict(modal.FunctionCall.from_id(collect).get())
@@ -464,6 +498,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--detach", action="store_true")
     parser.add_argument("--collect", default=None)
     parser.add_argument(
+        "--workspace",
+        default=None,
+        help="Modal workspace the run must resolve to (default: the private phase's)",
+    )
+    parser.add_argument(
         "--cpu-check",
         action="store_true",
         help="CPU-only import check: prove torch and vLLM import in the image, no GPU, no model",
@@ -481,9 +520,14 @@ def main(argv: list[str] | None = None) -> int:
             detach=args.detach,
             collect=args.collect,
             cpu_check=args.cpu_check,
+            workspace=args.workspace,
         )
     except Exception as exc:
-        print(json.dumps({"status": "PROBE_FAILED", "error": type(exc).__name__}))
+        print(
+            json.dumps(
+                {"status": "PROBE_FAILED", "error": type(exc).__name__, "detail": str(exc)[:400]}
+            )
+        )
         return 2
     print(json.dumps(result, sort_keys=True, default=str))
     return (
