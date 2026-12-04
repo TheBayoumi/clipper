@@ -161,15 +161,35 @@ def import_check() -> dict[str, Any]:
         names = sorted(getattr(registry, "_VLLM_MODELS", getattr(registry, "_MODELS", {})))
         engine["qwen3_architectures"] = [name for name in names if "Qwen3" in name][:40]
         engine["has_architecture"] = architecture in names
-        inspect = getattr(registry, "_try_inspect_model_cls", None)
-        if inspect is None:
-            engine["inspect"] = "no inspector in this version"
-        else:
+        # Resolving the architecture is what the GPU run does first, and its failure is the
+        # opaque "failed to be inspected". Each resolver is tried because the method moved
+        # between vLLM versions, and the traceback is the useful part.
+        registry_class = getattr(registry, "ModelRegistry", None)
+        resolvers: list[tuple[str, Any]] = []
+        if registry_class is not None and hasattr(registry_class, "resolve_model_cls"):
+            resolvers.append(
+                (
+                    "ModelRegistry.resolve_model_cls([arch])",
+                    lambda: registry_class.resolve_model_cls([architecture]),
+                )
+            )
+            resolvers.append(
+                (
+                    "ModelRegistry.resolve_model_cls(arch)",
+                    lambda: registry_class.resolve_model_cls(architecture),
+                )
+            )
+        if hasattr(registry, "_resolve_model_cls"):
+            resolvers.append(
+                ("_resolve_model_cls", lambda: registry._resolve_model_cls(architecture))
+            )
+        resolved: dict[str, str] = {}
+        for label, resolve in resolvers:
             try:
-                inspect(architecture)
-                engine["inspect"] = "ok"
+                resolved[label] = f"ok: {resolve()!r}"[:200]
             except Exception:
-                engine["inspect"] = "RAISED " + traceback.format_exc()[-900:]
+                resolved[label] = "RAISED " + traceback.format_exc()[-1200:]
+        engine["resolve"] = resolved or "no resolver found in this version"
     except Exception:
         engine["registry"] = "RAISED " + traceback.format_exc()[-600:]
     try:
