@@ -1,0 +1,141 @@
+# Engine probe, dispatched by hand from the experiment branch.
+#
+# Every run is an explicit dispatch against a named commit, so the run log, the artifact and
+# the commit form one record. Credentials are slot 2 only. Nothing here touches main, and no
+# run starts unless the workspace identity and the billed cost are both what they must be.
+
+name: engine-probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      engine:
+        description: "Engine to probe"
+        required: true
+        default: vllm
+        type: choice
+        options: [vllm]
+      commit:
+        description: "Full commit SHA this run must be checking out"
+        required: true
+        type: string
+      timeout_seconds:
+        description: "Function timeout for the probe"
+        required: false
+        default: "1800"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-probe-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      # Slot 2 only. Never the mm pair, never slot 3, never a new token.
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID_2 }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET_2 }}
+      MODAL_ENVIRONMENT: main
+      # No profile fallback: credentials come from the two variables above or the run stops.
+      MODAL_CONFIG_PATH: ${{ runner.temp }}/absent-modal.toml
+      PYTHONUNBUFFERED: "1"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+
+      - name: Verify exact checked-out revision
+        env:
+          EXPECTED_SOURCE_SHA: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA="$(git rev-parse HEAD)"
+          echo "head=${HEAD_SHA}"
+          echo "expected=${EXPECTED_SOURCE_SHA}"
+          if [ "$HEAD_SHA" != "$EXPECTED_SOURCE_SHA" ]; then
+            echo "::error::checked out ${HEAD_SHA}, dispatch asked for ${EXPECTED_SOURCE_SHA}"
+            exit 1
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -e ".[dev,modal]"
+
+      - name: Refuse any workspace that is not slot 2
+        run: |
+          set -euo pipefail
+          # The same SDK identity read the cinematic workflow uses: the token pair resolves to
+          # a workspace, and this run is only allowed on one of them.
+          python - <<'PY' | tee workspace-identity.txt
+          import modal
+
+          workspace = modal.Workspace.from_context()
+          workspace.hydrate()
+          name = getattr(workspace, "name", None)
+          if callable(name):
+              name = name()
+          print(f"MODAL_WORKSPACE_NAME={name}")
+          expected = "mahmoud-bayoumi-bb"
+          if name != expected:
+              raise SystemExit(f"::error::expected workspace {expected}, got {name!r}")
+          PY
+          grep -q "MODAL_WORKSPACE_NAME=mahmoud-bayoumi-bb" workspace-identity.txt
+
+      - name: Billing must be zero before anything runs
+        run: |
+          set -euo pipefail
+          modal billing summary | tee billing-before.txt
+          BILLED="$(grep -i 'Billed Cost' billing-before.txt | awk '{print $NF}' | tr -d '[:space:]')"
+          echo "billed=${BILLED}"
+          if [ "$BILLED" != '$0.00' ]; then
+            echo "::error::Billed Cost is ${BILLED}, not \$0.00 - refusing to launch"
+            exit 1
+          fi
+
+      - name: Run the probe with the client alive
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/probe-journal"
+          python -m clipper.books.vllm_probe \
+            --execute \
+            --speed \
+            --breakdown \
+            --timeout-seconds "${{ inputs.timeout_seconds }}" \
+            --journal-root "$RUNNER_TEMP/probe-journal" \
+            | tee probe-result.json
+
+      - name: Billing after the run
+        if: always()
+        run: modal billing summary | tee billing-after.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: engine-probe-result
+          path: |
+            probe-result.json
+            billing-before.txt
+            billing-after.txt
+            workspace-identity.txt
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Fail the run unless the probe reported numbers
+        if: always()
+        run: |
+          set -euo pipefail
+          if ! grep -q '"status": "PROBE_OK"' probe-result.json; then
+            echo "::error::probe did not return PROBE_OK - see probe-result.json in the artifact"
+            exit 1
+          fi
