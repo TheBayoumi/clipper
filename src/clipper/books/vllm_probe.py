@@ -175,6 +175,42 @@ def import_check() -> dict[str, Any]:
                 engine["load_model_cls"] = f"ok: {loader()!r}"[:200]
             except Exception:
                 engine["load_model_cls"] = "RAISED " + traceback.format_exc()[-1200:]
+        # vLLM logs the real reason it rejects a model and raises a generic message, so the
+        # engine's log is captured to a file and returned. Without this the cause exists only
+        # in container output, which a detached call cannot show.
+        import logging
+        import tempfile
+
+        log_handle = tempfile.NamedTemporaryFile(  # noqa: SIM115 - closed below
+            prefix="vllm-inspect-", suffix=".log", delete=False
+        )
+        log_path = log_handle.name
+        log_handle.close()
+        handler = logging.FileHandler(log_path)
+        handler.setLevel(logging.DEBUG)
+        root_logger = logging.getLogger()
+        root_logger.addHandler(handler)
+        root_logger.setLevel(logging.DEBUG)
+        try:
+            arg_utils = importlib.import_module("vllm.engine.arg_utils")
+            engine_args = arg_utils.EngineArgs(
+                model=MODEL_ID,
+                tokenizer=MODEL_ID,
+                trust_remote_code=True,
+                tensor_parallel_size=2,
+                language_model_only=True,
+                max_model_len=8192,
+            )
+            engine_args.create_model_config()
+            engine["model_config"] = "ok"
+        except Exception:
+            engine["model_config"] = "RAISED " + traceback.format_exc()[-700:]
+        handler.flush()
+        root_logger.removeHandler(handler)
+        handler.close()
+        if os.path.exists(log_path):
+            with open(log_path, encoding="utf-8", errors="replace") as log_file:
+                engine["engine_log_tail"] = log_file.read()[-3000:]
         try:
             module = importlib.import_module("vllm.models.qwen3_5")
             engine["model_module"] = (f"ok: {getattr(module, architecture, 'class missing')!r}")[
