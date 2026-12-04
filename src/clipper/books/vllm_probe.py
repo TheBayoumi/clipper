@@ -31,8 +31,8 @@ PROBE_TOKENS = 24  # same short generate as the transformers probe
 TIMED_TOKENS = 256  # same timed decode length as the transformers probe
 BREAKDOWN_TOKENS = 64  # same short decode length as the transformers breakdown
 # CUDA graph capture failed: max_num_seqs (256) exceeds available Mamba cache blocks (40).
-# The batch-1 decode probe needs only one block, so 32 leaves headroom.
-MAX_NUM_SEQS = 32
+# The decode probe needs one sequence, which limits KV cache demand on the two L4s.
+MAX_NUM_SEQS = 1
 MAX_TIMEOUT = 1800  # vLLM needs longer than the transformers probe: graph capture is slow
 DEFAULT_ACCELERATOR = "L4:2"
 WEIGHTS_DIR = "/root/hf/Qwen3.6-35B-A3B-FP8"
@@ -380,7 +380,8 @@ def probe_in_container(profile_name: str, speed: bool, breakdown: bool) -> dict[
                 max_num_seqs=MAX_NUM_SEQS,
                 language_model_only=True,
                 max_model_len=8192,
-                gpu_memory_utilization=0.85,
+                # On two L4s, the weights leave too little room for cache blocks at 0.85.
+                gpu_memory_utilization=0.95,
                 trust_remote_code=True,
                 disable_log_stats=True,
             )
