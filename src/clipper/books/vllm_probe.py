@@ -53,6 +53,11 @@ def _image(modal: Any) -> Any:
         # The published image's entrypoint is the `vllm` CLI; Modal needs to run its own
         # python, so the entrypoint is cleared.
         .entrypoint([])
+        # CUDA graph capture failed with "No module named 'cutlass'": vLLM 0.34.0 imports the
+        # CUTLASS Python DSL during warm-up, and this image does not ship it. The version is
+        # vLLM's own pin (requirements/cuda.txt); the [cu13] extra is left off because the
+        # image already carries the CUDA 13 runtime that vLLM's build installs it for.
+        .pip_install("nvidia-cutlass-dsl==4.8.0")
         .env(
             {
                 "HF_HOME": "/root/hf",
@@ -136,6 +141,7 @@ def import_check() -> dict[str, Any]:
     """
     import importlib
     import importlib.metadata as metadata
+    import importlib.util
 
     added = _ensure_image_packages()
     try:
@@ -168,6 +174,20 @@ def import_check() -> dict[str, Any]:
     import traceback
 
     engine: dict[str, Any] = {}
+    try:
+        cutlass_spec = importlib.util.find_spec("cutlass")
+        engine["cutlass_origin"] = cutlass_spec.origin if cutlass_spec else None
+    except (ImportError, ValueError) as exc:
+        engine["cutlass_origin"] = f"{type(exc).__name__}: {exc}"
+    try:
+        importlib.import_module("cutlass")
+        engine["cutlass_import"] = "ok"
+    except Exception as exc:
+        engine["cutlass_import"] = f"{type(exc).__name__}: {exc}"
+    try:
+        engine["version_cutlass"] = metadata.version("nvidia-cutlass-dsl")
+    except metadata.PackageNotFoundError:
+        engine["version_cutlass"] = None
     architecture = "Qwen3_5MoeForConditionalGeneration"
     try:
         registry = importlib.import_module("vllm.model_executor.models.registry")
@@ -259,6 +279,7 @@ def import_check() -> dict[str, Any]:
         "has_sentinel": hasattr(extensions, "Sentinel"),
         "lazy_imports": lazy,
         "engine": engine,
+        "sys_path": list(sys.path),
         "added_paths": added,
         "inputs": "none",
     }

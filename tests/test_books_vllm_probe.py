@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.metadata
+import importlib.util
 import logging
 import os
 import subprocess
@@ -84,8 +85,12 @@ def test_probe_load_failure_returns_container_log(
         assert result["download_seconds"] is None
 
 
-def test_probe_caps_engine_sequences(
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("cutlass_installed", [True, False])
+def test_probe_caps_engine_sequences_and_reports_cutlass(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    cutlass_installed: bool,
 ) -> None:
     sequence_limits: list[int] = []
 
@@ -93,10 +98,22 @@ def test_probe_caps_engine_sequences(
         sequence_limits.append(max_num_seqs)
         return types.SimpleNamespace(create_model_config=lambda: None)
 
+    def distribution_version(name: str) -> str:
+        if name != "nvidia-cutlass-dsl":
+            return "test"
+        if not cutlass_installed:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return "4.8.0"
+
+    cutlass_origin = tmp_path / "cutlass.py"
+    cutlass_spec = importlib.util.spec_from_file_location("cutlass", cutlass_origin)
+    assert cutlass_spec is not None
+    cutlass = importlib.util.module_from_spec(cutlass_spec) if cutlass_installed else None
+    monkeypatch.setitem(sys.modules, "cutlass", cutlass)
     monkeypatch.setattr(vllm_probe, "_ensure_image_packages", lambda: [])
     monkeypatch.setattr(vllm_probe, "_measure", lambda *args: {})
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    monkeypatch.setattr(importlib.metadata, "version", lambda name: "test")
+    monkeypatch.setattr(importlib.metadata, "version", distribution_version)
     monkeypatch.setattr(importlib.metadata, "requires", lambda name: [])
     monkeypatch.setenv("VLLM_LOGGING_LEVEL", "INFO")
     caplog.set_level(logging.DEBUG)
@@ -125,6 +142,17 @@ def test_probe_caps_engine_sequences(
     assert (
         vllm_probe.probe_in_container("test", speed=False, breakdown=False)["status"] == "PROBE_OK"
     )
-    assert vllm_probe.import_check()["engine"]["model_config"] == "ok"
+    report = vllm_probe.import_check()
+    engine = report["engine"]
+    assert engine["model_config"] == "ok"
+    assert report["sys_path"] == sys.path
+    if cutlass_installed:
+        assert engine["cutlass_import"] == "ok"
+        assert engine["cutlass_origin"] == str(cutlass_origin)
+        assert engine["version_cutlass"] == "4.8.0"
+    else:
+        assert engine["cutlass_import"].startswith("ModuleNotFoundError:")
+        assert engine["cutlass_origin"] is None
+        assert engine["version_cutlass"] is None
     assert sequence_limits == [vllm_probe.MAX_NUM_SEQS] * 2
     assert all(1 <= limit <= 40 for limit in sequence_limits)
