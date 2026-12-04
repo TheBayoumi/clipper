@@ -161,35 +161,25 @@ def import_check() -> dict[str, Any]:
         names = sorted(getattr(registry, "_VLLM_MODELS", getattr(registry, "_MODELS", {})))
         engine["qwen3_architectures"] = [name for name in names if "Qwen3" in name][:40]
         engine["has_architecture"] = architecture in names
-        # Resolving the architecture is what the GPU run does first, and its failure is the
-        # opaque "failed to be inspected". Each resolver is tried because the method moved
-        # between vLLM versions, and the traceback is the useful part.
-        registry_class = getattr(registry, "ModelRegistry", None)
-        resolvers: list[tuple[str, Any]] = []
-        if registry_class is not None and hasattr(registry_class, "resolve_model_cls"):
-            resolvers.append(
-                (
-                    "ModelRegistry.resolve_model_cls([arch])",
-                    lambda: registry_class.resolve_model_cls([architecture]),
-                )
-            )
-            resolvers.append(
-                (
-                    "ModelRegistry.resolve_model_cls(arch)",
-                    lambda: registry_class.resolve_model_cls(architecture),
-                )
-            )
-        if hasattr(registry, "_resolve_model_cls"):
-            resolvers.append(
-                ("_resolve_model_cls", lambda: registry._resolve_model_cls(architecture))
-            )
-        resolved: dict[str, str] = {}
-        for label, resolve in resolvers:
+        # Importing the model class is what the engine does first, and its failure is the
+        # opaque "failed to be inspected". The registry holds a lazy entry per architecture,
+        # so loading that entry reproduces the engine's own import with the traceback kept.
+        entries = getattr(registry, "_VLLM_MODELS", None) or getattr(registry, "_MODELS", {})
+        entry = entries.get(architecture)
+        engine["entry"] = repr(entry)[:200]
+        loader = getattr(entry, "load_model_cls", None)
+        if loader is None:
+            engine["load_model_cls"] = "no lazy loader on this entry"
+        else:
             try:
-                resolved[label] = f"ok: {resolve()!r}"[:200]
+                engine["load_model_cls"] = f"ok: {loader()!r}"[:200]
             except Exception:
-                resolved[label] = "RAISED " + traceback.format_exc()[-1200:]
-        engine["resolve"] = resolved or "no resolver found in this version"
+                engine["load_model_cls"] = "RAISED " + traceback.format_exc()[-1200:]
+        engine["pins"] = [
+            requirement
+            for requirement in (metadata.requires("vllm") or [])
+            if "transformers" in requirement or requirement.startswith("torch")
+        ]
     except Exception:
         engine["registry"] = "RAISED " + traceback.format_exc()[-600:]
     try:
