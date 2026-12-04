@@ -21,7 +21,7 @@ LEDGER_SCHEMA = "clipper-chapter-hybrid-source-ledger-v1"
 ARGUMENT_SCHEMA = "clipper-chapter-hybrid-argument-v1"
 ARGUMENT_BATCH_SCHEMA = "clipper-chapter-hybrid-argument-batch-v1"
 AUDIT_SCHEMA = "clipper-chapter-hybrid-local-audit-v1"
-CONSTRAINED_AUDIT_CONTRACT = "clipper-hybrid-audit-constrained-v2"
+CONSTRAINED_AUDIT_CONTRACT = "clipper-hybrid-audit-constrained-v3"
 BRIEF_SCHEMA = "clipper-chapter-hybrid-brief-v1"
 REVIEW_SCHEMA = "clipper-chapter-hybrid-human-review-v1"
 MAX_ENTRIES = 128
@@ -152,7 +152,7 @@ OVERSIZED_AUDIT_SOURCE = "A canonical source unit exceeds the constrained audit 
 
 
 def audit_contract(constrained_json: bool) -> str:
-    return CONSTRAINED_AUDIT_CONTRACT if constrained_json else "clipper-hybrid-audit-v1"
+    return CONSTRAINED_AUDIT_CONTRACT if constrained_json else "clipper-hybrid-audit-v2"
 
 
 def _canonical(value: object) -> bytes:
@@ -439,7 +439,7 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
             f"choose a reason from these exact sentences: {_json(CONSTRAINED_REASONS)}. "
             f"For omit, give evidence [] and use this exact reason: {_json(OMIT_REASON)}. "
             "Keep or compress text that carries the chapter's argument. Retain at least one "
-            "row if this window has citable text. "
+            "row if this window has citable text and no gaps. "
             f"Blank text and text longer than {MAX_SPAN_CHARS} characters must be omitted. "
             f"For gap rows, omit with evidence [] and use this exact reason: {_json(GAP_REASON)}. "
             "Set disagreements to []. Each evidence link has keys id and role in that order. "
@@ -806,7 +806,7 @@ def audit_reply_schema(window: dict[str, object]) -> dict[str, Any]:
         )
         decisions.append({"anyOf": [retain, omit]})
     decision_array = positions(decisions)
-    if evidence_ids:
+    if evidence_ids and all(row[1] == "text" for row in projection_rows):
         decision_array["not"] = {"items": {"properties": {"decision": literal("omit")}}}
     schema = obj(
         audit_id=literal(window["audit_id"]),
@@ -1586,12 +1586,10 @@ def validate_audit(
         evidence[:] = _canonical_spans(evidence, source, f"decision:{sid}", core=expected)
     if seen != expected:
         raise HybridStop("hybrid audit silently omitted original units")
-    unit_rows = [
-        row
-        for sid, row in zip(core, decisions, strict=True)
-        if source[sid]["kind"] == "CANONICAL_WORK_UNIT"
-    ]
-    if unit_rows and all(row["decision"] == "omit" for row in unit_rows):
+    if decisions and all(
+        source[row["id"]]["kind"] == "CANONICAL_WORK_UNIT" and row["decision"] == "omit"
+        for row in decisions
+    ):
         raise HybridStop(_ALL_TEXT_OMITTED)
     disagreements = _list(data["disagreements"], 0 if constrained_json else 24)
     for index, value in enumerate(disagreements, 1):
@@ -2140,6 +2138,9 @@ def reconcile(
             if amendment["to"] == "omit":
                 decisions[sid].pop("beat_role", None)
             normalized.append(amendment)
+    canonical = [entry for entry in entries if entry["kind"] == "CANONICAL_WORK_UNIT"]
+    if canonical and all(decisions[entry["id"]]["decision"] == "omit" for entry in canonical):
+        raise HybridStop(_ALL_TEXT_OMITTED)
     if constrained_reconcile:
         data["amendments"] = normalized
     resolved: set[str] = set()
@@ -2265,14 +2266,20 @@ def reconcile(
     for sid, decision in decisions.items():
         if (decision["decision"] != "omit") != (sid in linked):
             raise HybridStop("hybrid final beat grouping contradicts complete source coverage")
-    canonical = [
-        e for e in entries if e["kind"] == "CANONICAL_WORK_UNIT" and e["id"] not in host_omitted
-    ]
-    total_chars = sum(len(e["text"].strip()) for e in canonical)
-    kept_chars = sum(
-        len(e["text"].strip()) for e in canonical if decisions[e["id"]]["decision"] != "omit"
-    )
-    if canonical and (not total_chars or kept_chars / total_chars < MIN_KEPT_SHARE):
+    eligible = [entry for entry in canonical if entry["id"] not in host_omitted]
+    intervals: dict[str, list[tuple[int, int]]] = {entry["id"]: [] for entry in eligible}
+    for beat in beats:
+        for span in beat["spans"]:
+            if span["id"] not in host_omitted:
+                intervals[span["id"]].append((span["start"], span["end"]))
+    total_chars = sum(len(entry["text"]) for entry in eligible)
+    kept_chars = 0
+    for unit_intervals in intervals.values():
+        covered_end = 0
+        for start, end in sorted(unit_intervals):
+            kept_chars += max(0, end - max(start, covered_end))
+            covered_end = max(covered_end, end)
+    if eligible and (not total_chars or kept_chars / total_chars < MIN_KEPT_SHARE):
         raise HybridStop("hybrid reconciliation omits nearly all source text")
     brief: dict[str, Any] = {
         "schema": BRIEF_SCHEMA,

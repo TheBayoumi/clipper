@@ -2390,6 +2390,7 @@ def main(argv: list[str] | None = None) -> int:
             or all(
                 item["status"]
                 in {"AWAITING_HUMAN_CHAPTER_BEAT_REVIEW", "CHAPTER_PREPRODUCTION_READY_UNREVIEWED"}
+                and item.get("review_status") != "RESUME_PREFLIGHT_BLOCKED"
                 for item in cast(dict[str, dict[str, Any]], result["chapters"]).values()
             )
             else 2

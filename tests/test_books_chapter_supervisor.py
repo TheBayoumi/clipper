@@ -20,6 +20,46 @@ _SCRIPT = Path(__file__).resolve().parents[1] / "scripts/private_chapter_externa
 
 
 @pytest.mark.parametrize(
+    ("diagnostics", "exit_code"),
+    [
+        ({"reason": "A revised diagnostic.", "next_action": "Review the revised audit."}, 0),
+        ({"reason": "A revised diagnostic."}, 0),
+        ({"next_action": "x" * 128}, 0),
+        ({"reason": None}, 2),
+        ({"next_action": ["Review the audit."]}, 2),
+        ({"reason": "x" * 129}, 2),
+        ({"next_action": "x" * 129}, 2),
+        ({"extra": "Unexpected field."}, 2),
+    ],
+)
+def test_supervisor_status_fallback_validates_diagnostic_shape(
+    tmp_path: Path, diagnostics: dict[str, object], exit_code: int
+) -> None:
+    shell = _SCRIPT.read_text(encoding="utf-8")
+    fallback, _ = shell.split('\n\' "$session/safe-status.json"', 1)
+    validator = fallback.rsplit("bounded python3 -c '\n", 1)[1]
+    row = {"recovery_state": "AWAITING_REVIEW", "last_subphase": "AWAITING_HUMAN_REVIEW"}
+    status = {
+        "schema": "clipper-private-chapter-safe-recovery-v1",
+        "status": "PRIVATE_CHAPTER_RECOVERY_CHECKPOINT_ONLY",
+        "chapters": {"1": {**row, **diagnostics}, "7": row},
+        "files_retrieved": False,
+        "publish_eligible": False,
+    }
+    source = tmp_path / "input.json"
+    target = tmp_path / "safe-status.json"
+    source.write_text(json.dumps(status), encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-c", validator, str(source), str(target)], check=False
+    )
+    assert result.returncode == exit_code
+    if exit_code == 0:
+        assert target.read_bytes() == source.read_bytes()
+    else:
+        assert not target.exists()
+
+
+@pytest.mark.parametrize(
     "hang",
     [
         "ssh",
@@ -323,6 +363,7 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
                 "runtime_journal_status": "AWAITING_HUMAN_REVIEW",
                 "retrieval_status": "INVENTORY_VERIFIED_NOT_RETRIEVED",
                 "last_verified_artifact_identities": {"brief_identity": "a" * 64},
+                "reason": "The review needs a fresh audit.",
             }
             manifests.append(
                 {"chapter": number, "inventory_status": "VERIFIED", "files": scoped[number]}
@@ -479,7 +520,7 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
     }
     response = tmp_path / "synthetic-remote-recovery-result.json"
     response.write_text(json.dumps(receipt), encoding="utf-8")
-    if scenario in {"one_complete_one_failed", "all_ready"}:
+    if scenario in {"brief_only", "one_complete_one_failed", "all_ready"}:
         # Exercise the owner's EXACT bounded Python TAR verifier in isolation;
         # the shell's fallback intentionally hides its private error details.
         content = _SCRIPT.read_text(encoding="utf-8")
@@ -502,6 +543,7 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
             check=False,
         )
         assert direct.returncode == 0, (direct.stderr, direct.stdout)
+        assert (tmp_path / "direct-safe-status.json").read_bytes() == safe_bytes
     fake_bin = tmp_path / "commands"
     fake_bin.mkdir()
     fake_gh = fake_bin / "gh"

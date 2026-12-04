@@ -12,6 +12,7 @@ import sys
 import tarfile
 from contextlib import nullcontext
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1720,7 +1721,7 @@ def test_constrained_audit_receipt_replays_only_under_matching_switch(
     completions.assert_not_called()
     reconcile_calls.assert_not_called()
     with monkeypatch.context() as updated:
-        updated.setattr(hybrid, "CONSTRAINED_AUDIT_CONTRACT", "clipper-hybrid-audit-constrained-v3")
+        updated.setattr(hybrid, "CONSTRAINED_AUDIT_CONTRACT", "future-constrained-audit-contract")
         with pytest.raises(chapter.ChapterStop, match=r"audit contract changed.*fresh audit"):
             chapter.evaluate_hybrid_chapter(
                 runner,
@@ -1743,6 +1744,34 @@ def test_constrained_audit_receipt_replays_only_under_matching_switch(
     )
     assert baseline_replayed["brief_payload_sha256"] == baseline["brief_payload_sha256"]
     assert {path: path.read_bytes() for path in baseline_paths} == baseline_bytes
+    completions.assert_not_called()
+    reconcile_calls.assert_not_called()
+
+    monkeypatch.setattr(hybrid, "audit_contract", lambda _: "future-unconstrained-audit-contract")
+    with pytest.raises(chapter.StaleReviewedAudit, match=r"audit contract changed.*fresh audit"):
+        chapter.evaluate_hybrid_chapter(
+            runner, selected, section, expected_brief_identity=baseline["brief_identity"], **args
+        )
+    completions.assert_not_called()
+    reconcile_calls.assert_not_called()
+    fresh = chapter.evaluate_hybrid_chapter(runner, selected, section, **args)
+    assert fresh["brief_payload_sha256"] == baseline["brief_payload_sha256"]
+    assert fresh["audit_identities"] != baseline["audit_identities"]
+    assert fresh["brief_identity"] != baseline["brief_identity"]
+    fresh_paths = [
+        path
+        for path in audit_root.glob("*/validated.json")
+        if json.loads(path.read_bytes())["artifact_identity"] in fresh["audit_identities"]
+    ]
+    assert sorted(json.loads(path.read_bytes())["raw_sha256"] for path in fresh_paths) == sorted(
+        json.loads(path.read_bytes())["raw_sha256"] for path in baseline_paths
+    )
+    completions.reset_mock()
+    reconcile_calls.reset_mock()
+    with pytest.raises(chapter.StaleReviewedAudit, match=chapter.STALE_AUDIT_REASON):
+        chapter.evaluate_hybrid_chapter(
+            runner, selected, section, expected_brief_identity=baseline["brief_identity"], **args
+        )
     completions.assert_not_called()
     reconcile_calls.assert_not_called()
 
@@ -2420,6 +2449,7 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     constrained_json: bool,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     runner, manifest, inputs = _private_setup(
         tmp_path, monkeypatch, paragraphs=30 if constrained_json else 12
@@ -2596,6 +2626,21 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
                 assert (
                     outcome["next_action"] == "Run a fresh audit and obtain new human beat review."
                 )
+            assert (
+                chapter_host.main(
+                    [
+                        "hybrid-resume",
+                        "--artifact-root",
+                        str(runner.root),
+                        "--manifest",
+                        str(manifest),
+                        "--codespace-created-at",
+                        (datetime.now(UTC) - timedelta(minutes=1)).isoformat(),
+                    ]
+                )
+                == 2
+            )
+            assert json.loads(capsys.readouterr().out)["chapters"] == blocked["chapters"]
             chapter_host.private_recovery_archive(runner.root)
             archive = runner.root / "book-candidates/private-host/chapter-recovery.tar"
             with tarfile.open(archive) as recovered:
@@ -4920,8 +4965,34 @@ def test_reconcile_refuses_to_omit_nearly_all_source_text() -> None:
             _keep_only(ledger, {"s0001", "s0002"}),
         )
     kept = {"s0001", "s0003"}
-    brief = hybrid.reconcile(response(sorted(kept)), ledger, argument, _keep_only(ledger, kept))
+    enough_text = response(sorted(kept))
+    enough_text["beats"][1]["spans"][0]["end"] = 400
+    brief = hybrid.reconcile(enough_text, ledger, argument, _keep_only(ledger, kept))
     assert len(brief["beats"]) == len(kept)
+
+
+def test_constrained_retention_excludes_host_omissions() -> None:
+    short_sources = ["Choices shape the result.", "The result shapes choices."]
+    long_source = "Examples illustrate the choices. " * 40
+    note = "* " + "Supplementary detail. " * 270
+    ledger = _constrained_ledger(8, [*short_sources, long_source, *([note] * 5)])
+
+    with model_profile.use(replace(model_profile.active(), constrain_audit_json=True)):
+        audits = _stored_audits(ledger, {}, set())
+        groups = hybrid.constrained_beat_plan(ledger, audits, 20)
+        response = {**_prose(groups), "amendments": [], "resolutions": []}
+        brief = hybrid.reconcile(response, ledger, _argument(ledger), audits)
+        assert {span["id"] for beat in brief["beats"] for span in beat["spans"]} == {
+            "s0001",
+            "s0002",
+            "s0003",
+        }
+
+        audits = _stored_audits(ledger, {}, {"s0003"})
+        groups = hybrid.constrained_beat_plan(ledger, audits, 20)
+        response = {**_prose(groups), "amendments": [], "resolutions": []}
+        with pytest.raises(hybrid.HybridStop, match="omits nearly all source text"):
+            hybrid.reconcile(response, ledger, _argument(ledger), audits)
 
 
 def test_quote_folds_curly_apostrophes_to_exact_ledger_offsets() -> None:
@@ -5199,15 +5270,15 @@ def test_constrained_audit_schema_has_only_enum_strings() -> None:
 
 @pytest.mark.parametrize("eligible_text", ["x" * hybrid.MAX_SPAN_CHARS, ""])
 def test_constrained_audit_schema_choices_and_all_omit_validation(eligible_text: str) -> None:
-    units, gaps, ordered = _original(3)
+    units, _, ordered = _original(3)
     for unit, source_text in zip(units, [eligible_text, "", " "], strict=True):
         unit.update(text=source_text, text_sha256=hashlib.sha256(source_text.encode()).hexdigest())
-    ledger = hybrid.freeze(units, gaps, ordered, {"chapter": 1})
+    ledger = hybrid.freeze(units, [], ordered[:-1], {"chapter": 1})
     (window,) = hybrid.audit_windows(ledger)
     schema = hybrid.audit_reply_schema(window)
     rows = schema["properties"]["decisions"]["items"]
     reply = _minimal_audit(ledger, window)
-    for row, row_schema in zip(reply["decisions"][:-1], rows[:-1], strict=True):
+    for row, row_schema in zip(reply["decisions"], rows, strict=True):
         omit = row_schema["anyOf"][1] if "anyOf" in row_schema else row_schema
         assert omit["properties"]["decision"]["enum"] == ["omit"]
         assert omit["properties"]["reason"]["enum"] == [hybrid.OMIT_REASON]
@@ -5339,7 +5410,7 @@ def test_long_unit_is_rejected_only_by_constrained_audit(
             assert "unconstrained audit profile" in outcome["next_action"]
         request.assert_not_called()
     else:
-        ledger = hybrid.freeze(units, gaps, ordered, {"chapter": 1})
+        ledger = hybrid.freeze(units, [], ordered[:-1], {"chapter": 1})
         (window,) = hybrid.audit_windows(ledger)
         reply = _minimal_audit(ledger, window)
         row = reply["decisions"][0]
@@ -5354,13 +5425,12 @@ def test_long_unit_is_rejected_only_by_constrained_audit(
             hybrid.validate_audit(reply, ledger, window)
 
 
-def test_constrained_audit_rejects_real_run_all_omit_and_guides_retry() -> None:
-    units, gaps, ordered = _original(7)
-    ledger = hybrid.freeze(units, gaps, ordered[-1:] + ordered[:-1], {"chapter": 1})
+def test_constrained_audit_rejects_gap_free_all_omit_and_guides_retry() -> None:
+    units, _, ordered = _original(7)
+    ledger = hybrid.freeze(units, [], ordered[:-1], {"chapter": 1})
     (window,) = hybrid.audit_windows(ledger)
     reply = _minimal_audit(ledger, window)
-    gap, *text_rows = reply["decisions"]
-    assert gap["reason"] == hybrid.GAP_REASON
+    text_rows = reply["decisions"]
     assert len(text_rows) == 7
     for row in text_rows:
         del row["beat_role"]
@@ -5485,3 +5555,60 @@ def test_parallel_cut_left_alone_when_nothing_fits() -> None:
     hybrid._keep_parallel_openers_together(slices, starts, retained)
     assert slices[0][0] == 0
     assert slices[-1][1] == end
+
+
+def test_unconstrained_audit_accepts_reversed_mixed_window() -> None:
+    ledger = _ledger(1)
+    (window,) = hybrid.audit_windows(ledger)
+    (reply,) = _audit_outputs(ledger)
+    reply["decisions"].reverse()
+    checked = hybrid.validate_audit(reply, ledger, window)
+    assert [(row["id"], row["decision"]) for row in checked["decisions"]] == [
+        ("s0002", "omit"),
+        ("s0001", "keep"),
+    ]
+
+
+def test_reconcile_allows_omitted_heading_in_mixed_window() -> None:
+    units, gaps, ordered = _original(hybrid.MAX_CORE_UNITS + 1)
+    heading_text = "CHAPTER SUMMARY"
+    units[-1].update(
+        text=heading_text, text_sha256=hashlib.sha256(heading_text.encode()).hexdigest()
+    )
+    ledger = hybrid.freeze(units, gaps, ordered, {"chapter": 1})
+    first, mixed = hybrid.audit_windows(ledger)
+    heading, gap = mixed["core_ids"]
+    keep = set(first["core_ids"])
+    audits = _keep_only(ledger, keep)
+    response = _reconciliation(ledger)
+    (beat,) = response["beats"]
+    spans = [span for span in beat["spans"] if span["id"] in keep]
+    response["beats"] = [
+        {**beat, "spans": spans[:4]},
+        {**beat, "beat_id": "beat-002", "spans": spans[4:]},
+    ]
+    brief = hybrid.reconcile(response, ledger, _argument(ledger), audits)
+    assert {row["id"] for row in brief["coverage"] if row["decision"] == "omit"} == {
+        heading,
+        gap,
+    }
+
+
+@pytest.mark.parametrize("constrained_json", [False, True])
+def test_reconcile_rejects_all_text_omitted_in_mixed_window(constrained_json: bool) -> None:
+    ledger = _ledger(3)
+    (window,) = hybrid.audit_windows(ledger)
+    reply = _minimal_audit(ledger, window)
+    assert reply["decisions"][-1]["reason"] == hybrid.GAP_REASON
+    for row in reply["decisions"][:-1]:
+        row.pop("beat_role")
+        row.update(decision="omit", evidence=[], reason=hybrid.OMIT_REASON)
+    if constrained_json:
+        assert _audit_parser_accepts(hybrid.audit_reply_schema(window), reply)
+    hybrid.validate_audit(reply, ledger, window, constrained_json=constrained_json)
+    response = _reconciliation(ledger)
+    with (
+        model_profile.use(replace(model_profile.active(), constrain_audit_json=constrained_json)),
+        pytest.raises(hybrid.HybridStop, match=r"^ALL_TEXT_OMITTED$"),
+    ):
+        hybrid.reconcile(response, ledger, _argument(ledger), [reply])

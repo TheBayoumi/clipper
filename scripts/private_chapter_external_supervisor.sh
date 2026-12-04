@@ -645,9 +645,11 @@ with tarfile.open(archive_path, mode="r:") as source:
     allowed = {"recovery_state","last_subphase","runtime_journal_status",
                "retrieval_status","last_verified_artifact_identities",
                "bundle_sha256","scope_sha256","committed_phase_event_sha256",
-               "output_manifest_sha256"}
+               "output_manifest_sha256","reason","next_action"}
     for chapter in safe["chapters"].values():
         if (not isinstance(chapter, dict) or not set(chapter).issubset(allowed)
+            or any(not isinstance(chapter[field], str) or len(chapter[field]) > 128
+                   for field in ("reason","next_action") if field in chapter)
             or chapter.get("recovery_state") not in {"NEVER_STARTED","IN_FLIGHT","INTERRUPTED","AWAITING_REVIEW","READY","INCOMPLETE"}
             or not isinstance(chapter.get("last_subphase"), str)
             or len(chapter["last_subphase"]) > 64
@@ -1238,9 +1240,11 @@ if set(x) != {"schema","status","chapters","files_retrieved","publish_eligible"}
 allowed={"recovery_state","last_subphase","runtime_journal_status",
          "retrieval_status","last_verified_artifact_identities",
          "bundle_sha256","scope_sha256","committed_phase_event_sha256",
-         "output_manifest_sha256"}
+         "output_manifest_sha256","reason","next_action"}
 for chapter in x["chapters"].values():
     if (not isinstance(chapter,dict) or not set(chapter).issubset(allowed)
+        or any(not isinstance(chapter[field], str) or len(chapter[field]) > 128
+               for field in ("reason","next_action") if field in chapter)
         or chapter.get("recovery_state") not in {"NEVER_STARTED","IN_FLIGHT","INTERRUPTED","AWAITING_REVIEW","READY"}
         or not isinstance(chapter.get("last_subphase"),str)
         or len(chapter["last_subphase"]) > 64): sys.exit(2)

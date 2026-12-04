@@ -38,52 +38,67 @@ def test_gpt1_20_degeneracy_boundaries() -> None:
     assert not _accepts(_links(list(range(2, 12)), ["ASSERTION"] * 9 + ["COUNTEREXAMPLE"]))
 
 
-def test_gpt1_21_retention_boundary() -> None:
-    def span(sid: str) -> dict[str, object]:
-        return {"id": sid, "start": 0, "end": 10, "role": "ASSERTION"}
-
-    def run(kept_length: int, expected_share: float) -> list[dict[str, object]]:
-        texts = ["x" * kept_length] * 2 + ["x" * 150] * 5 + ["x" * (250 - 2 * kept_length)]
-        units = [
-            {
-                "source_id": f"u{i}",
-                "kind": "CANONICAL_WORK_UNIT",
-                "text": text,
-                "text_sha256": hashlib.sha256(text.encode()).hexdigest(),
-            }
-            for i, text in enumerate(texts, 1)
-        ]
-        ledger = hybrid.freeze(units, [], [unit["source_id"] for unit in units], {"chapter": 1})
-        ids = ["s0001", "s0002"]
-        assert len(hybrid.audit_windows(ledger)) == 1
-        total_chars = sum(len(entry["text"].strip()) for entry in ledger["entries"])
-        kept_chars = sum(
-            len(entry["text"].strip()) for entry in ledger["entries"] if entry["id"] in ids
-        )
-        assert total_chars == 1000
-        assert kept_chars / total_chars == expected_share
-        resp = {
-            "argument": "a",
-            "amendments": [],
-            "resolutions": [],
-            "beats": [
-                {
-                    "beat_id": f"beat-{i:03d}",
-                    "spans": [span(s)],
-                    "meaning": "m",
-                    "qualification": "",
-                    "causal_link": "c",
-                    "essential": True,
-                }
-                for i, s in enumerate(ids, 1)
-            ],
+@pytest.mark.parametrize(
+    ("unit_chars", "cited_chars", "total_chars", "expected_cited"),
+    [(500, 24, 1000, 49), (500, 25, 1000, 51), (1000, 3, 2000, 6)],
+)
+def test_gpt1_21_retention_boundary(
+    unit_chars: int, cited_chars: int, total_chars: int, expected_cited: int
+) -> None:
+    text = "x" * unit_chars
+    units = [
+        {
+            "source_id": f"u{i}",
+            "kind": "CANONICAL_WORK_UNIT",
+            "text": text,
+            "text_sha256": hashlib.sha256(text.encode()).hexdigest(),
         }
-        arg = {"hypothesis": "h", "questions": [], "source_links": [span("s0001")]}
-        return hybrid.reconcile(resp, ledger, arg, _keep_only(ledger, set(ids)))["beats"]
+        for i in (1, 2)
+    ]
+    ledger = hybrid.freeze(units, [], [unit["source_id"] for unit in units], {"chapter": 1})
+    assert len(hybrid.audit_windows(ledger)) == 1
+    assert sum(len(entry["text"]) for entry in ledger["entries"]) == total_chars
 
-    with pytest.raises(hybrid.HybridStop, match="omits nearly all source text"):
-        run(20, 0.04)
-    assert len(run(30, 0.06)) == 2
+    def span(sid: str, start: int, end: int) -> dict[str, str | int]:
+        return {"id": sid, "start": start, "end": end, "role": "ASSERTION"}
+
+    # Overlap on the first unit must contribute only once.
+    first = [span("s0001", 0, cited_chars)]
+    if cited_chars > 3:
+        first.append(span("s0001", 1, cited_chars + 1))
+    second = [span("s0002", 0, cited_chars)]
+    assert (
+        sum(
+            len(set().union(*(range(int(s["start"]), int(s["end"])) for s in spans)))
+            for spans in (first, second)
+        )
+        == expected_cited
+    )
+    response = {
+        "argument": "a",
+        "amendments": [],
+        "resolutions": [],
+        "beats": [
+            {
+                "beat_id": f"beat-{i:03d}",
+                "spans": spans,
+                "meaning": "m",
+                "qualification": "",
+                "causal_link": "c",
+                "essential": True,
+            }
+            for i, spans in enumerate((first, second), 1)
+        ],
+    }
+    arg = {"hypothesis": "h", "questions": [], "source_links": [first[0]]}
+    audits = _keep_only(ledger, {"s0001", "s0002"})
+
+    assert hybrid.MIN_KEPT_SHARE == 0.05
+    if expected_cited / total_chars < 0.05:
+        with pytest.raises(hybrid.HybridStop, match="omits nearly all source text"):
+            hybrid.reconcile(response, ledger, arg, audits)
+    else:
+        assert len(hybrid.reconcile(response, ledger, arg, audits)["beats"]) == 2
 
 
 def test_gpt1_22_nested_profile_mutation_cannot_change_fingerprint() -> None:

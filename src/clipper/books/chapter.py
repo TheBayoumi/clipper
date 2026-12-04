@@ -1896,10 +1896,8 @@ def _stage(
         )
         return validated, artifact_key, provenance, 0
     if replay_only:
-        if (
-            contract_version is not None
-            and contract_version.split("/")[-1] == chapter_hybrid.CONSTRAINED_AUDIT_CONTRACT
-        ):
+        audit_contract = chapter_hybrid.audit_contract(model_profile.active().constrain_audit_json)
+        if contract_version is not None and contract_version.rsplit("/", 1)[-1] == audit_contract:
             raise StaleReviewedAudit(
                 "Cannot resume the reviewed chapter because the audit contract changed "
                 "or the current audit artifact is unavailable. "
@@ -3132,11 +3130,11 @@ def _evaluate_hybrid_chapter(
             return retry, key
 
         contract_version = f"clipper-hybrid-{request_stage}-v1"
-        constrained_audit = model_profile.active().constrain_audit_json
+        audit_contract = chapter_hybrid.audit_contract(model_profile.active().constrain_audit_json)
         if request_stage == "audit":
-            contract_version = chapter_hybrid.audit_contract(constrained_audit)
-        elif request_stage == "reconcile" and constrained_audit:
-            contract_version += f"/{chapter_hybrid.CONSTRAINED_AUDIT_CONTRACT}"
+            contract_version = audit_contract
+        elif request_stage == "reconcile":
+            contract_version += f"/{audit_contract}"
         result = _stage(
             root,
             name,
@@ -3454,9 +3452,7 @@ def _evaluate_hybrid_chapter(
     if brief_origin != argument_origin:
         raise ChapterStop("hybrid final reconciliation producer provenance changed")
     if expected_brief_identity is not None and brief_key != expected_brief_identity:
-        if model_profile.active().constrain_audit_json:
-            raise StaleReviewedAudit(STALE_AUDIT_REASON)
-        raise ChapterStop("journaled hybrid brief identity changed on replay")
+        raise StaleReviewedAudit(STALE_AUDIT_REASON)
     summary.update(
         {
             "status": "AWAITING_HUMAN_CHAPTER_BEAT_REVIEW",
