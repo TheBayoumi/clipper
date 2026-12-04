@@ -42,7 +42,7 @@ jobs:
       MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET_2 }}
       MODAL_ENVIRONMENT: main
       # No profile fallback: credentials come from the two variables above or the run stops.
-      MODAL_CONFIG_PATH: ${{ runner.temp }}/absent-modal.toml
+      MODAL_CONFIG_PATH: /tmp/absent-modal.toml
       PYTHONUNBUFFERED: "1"
       HF_HUB_DISABLE_TELEMETRY: "1"
     steps:
