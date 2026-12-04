@@ -70,7 +70,10 @@ jobs:
           cache: pip
 
       - run: python -m pip install --upgrade pip
-      - run: python -m pip install -e ".[dev,modal]"
+      # `dev` pins transformers==4.57.3, which needs huggingface-hub<1.0, and the `modal`
+      # extra needs huggingface-hub>=1.24. They cannot resolve together, and the probe
+      # needs neither transformers nor the test tooling: it talks to vLLM in the container.
+      - run: python -m pip install -e ".[modal]"
 
       - name: Refuse any workspace that is not slot 2
         run: |
@@ -117,7 +120,9 @@ jobs:
 
       - name: Billing after the run
         if: always()
-        run: modal billing summary | tee billing-after.txt
+        run: |
+          set -euo pipefail
+          modal billing summary | tee billing-after.txt
 
       - uses: actions/upload-artifact@v4
         if: always()
