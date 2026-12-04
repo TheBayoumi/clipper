@@ -69,7 +69,24 @@ image's `transformers` 5.22.2 and `torch` 2.14.0 satisfy vLLM's own pins. So the
 inside vLLM's inspection step on the GPU, not a missing model and not the container plumbing.
 
 The probe now catches the load and returns the traceback as a string (`PROBE_LOAD_FAILED`),
-so the next run either produces numbers or says exactly what the engine objects to.
+so a failed run names its own cause instead of losing it in serialisation.
+
+### Root cause of that failure (found 2026-12-04, 02:13, CPU only)
+
+vLLM inspects a model architecture by running a subprocess,
+`python -m vllm.model_executor.models.registry`, and raises its generic "failed to be
+inspected" over whatever that subprocess did. The subprocess is a fresh interpreter, so it
+only sees what the environment gives it, and in this container it could not import `vllm` at
+all: `ModuleNotFoundError: No module named 'vllm'`. The architecture was never the problem.
+
+The fix is in `_ensure_image_packages`: the image's site-packages go into `PYTHONPATH` as
+well as `sys.path`, so child processes inherit them. Verified without a GPU on the same
+image - `EngineArgs(...).create_model_config()` for this checkpoint, the exact call that
+failed on the GPU, now returns `model_config: ok`.
+
+No GPU run has confirmed the decode numbers since. Modal work on the `mahmoud-bayoumi-mm`
+workspace stopped on 2026-12-04 at 03:07 at the owner's instruction, so the next launch
+needs his go-ahead, not just a green check.
 
 ## llama.cpp probe
 
