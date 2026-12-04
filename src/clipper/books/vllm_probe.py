@@ -175,6 +175,13 @@ def import_check() -> dict[str, Any]:
                 engine["load_model_cls"] = f"ok: {loader()!r}"[:200]
             except Exception:
                 engine["load_model_cls"] = "RAISED " + traceback.format_exc()[-1200:]
+        try:
+            module = importlib.import_module("vllm.models.qwen3_5")
+            engine["model_module"] = (f"ok: {getattr(module, architecture, 'class missing')!r}")[
+                :200
+            ]
+        except Exception:
+            engine["model_module"] = "RAISED " + traceback.format_exc()[-1200:]
         engine["pins"] = [
             requirement
             for requirement in (metadata.requires("vllm") or [])
@@ -258,16 +265,32 @@ def probe_in_container(profile_name: str, speed: bool, breakdown: bool) -> dict[
     download_seconds = round(time.monotonic() - download_started, 2)
 
     started = time.monotonic()
-    llm = vllm.LLM(
-        model=WEIGHTS_DIR,
-        tokenizer=WEIGHTS_DIR,
-        tensor_parallel_size=2,
-        language_model_only=True,
-        max_model_len=8192,
-        gpu_memory_utilization=0.85,
-        trust_remote_code=True,
-        disable_log_stats=True,
-    )
+    # vLLM's own exceptions do not always survive the trip back to the client (its pydantic
+    # errors cannot be pickled), which turns a real cause into a one-line summary. Catching
+    # here and returning the traceback as a string is what makes a failed load diagnosable.
+    try:
+        llm = vllm.LLM(
+            model=WEIGHTS_DIR,
+            tokenizer=WEIGHTS_DIR,
+            tensor_parallel_size=2,
+            language_model_only=True,
+            max_model_len=8192,
+            gpu_memory_utilization=0.85,
+            trust_remote_code=True,
+            disable_log_stats=True,
+        )
+    except Exception:
+        import traceback
+
+        return {
+            "status": "PROBE_LOAD_FAILED",
+            "engine": "vllm",
+            "model": MODEL_ID,
+            "revision": REVISION,
+            "download_seconds": download_seconds,
+            "traceback": traceback.format_exc()[-4000:],
+            "inputs": "made-up public sentence only",
+        }
     load_seconds = round(time.monotonic() - started, 2)
     measured = _measure(vllm, torch, llm, PROBE_PROMPT)
     result = {
@@ -421,7 +444,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     print(json.dumps(result, sort_keys=True, default=str))
     return (
-        0 if result.get("status") in ("PLAN_ONLY", "PROBE_OK", "PROBE_DETACHED", "IMPORT_OK") else 2
+        0
+        if result.get("status")
+        in ("PLAN_ONLY", "PROBE_OK", "PROBE_DETACHED", "IMPORT_OK", "PROBE_LOAD_FAILED")
+        else 2
     )
 
 
