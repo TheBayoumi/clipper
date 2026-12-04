@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import importlib.metadata
+import logging
 import os
 import subprocess
 import sys
+import tempfile
 import types
 from pathlib import Path
 from typing import Any
@@ -79,3 +82,49 @@ def test_probe_load_failure_returns_container_log(
         assert isinstance(result["download_seconds"], float)
     else:
         assert result["download_seconds"] is None
+
+
+def test_probe_caps_engine_sequences(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sequence_limits: list[int] = []
+
+    def configure_engine(*, max_num_seqs: int, **kwargs: Any) -> types.SimpleNamespace:
+        sequence_limits.append(max_num_seqs)
+        return types.SimpleNamespace(create_model_config=lambda: None)
+
+    monkeypatch.setattr(vllm_probe, "_ensure_image_packages", lambda: [])
+    monkeypatch.setattr(vllm_probe, "_measure", lambda *args: {})
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "test")
+    monkeypatch.setattr(importlib.metadata, "requires", lambda name: [])
+    monkeypatch.setenv("VLLM_LOGGING_LEVEL", "INFO")
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        types.SimpleNamespace(
+            cuda=types.SimpleNamespace(get_device_name=lambda index: "L4", device_count=lambda: 2),
+            version=types.SimpleNamespace(cuda="test"),
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "vllm", types.SimpleNamespace(LLM=configure_engine))
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.engine.arg_utils",
+        types.SimpleNamespace(EngineArgs=configure_engine),
+    )
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.models.registry", types.SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        types.SimpleNamespace(snapshot_download=lambda *a, **kw: None),
+    )
+    monkeypatch.setitem(sys.modules, "transformers", None)
+
+    assert (
+        vllm_probe.probe_in_container("test", speed=False, breakdown=False)["status"] == "PROBE_OK"
+    )
+    assert vllm_probe.import_check()["engine"]["model_config"] == "ok"
+    assert sequence_limits == [vllm_probe.MAX_NUM_SEQS] * 2
+    assert all(1 <= limit <= 40 for limit in sequence_limits)

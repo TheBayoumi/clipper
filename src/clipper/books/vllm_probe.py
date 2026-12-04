@@ -30,6 +30,9 @@ PROBE_PROMPT = "Reply with one short sentence about why the sky looks blue."
 PROBE_TOKENS = 24  # same short generate as the transformers probe
 TIMED_TOKENS = 256  # same timed decode length as the transformers probe
 BREAKDOWN_TOKENS = 64  # same short decode length as the transformers breakdown
+# CUDA graph capture failed: max_num_seqs (256) exceeds available Mamba cache blocks (40).
+# The batch-1 decode probe needs only one block, so 32 leaves headroom.
+MAX_NUM_SEQS = 32
 MAX_TIMEOUT = 1800  # vLLM needs longer than the transformers probe: graph capture is slow
 DEFAULT_ACCELERATOR = "L4:2"
 WEIGHTS_DIR = "/root/hf/Qwen3.6-35B-A3B-FP8"
@@ -208,6 +211,7 @@ def import_check() -> dict[str, Any]:
                 tokenizer=MODEL_ID,
                 trust_remote_code=True,
                 tensor_parallel_size=2,
+                max_num_seqs=MAX_NUM_SEQS,
                 language_model_only=True,
                 max_model_len=8192,
             )
@@ -352,6 +356,7 @@ def probe_in_container(profile_name: str, speed: bool, breakdown: bool) -> dict[
                 model=WEIGHTS_DIR,
                 tokenizer=WEIGHTS_DIR,
                 tensor_parallel_size=2,
+                max_num_seqs=MAX_NUM_SEQS,
                 language_model_only=True,
                 max_model_len=8192,
                 gpu_memory_utilization=0.85,
