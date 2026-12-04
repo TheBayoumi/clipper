@@ -112,6 +112,9 @@ jobs:
           fi
 
       - name: Run the probe with the client alive
+        env:
+          PROBE_TIMEOUT_SECONDS: ${{ inputs.timeout_seconds }}
+          PROBE_MAX_NUM_SEQS: ${{ inputs.max_num_seqs }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/probe-journal"
@@ -120,8 +123,8 @@ jobs:
             --workspace mahmoud-bayoumi-bb \
             --speed \
             --breakdown \
-            --timeout-seconds "${{ inputs.timeout_seconds }}" \
-            --max-num-seqs "${{ inputs.max_num_seqs }}" \
+            --timeout-seconds "$PROBE_TIMEOUT_SECONDS" \
+            --max-num-seqs "$PROBE_MAX_NUM_SEQS" \
             --journal-root "$RUNNER_TEMP/probe-journal" \
             | tee probe-result.json
 

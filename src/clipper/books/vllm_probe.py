@@ -33,6 +33,7 @@ BREAKDOWN_TOKENS = 64  # same short decode length as the transformers breakdown
 # CUDA graph capture failed: max_num_seqs (256) exceeds available Mamba cache blocks (40).
 # The decode probe needs one sequence, which limits KV cache demand on the two L4s.
 MAX_NUM_SEQS = 8
+MAX_SUPPORTED_NUM_SEQS = 40  # Mamba cache block count for CUDA graph capture
 MAX_TIMEOUT = 1800  # vLLM needs longer than the transformers probe: graph capture is slow
 DEFAULT_ACCELERATOR = "L4:2"
 WEIGHTS_DIR = "/root/hf/Qwen3.6-35B-A3B-FP8"
@@ -286,7 +287,11 @@ def import_check(max_num_seqs: int = MAX_NUM_SEQS) -> dict[str, Any]:
 
 
 def _measure(vllm: Any, torch: Any, llm: Any, prompt: str) -> dict[str, Any]:
-    """Warm up, then time the same decode lengths the transformers probe reports."""
+    """Warm up, then time the same decode lengths the transformers probe reports.
+
+    Device-wide used memory is sampled after each generate returns, so the reported peak
+    is a lower bound on the true peak, not a captured high-water mark.
+    """
     sampling = vllm.SamplingParams
     device_count = torch.cuda.device_count()
     peak_used_bytes = [0] * device_count
@@ -298,7 +303,7 @@ def _measure(vllm: Any, torch: Any, llm: Any, prompt: str) -> dict[str, Any]:
             [prompt], sampling(temperature=0.0, max_tokens=tokens, ignore_eos=True)
         )
         elapsed = time.monotonic() - started
-        # Device-wide usage includes the engine's worker subprocesses.
+        # Post-generate device-wide usage gives a lower bound, not a high-water mark.
         for index in range(device_count):
             free, total = torch.cuda.mem_get_info(index)
             peak_used_bytes[index] = max(peak_used_bytes[index], total - free)
@@ -323,6 +328,10 @@ def _measure(vllm: Any, torch: Any, llm: Any, prompt: str) -> dict[str, Any]:
         "breakdown": breakdown,
         "timed_256": timed,
         "peak_gib_per_gpu": [round(used / 1024**3, 2) for used in peak_used_bytes],
+        "peak_gib_per_gpu_basis": (
+            "device-wide used memory sampled after each generate returns; "
+            "lower bound, not a high-water mark"
+        ),
         "total_gib_per_gpu": [round(total / 1024**3, 2) for total in total_bytes],
     }
 
@@ -510,6 +519,10 @@ def run(
     workspace: str | None = None,
     max_num_seqs: int = MAX_NUM_SEQS,
 ) -> dict[str, Any]:
+    if type(max_num_seqs) is not int or not 1 <= max_num_seqs <= MAX_SUPPORTED_NUM_SEQS:
+        raise ValueError(
+            f"max_num_seqs must be an integer in 1..{MAX_SUPPORTED_NUM_SEQS}, got {max_num_seqs!r}"
+        )
     # Imported here, not at module scope: the GPU container imports this module to run
     # `probe_in_container`, and the private-phase package needs the pinned stack's
     # dependencies (yaml, numpy, opencv), which the vLLM image does not carry.

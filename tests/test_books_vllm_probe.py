@@ -176,6 +176,28 @@ def test_probe_caps_engine_sequences_and_reports_cutlass(
     assert sequence_limits == [3, 3]
 
 
+@pytest.mark.parametrize("max_num_seqs", [0, 41, 256, 1.5, True])
+def test_run_rejects_invalid_sequence_limits_before_launch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, max_num_seqs: Any
+) -> None:
+    def unexpected_client(workspace: str) -> None:
+        pytest.fail("invalid sequence limit reached client creation")
+
+    monkeypatch.setattr(vllm_probe, "_probe_client", unexpected_client)
+    with pytest.raises(ValueError, match=rf"1\.\.40, got {max_num_seqs!r}$"):
+        vllm_probe.run("test", 1800, execute=True, journal_root=tmp_path, max_num_seqs=max_num_seqs)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("max_num_seqs", [1, 8, 40])
+def test_run_accepts_valid_sequence_limits(max_num_seqs: int) -> None:
+    plan = vllm_probe.run("test", 1800, execute=False, max_num_seqs=max_num_seqs)
+
+    assert plan["status"] == "PLAN_ONLY"
+    assert plan["max_num_seqs"] == max_num_seqs
+
+
 def test_measure_samples_device_wide_memory_after_each_run() -> None:
     gib = 1024**3
     totals = (24 * gib - gib // 8, 20 * gib)
@@ -207,4 +229,8 @@ def test_measure_samples_device_wide_memory_after_each_run() -> None:
 
     assert samples == [(tokens, index) for tokens in free_by_tokens for index in range(2)]
     assert measured["peak_gib_per_gpu"] == [19.88, 17.88]
+    assert measured["peak_gib_per_gpu_basis"] == (
+        "device-wide used memory sampled after each generate returns; "
+        "lower bound, not a high-water mark"
+    )
     assert measured["total_gib_per_gpu"] == [23.88, 20.0]
