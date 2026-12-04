@@ -21,6 +21,7 @@ LEDGER_SCHEMA = "clipper-chapter-hybrid-source-ledger-v1"
 ARGUMENT_SCHEMA = "clipper-chapter-hybrid-argument-v1"
 ARGUMENT_BATCH_SCHEMA = "clipper-chapter-hybrid-argument-batch-v1"
 AUDIT_SCHEMA = "clipper-chapter-hybrid-local-audit-v1"
+CONSTRAINED_AUDIT_CONTRACT = "clipper-hybrid-audit-constrained-v2"
 BRIEF_SCHEMA = "clipper-chapter-hybrid-brief-v1"
 REVIEW_SCHEMA = "clipper-chapter-hybrid-human-review-v1"
 MAX_ENTRIES = 128
@@ -95,9 +96,9 @@ MAX_SPAN_CHARS = 7000
 class HybridStop(ValueError):
     """A sanitized, fail-closed source or model-contract error.
 
-    ``diagnostics`` optionally lists source-free per-citation failures
-    (where, index, id or None, code) for bounded retry feedback. It never
-    carries model text and is not part of the error message.
+    ``diagnostics`` optionally holds structured failure details. Retry feedback
+    accepts only source-free per-citation records (where, index, id or None,
+    code). Diagnostics never carry model text or form part of the error message.
     """
 
     def __init__(
@@ -145,6 +146,13 @@ _CODES = frozenset(
         "TOO_MANY_LINKS",
     }
 )
+
+
+OVERSIZED_AUDIT_SOURCE = "A canonical source unit exceeds the constrained audit citation limit."
+
+
+def audit_contract(constrained_json: bool) -> str:
+    return CONSTRAINED_AUDIT_CONTRACT if constrained_json else "clipper-hybrid-audit-v1"
 
 
 def _canonical(value: object) -> bytes:
@@ -213,10 +221,6 @@ def freeze(
         if item.get("kind") == "CANONICAL_WORK_UNIT":
             if hashlib.sha256(item["text"].encode("utf-8")).hexdigest() != item.get("text_sha256"):
                 raise HybridStop("selected chapter original source text digest changed")
-            if len(item["text"]) > MAX_SPAN_CHARS:
-                raise HybridStop(
-                    f"selected chapter source {sid} exceeds {MAX_SPAN_CHARS} characters"
-                )
         elif item.get("kind") != "UNRECOVERED_OR_EMPTY_SOURCE_MARKER" or item["text"]:
             raise HybridStop("selected chapter gap has unsupported source content")
         by_id[sid] = item
@@ -920,7 +924,11 @@ def request(
         result["audit_json_schema"] = audit_reply_schema(window)
     key = digest(
         {
-            "contract": f"hybrid-{stage}-v1",
+            "contract": (
+                CONSTRAINED_AUDIT_CONTRACT
+                if "audit_json_schema" in result
+                else f"hybrid-{stage}-v1"
+            ),
             "request": result,
             "tokenizer_sha256": constrained.PINNED_TOKENIZER_SHA256,
             "template": CHAT_TEMPLATE_CONTRACT,
@@ -1578,14 +1586,13 @@ def validate_audit(
         evidence[:] = _canonical_spans(evidence, source, f"decision:{sid}", core=expected)
     if seen != expected:
         raise HybridStop("hybrid audit silently omitted original units")
-    if constrained_json:
-        unit_rows = [
-            row
-            for sid, row in zip(core, decisions, strict=True)
-            if source[sid]["kind"] == "CANONICAL_WORK_UNIT"
-        ]
-        if unit_rows and all(row["decision"] == "omit" for row in unit_rows):
-            raise HybridStop(_ALL_TEXT_OMITTED)
+    unit_rows = [
+        row
+        for sid, row in zip(core, decisions, strict=True)
+        if source[sid]["kind"] == "CANONICAL_WORK_UNIT"
+    ]
+    if unit_rows and all(row["decision"] == "omit" for row in unit_rows):
+        raise HybridStop(_ALL_TEXT_OMITTED)
     disagreements = _list(data["disagreements"], 0 if constrained_json else 24)
     for index, value in enumerate(disagreements, 1):
         item = _object(value, {"id", "issue", "proposed_change", "evidence"})
@@ -1910,7 +1917,14 @@ def _host_omissions(entries: list[dict[str, Any]]) -> dict[str, str]:
 
 
 def preflight_narratable_source(entries: list[dict[str, Any]]) -> None:
-    """Reject source that cannot supply the two required nonempty beats."""
+    """Check constrained audit citation and beat capacity before building requests."""
+    for entry in entries:
+        length = len(entry["text"])
+        if entry["kind"] == "CANONICAL_WORK_UNIT" and length > MAX_SPAN_CHARS:
+            raise HybridStop(
+                OVERSIZED_AUDIT_SOURCE,
+                diagnostics=[{"source_id": entry["source_id"], "character_count": length}],
+            )
     excluded = _host_omissions(entries)
     if (
         sum(
@@ -2254,9 +2268,12 @@ def reconcile(
     canonical = [
         e for e in entries if e["kind"] == "CANONICAL_WORK_UNIT" and e["id"] not in host_omitted
     ]
-    kept = sum(1 for e in canonical if decisions[e["id"]]["decision"] != "omit")
-    if canonical and kept / len(canonical) < MIN_KEPT_SHARE:
-        raise HybridStop("hybrid reconciliation omits nearly all source units")
+    total_chars = sum(len(e["text"].strip()) for e in canonical)
+    kept_chars = sum(
+        len(e["text"].strip()) for e in canonical if decisions[e["id"]]["decision"] != "omit"
+    )
+    if canonical and (not total_chars or kept_chars / total_chars < MIN_KEPT_SHARE):
+        raise HybridStop("hybrid reconciliation omits nearly all source text")
     brief: dict[str, Any] = {
         "schema": BRIEF_SCHEMA,
         "ledger_sha256": ledger["ledger_sha256"],

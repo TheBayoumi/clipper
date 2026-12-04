@@ -1,7 +1,8 @@
 import dataclasses
+import hashlib
 
 import pytest
-from test_books_chapter_hybrid import _keep_only, _synthetic_ledger
+from test_books_chapter_hybrid import _keep_only
 
 from clipper.books import chapter_hybrid as hybrid
 from clipper.books import model_profile
@@ -38,13 +39,29 @@ def test_gpt1_20_degeneracy_boundaries() -> None:
 
 
 def test_gpt1_21_retention_boundary() -> None:
-    ledger = _synthetic_ledger(128)
-
     def span(sid: str) -> dict[str, object]:
         return {"id": sid, "start": 0, "end": 10, "role": "ASSERTION"}
 
-    def run(k: int) -> bool:
-        ids = [f"s{n:04d}" for n in range(1, k + 1)]
+    def run(kept_length: int, expected_share: float) -> list[dict[str, object]]:
+        texts = ["x" * kept_length] * 2 + ["x" * 150] * 5 + ["x" * (250 - 2 * kept_length)]
+        units = [
+            {
+                "source_id": f"u{i}",
+                "kind": "CANONICAL_WORK_UNIT",
+                "text": text,
+                "text_sha256": hashlib.sha256(text.encode()).hexdigest(),
+            }
+            for i, text in enumerate(texts, 1)
+        ]
+        ledger = hybrid.freeze(units, [], [unit["source_id"] for unit in units], {"chapter": 1})
+        ids = ["s0001", "s0002"]
+        assert len(hybrid.audit_windows(ledger)) == 1
+        total_chars = sum(len(entry["text"].strip()) for entry in ledger["entries"])
+        kept_chars = sum(
+            len(entry["text"].strip()) for entry in ledger["entries"] if entry["id"] in ids
+        )
+        assert total_chars == 1000
+        assert kept_chars / total_chars == expected_share
         resp = {
             "argument": "a",
             "amendments": [],
@@ -62,15 +79,11 @@ def test_gpt1_21_retention_boundary() -> None:
             ],
         }
         arg = {"hypothesis": "h", "questions": [], "source_links": [span("s0001")]}
-        try:
-            hybrid.reconcile(resp, ledger, arg, _keep_only(ledger, set(ids)))
-        except hybrid.HybridStop as exc:
-            assert "omits nearly all" in str(exc)
-            return False
-        return True
+        return hybrid.reconcile(resp, ledger, arg, _keep_only(ledger, set(ids)))["beats"]
 
-    assert not run(6)  # 6/128 = 4.69% < 5%
-    assert run(7)  # 7/128 = 5.47%
+    with pytest.raises(hybrid.HybridStop, match="omits nearly all source text"):
+        run(20, 0.04)
+    assert len(run(30, 0.06)) == 2
 
 
 def test_gpt1_22_nested_profile_mutation_cannot_change_fingerprint() -> None:

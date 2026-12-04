@@ -56,6 +56,42 @@ class ChapterStop(ValueError):
     """Fail closed without exposing source or model output in public errors."""
 
 
+STALE_AUDIT_REASON = "The existing human review cannot be reused with the current audit contract."
+STALE_AUDIT_ACTION = "Run a fresh audit and obtain new human beat review."
+
+
+class StaleReviewedAudit(ChapterStop):
+    """The current audit cannot be verified for a previously reviewed brief."""
+
+
+PHASE_DIAGNOSTICS: dict[type[Exception] | str, dict[str, str]] = {
+    StaleReviewedAudit: {"reason": STALE_AUDIT_REASON, "next_action": STALE_AUDIT_ACTION},
+    chapter_hybrid.OVERSIZED_AUDIT_SOURCE: {
+        "reason": chapter_hybrid.OVERSIZED_AUDIT_SOURCE,
+        "next_action": (
+            "Start a fresh brief with an authorized unconstrained audit profile "
+            "and obtain new human beat review."
+        ),
+    },
+}
+
+
+def phase_diagnostic(error: Exception) -> dict[str, object]:
+    key: type[Exception] | str = type(error)
+    if isinstance(error, chapter_hybrid.HybridStop) and str(error) == (
+        chapter_hybrid.OVERSIZED_AUDIT_SOURCE
+    ):
+        key = chapter_hybrid.OVERSIZED_AUDIT_SOURCE
+        if error.diagnostics:
+            detail = error.diagnostics[0]
+            return {
+                **PHASE_DIAGNOSTICS[key],
+                "source_id": detail["source_id"],
+                "character_count": detail["character_count"],
+            }
+    return {**PHASE_DIAGNOSTICS.get(key, {})}
+
+
 class ChapterHostBlocked(ChapterStop):
     """Known unavailable bounded private host; CLI may report a fixed status."""
 
@@ -1860,6 +1896,15 @@ def _stage(
         )
         return validated, artifact_key, provenance, 0
     if replay_only:
+        if (
+            contract_version is not None
+            and contract_version.split("/")[-1] == chapter_hybrid.CONSTRAINED_AUDIT_CONTRACT
+        ):
+            raise StaleReviewedAudit(
+                "Cannot resume the reviewed chapter because the audit contract changed "
+                "or the current audit artifact is unavailable. "
+                "Run a fresh audit and obtain new human beat review."
+            )
         raise ChapterStop("previously reviewed chapter brief cache missing or changed")
     if directory.is_dir() and any(directory.iterdir()):
         raise ChapterStop("chapter stage has prior unresolved/failed attempts")
@@ -3086,6 +3131,12 @@ def _evaluate_hybrid_chapter(
                 raise ChapterStop("hybrid retry request preflight refused") from error
             return retry, key
 
+        contract_version = f"clipper-hybrid-{request_stage}-v1"
+        constrained_audit = model_profile.active().constrain_audit_json
+        if request_stage == "audit":
+            contract_version = chapter_hybrid.audit_contract(constrained_audit)
+        elif request_stage == "reconcile" and constrained_audit:
+            contract_version += f"/{chapter_hybrid.CONSTRAINED_AUDIT_CONTRACT}"
         result = _stage(
             root,
             name,
@@ -3095,7 +3146,7 @@ def _evaluate_hybrid_chapter(
             completion,
             replay_only=replay_only,
             prepared_request=prepared,
-            contract_version=f"clipper-hybrid-{request_stage}-v1",
+            contract_version=contract_version,
             safe_context_tokens=chapter_hybrid.SAFE_CONTEXT_TOKENS,
             hybrid_request_identity=request_key,
             configured_stage_limits=local_limits,
@@ -3403,6 +3454,8 @@ def _evaluate_hybrid_chapter(
     if brief_origin != argument_origin:
         raise ChapterStop("hybrid final reconciliation producer provenance changed")
     if expected_brief_identity is not None and brief_key != expected_brief_identity:
+        if model_profile.active().constrain_audit_json:
+            raise StaleReviewedAudit(STALE_AUDIT_REASON)
         raise ChapterStop("journaled hybrid brief identity changed on replay")
     summary.update(
         {
@@ -3411,6 +3464,9 @@ def _evaluate_hybrid_chapter(
             "brief_payload_sha256": brief["brief_sha256"],
             "argument_identity": argument_key,
             "audit_identities": audit_keys,
+            "audit_contract": chapter_hybrid.audit_contract(
+                model_profile.active().constrain_audit_json
+            ),
             "argument_attempts": argument_attempts,
             **({"argument_batch_attempts": sum(batch_attempts)} if batch_tokens else {}),
             "audit_attempts": audit_attempts,

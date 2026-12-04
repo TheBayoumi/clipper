@@ -1719,6 +1719,24 @@ def test_constrained_audit_receipt_replays_only_under_matching_switch(
     assert replayed["brief_identity"] == constrained_run["brief_identity"]
     completions.assert_not_called()
     reconcile_calls.assert_not_called()
+    with monkeypatch.context() as updated:
+        updated.setattr(hybrid, "CONSTRAINED_AUDIT_CONTRACT", "clipper-hybrid-audit-constrained-v3")
+        with pytest.raises(chapter.ChapterStop, match=r"audit contract changed.*fresh audit"):
+            chapter.evaluate_hybrid_chapter(
+                runner,
+                selected,
+                section,
+                expected_brief_identity=constrained_run["brief_identity"],
+                **args,
+            )
+        completions.assert_not_called()
+        reconcile_calls.assert_not_called()
+        fresh = chapter.evaluate_hybrid_chapter(runner, selected, section, **args)
+        assert completions.called
+        assert fresh["audit_identities"] != constrained_run["audit_identities"]
+        assert fresh["brief_identity"] != constrained_run["brief_identity"]
+    completions.reset_mock()
+    reconcile_calls.reset_mock()
     monkeypatch.undo()
     baseline_replayed = chapter.evaluate_hybrid_chapter(
         runner, selected, section, expected_brief_identity=baseline["brief_identity"], **args
@@ -2567,6 +2585,31 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
             assert chunk["token_receipt"]["raw_sha256"] != final["raw_sha256"]
 
     frozen = dict(calls)
+    stale_members = None
+    if constrained_json:
+        with monkeypatch.context() as updated:
+            updated.setattr(hybrid, "CONSTRAINED_AUDIT_CONTRACT", "future-audit-contract")
+            blocked = _call(runner, manifest, "hybrid-resume")
+            for outcome in blocked["chapters"].values():
+                assert outcome["review_status"] == "RESUME_PREFLIGHT_BLOCKED"
+                assert "existing human review cannot be reused" in outcome["reason"]
+                assert (
+                    outcome["next_action"] == "Run a fresh audit and obtain new human beat review."
+                )
+            chapter_host.private_recovery_archive(runner.root)
+            archive = runner.root / "book-candidates/private-host/chapter-recovery.tar"
+            with tarfile.open(archive) as recovered:
+                index = recovered.extractfile("private-recovery-manifest.json")
+                assert index is not None
+                listing = json.load(index)
+                stale_members = {
+                    name: recovered.extractfile(name).read() for name in recovered.getnames()
+                }
+            for inventory in listing["chapters"]:
+                assert inventory["inventory_status"] == "INCOMPLETE"
+                assert inventory["files"] == []
+                assert "current audit contract" in inventory["reason"]
+            assert calls == frozen
     awaiting_review = _call(runner, manifest, "hybrid-resume")
     assert all(
         outcome["review_status"] == "REVIEW_REQUIRED"
@@ -2715,6 +2758,11 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
             process.returncode,
             json.loads(report_path.read_bytes()) if report_path.exists() else None,
         )
+
+    if stale_members is not None:
+        exit_code, stale_owner = owner_accepts(stale_members)
+        assert exit_code == 0 and stale_owner is not None
+        assert stale_owner["chapters"] == {"1": "INCOMPLETE", "7": "INCOMPLETE"}
 
     status, verified_owner = owner_accepts(original_members)
     assert status == 0, "owner must accept ACTUAL two-chapter hybrid host archive"
@@ -4834,8 +4882,13 @@ def _keep_only(ledger: dict[str, object], keep: set[str]) -> list[dict[str, obje
     ]
 
 
-def test_reconcile_refuses_to_omit_nearly_every_source_unit() -> None:
-    ledger = _synthetic_ledger(128)
+def test_reconcile_refuses_to_omit_nearly_all_source_text() -> None:
+    units, gaps, ordered = _original(3)
+    for unit, text in zip(
+        units, ("First short source.", "Second short source.", "x" * 7349), strict=True
+    ):
+        unit.update(text=text, text_sha256=hashlib.sha256(text.encode()).hexdigest())
+    ledger = hybrid.freeze(units, gaps, ordered, {"chapter": 1})
 
     def span(sid: str) -> dict[str, object]:
         return {"id": sid, "start": 0, "end": 10, "role": "ASSERTION"}
@@ -4866,9 +4919,9 @@ def test_reconcile_refuses_to_omit_nearly_every_source_unit() -> None:
             argument,
             _keep_only(ledger, {"s0001", "s0002"}),
         )
-    kept = {f"s{n:04d}" for n in range(1, 11)}
+    kept = {"s0001", "s0003"}
     brief = hybrid.reconcile(response(sorted(kept)), ledger, argument, _keep_only(ledger, kept))
-    assert len(brief["beats"]) == 10
+    assert len(brief["beats"]) == len(kept)
 
 
 def test_quote_folds_curly_apostrophes_to_exact_ledger_offsets() -> None:
@@ -5192,21 +5245,25 @@ def test_constrained_audit_schema_choices_and_all_omit_validation(eligible_text:
         hybrid.validate_audit(reply, ledger, window, constrained_json=True)
 
 
-def test_constrained_audit_allows_gap_only_window_and_rejects_all_omitted_units() -> None:
+@pytest.mark.parametrize("constrained_json", [True, False])
+def test_audit_allows_gap_only_window_and_rejects_all_omitted_units(constrained_json: bool) -> None:
     ledger = _ledger(hybrid.MAX_CORE_UNITS)
     unit_window, gap_window = hybrid.audit_windows(ledger)
     gap_reply = _minimal_audit(ledger, gap_window)
     (gap_row,) = gap_reply["decisions"]
     assert gap_row["decision"] == "omit"
     assert gap_row["reason"] == hybrid.GAP_REASON
-    assert hybrid.validate_audit(gap_reply, ledger, gap_window, constrained_json=True) == gap_reply
+    assert (
+        hybrid.validate_audit(gap_reply, ledger, gap_window, constrained_json=constrained_json)
+        == gap_reply
+    )
 
     unit_reply = _minimal_audit(ledger, unit_window)
     for row in unit_reply["decisions"]:
         del row["beat_role"]
         row.update(decision="omit", evidence=[], reason=hybrid.OMIT_REASON)
     with pytest.raises(hybrid.HybridStop, match=r"^ALL_TEXT_OMITTED$"):
-        hybrid.validate_audit(unit_reply, ledger, unit_window, constrained_json=True)
+        hybrid.validate_audit(unit_reply, ledger, unit_window, constrained_json=constrained_json)
 
 
 def test_constrained_audit_can_keep_a_350_word_unit() -> None:
@@ -5241,13 +5298,60 @@ def test_constrained_audit_rejects_all_omitted_long_units() -> None:
         hybrid.validate_audit(reply, ledger, window, constrained_json=True)
 
 
-def test_freeze_rejects_a_unit_above_the_citation_limit() -> None:
+@pytest.mark.parametrize("constrained_json", [True, False])
+def test_long_unit_is_rejected_only_by_constrained_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, constrained_json: bool
+) -> None:
     units, gaps, ordered = _original(1)
     limit = hybrid.MAX_SPAN_CHARS
-    text = "x" * (limit + 1)
+    quote = "abcdefghijklmnopqrst"
+    text = " ".join([quote, *["x" * 20] * 349])
+    assert len(text) == 7349 > limit
     units[0].update(text=text, text_sha256=hashlib.sha256(text.encode()).hexdigest())
-    with pytest.raises(hybrid.HybridStop, match=rf"{units[0]['source_id']}.*{limit} characters"):
-        hybrid.freeze(units, gaps, ordered, {"chapter": 1})
+    if constrained_json:
+        runner, selected, section = _selected_hybrid_source(tmp_path)
+        monkeypatch.setattr(chapter, "_full_source_scope", lambda *_: (units, gaps, ordered))
+        request = Mock(side_effect=AssertionError("request must not be built"))
+        monkeypatch.setattr(hybrid, "request", request)
+        enabled = replace(model_profile.active(), constrain_audit_json=True)
+        monkeypatch.setitem(model_profile._PROFILES, enabled.name, enabled)
+        with pytest.raises(hybrid.HybridStop) as stopped:
+            chapter.evaluate_hybrid_chapter(
+                runner, selected, section, plan=chapter.ChapterPlan(brief_cpu=True)
+            )
+        assert str(stopped.value) == hybrid.OVERSIZED_AUDIT_SOURCE
+        assert stopped.value.diagnostics == [
+            {"source_id": units[0]["source_id"], "character_count": len(text)}
+        ]
+        assert hybrid.retry_feedback(stopped.value) is None
+        request.assert_not_called()
+        host_path = tmp_path / "host"
+        host_path.mkdir()
+        host_runner, manifest, inputs = _private_setup(host_path, monkeypatch)
+        _locked(host_runner, manifest, inputs)
+        monkeypatch.setattr(chapter_host, "_release_models", lambda: None)
+        report = _call(host_runner, manifest, "hybrid-brief")
+        for outcome in report["chapters"].values():
+            assert outcome["status"] == "PRIVATE_CHAPTER_PHASE_STOPPED_REVIEW_PRIVATE_EVIDENCE"
+            assert outcome["reason"] == hybrid.OVERSIZED_AUDIT_SOURCE
+            assert outcome["source_id"] == units[0]["source_id"]
+            assert outcome["character_count"] == len(text)
+            assert "unconstrained audit profile" in outcome["next_action"]
+        request.assert_not_called()
+    else:
+        ledger = hybrid.freeze(units, gaps, ordered, {"chapter": 1})
+        (window,) = hybrid.audit_windows(ledger)
+        reply = _minimal_audit(ledger, window)
+        row = reply["decisions"][0]
+        row.pop("beat_role")
+        row["evidence"][0]["quote"] = quote
+        audit = hybrid.validate_audit(reply, ledger, window)
+        assert audit["decisions"][0]["evidence"] == [
+            {"id": row["id"], "start": 0, "end": len(quote), "role": "ASSERTION"}
+        ]
+        row.update(decision="omit", evidence=[], reason=hybrid.OMIT_REASON)
+        with pytest.raises(hybrid.HybridStop, match=r"^ALL_TEXT_OMITTED$"):
+            hybrid.validate_audit(reply, ledger, window)
 
 
 def test_constrained_audit_rejects_real_run_all_omit_and_guides_retry() -> None:
@@ -5262,7 +5366,8 @@ def test_constrained_audit_rejects_real_run_all_omit_and_guides_retry() -> None:
         del row["beat_role"]
         row.update(decision="omit", evidence=[], reason=hybrid.OMIT_REASON)
     assert not _audit_parser_accepts(hybrid.audit_reply_schema(window), reply)
-    assert hybrid.validate_audit(copy.deepcopy(reply), ledger, window) == reply
+    with pytest.raises(hybrid.HybridStop, match="ALL_TEXT_OMITTED"):
+        hybrid.validate_audit(copy.deepcopy(reply), ledger, window)
     with pytest.raises(hybrid.HybridStop, match="ALL_TEXT_OMITTED") as caught:
         hybrid.validate_audit(reply, ledger, window, constrained_json=True)
     feedback = hybrid.retry_feedback(caught.value)

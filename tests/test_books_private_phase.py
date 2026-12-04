@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from clipper.books import chapter, pipeline_plan
+from clipper.books import chapter, chapter_hybrid, pipeline_plan, private_modal
 from clipper.books import private_phase as phase
 from clipper.stage_contracts import content_fingerprint
 
@@ -134,6 +134,47 @@ def test_worker_passes_same_config_and_rejects_synthetic_result(
     assert kwargs["plan"].brief_cpu is True
     assert kwargs["plan"].kokoro_cpu is False
     assert kwargs["argument_completion"] is phase.scripting._ORIGINAL_LOCAL_CHAPTER_COMPLETION
+
+
+@pytest.mark.parametrize(
+    ("error", "reason_fragment", "action_fragment"),
+    [
+        (
+            chapter_hybrid.HybridStop(chapter_hybrid.OVERSIZED_AUDIT_SOURCE),
+            "citation limit",
+            "unconstrained audit profile",
+        ),
+        (
+            chapter.StaleReviewedAudit("private source text"),
+            "human review cannot be reused",
+            "new human beat review",
+        ),
+    ],
+)
+def test_worker_returns_only_sanitized_operator_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    reason_fragment: str,
+    action_fragment: str,
+) -> None:
+    manifest, packet = _brief()
+    monkeypatch.setattr(chapter, "evaluate_hybrid_chapter", Mock(side_effect=error))
+    report, output = phase.execute_private_phase(
+        manifest,
+        packet,
+        None,
+        verified_commit=manifest["commit"],
+        verified_workspace=phase.WORKSPACE,
+    )
+    assert report["status"] == "PRIVATE_PHASE_FAILED_NO_RETRY"
+    safe = private_modal.response(report, output, manifest, content_fingerprint(manifest))
+    assert reason_fragment in safe["reason"]
+    assert action_fragment in safe["next_action"]
+    assert "private source text" not in json.dumps(report)
+    forged = {**report, "reason": "private source text"}
+    assert "reason" not in private_modal.response(
+        forged, output, manifest, content_fingerprint(manifest)
+    )
 
 
 @pytest.mark.parametrize("evaluation_fails", [False, True])

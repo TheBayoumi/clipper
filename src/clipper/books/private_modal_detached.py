@@ -278,6 +278,7 @@ def poll(
         "app_id": app_id,
         "checkpoint_saved": saved,
         "retention": result.get("retention") if saved else "OUTPUT_NOT_RETAINED",
+        **{key: result[key] for key in ("reason", "next_action") if key in result},
         "cleanup_verified": cleaned,
         "manifest_sha256": identity,
         "checkpoint_sha256": result.get("checkpoint_sha256"),

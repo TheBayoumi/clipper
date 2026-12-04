@@ -19,7 +19,7 @@ from typing import Any
 
 from clipper.stage_contracts import content_fingerprint
 
-from . import acquisition, evaluation, model_profile, pipeline_plan, private_phase
+from . import acquisition, chapter, evaluation, model_profile, pipeline_plan, private_phase
 
 APP = re.compile(r"ap-[A-Za-z0-9]{22}")
 SOURCE = "https://github.com/TheBayoumi/clipper.git"
@@ -526,6 +526,10 @@ def response(report: object, raw: object, run: dict[str, Any], identity: str) ->
         )
         safe["omitted_members"] = report["omitted_members"]
         safe["inventory_truncated"] = report["inventory_truncated"]
+        for diagnostic in chapter.PHASE_DIAGNOSTICS.values():
+            if all(report.get(key) == value for key, value in diagnostic.items()):
+                safe.update(diagnostic)
+                break
     return safe
 
 
@@ -623,6 +627,7 @@ def _dispatch_qualified(
         "app_id": app_id,
         "checkpoint_saved": saved,
         "retention": result.get("retention") if saved else "OUTPUT_NOT_RETAINED",
+        **{key: result[key] for key in ("reason", "next_action") if key in result},
         "cleanup_verified": cleaned,
         "manifest_sha256": identity,
         "checkpoint_sha256": result.get("checkpoint_sha256"),

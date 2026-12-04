@@ -66,6 +66,14 @@ class PrivateHostStop(ValueError):
     """Sanitized private-host phase refusal; source text is never emitted."""
 
 
+class RecoveryAuditContractMismatch(PrivateHostStop):
+    """The journal cannot attest an audit under the active contract."""
+
+
+def _current_audit_contract() -> str:
+    return chapter_hybrid.audit_contract(model_profile.active().constrain_audit_json)
+
+
 class PhaseClaimContended(PrivateHostStop):
     """A concurrent caller lost an immutable claim; observation only."""
 
@@ -1143,7 +1151,7 @@ def _execute_hybrid(
                 record: object = whole_book.load_strict_reply(evaluation._read(saved, 16384))
                 if (
                     not isinstance(record, dict)
-                    or set(record) - {"reconciliation_proposal_identity"}
+                    or set(record) - {"reconciliation_proposal_identity", "audit_contract"}
                     != {
                         "chapter_mode",
                         "chapter",
@@ -1190,6 +1198,11 @@ def _execute_hybrid(
                     )
                 ):
                     raise PrivateHostStop("hybrid resume requires exact immutable brief journal")
+                if (
+                    record.get("audit_contract") != _current_audit_contract()
+                    or prior["artifacts"].get("audit_contract") != _current_audit_contract()
+                ):
+                    raise chapter.StaleReviewedAudit(chapter.STALE_AUDIT_REASON)
                 ledger_path = (
                     private
                     / "chapter-evaluations"
@@ -1267,6 +1280,7 @@ def _execute_hybrid(
                     "source_ledger_sha256": output["source_ledger_sha256"],
                     "argument_identity": output["argument_identity"],
                     "audit_identities": output["audit_identities"],
+                    "audit_contract": output["audit_contract"],
                     "producer_identity_sha256": output["producer_identity_sha256"],
                     "plan_fingerprint": plan.fingerprint,
                     "plan": {
@@ -1293,6 +1307,7 @@ def _execute_hybrid(
                                 "source_ledger_sha256",
                                 "argument_identity",
                                 "audit_identities",
+                                "audit_contract",
                                 "producer_identity_sha256",
                                 "chapter_mode",
                                 "chapter_scope_identity",
@@ -1334,12 +1349,14 @@ def _execute_hybrid(
                 **_outcome_from_phase(prior),
                 "review_status": "REVIEW_REQUIRED",
             }
-        except (ValueError, OSError, RuntimeError, TypeError, KeyError):
+        except (ValueError, OSError, RuntimeError, TypeError, KeyError) as error:
+            diagnostic = chapter.phase_diagnostic(error)
             current = _observed_phase_records(root, number, bundle_sha, scope)[-1]
             if mode == "hybrid-resume" and current["phase"] == "AWAITING_HUMAN_REVIEW":
                 outcomes[str(number)] = {
                     **_outcome_from_phase(current),
                     "review_status": "RESUME_PREFLIGHT_BLOCKED",
+                    **diagnostic,
                 }
             else:
                 try:
@@ -1353,7 +1370,7 @@ def _execute_hybrid(
                     )
                 except PhaseClaimContended:
                     stopped = _observed_phase_records(root, number, bundle_sha, scope)[-1]
-                outcomes[str(number)] = _outcome_from_phase(stopped)
+                outcomes[str(number)] = {**_outcome_from_phase(stopped), **diagnostic}
         finally:
             _release_models()
     return {
@@ -1777,6 +1794,11 @@ def _hybrid_output_manifest(
         or saved.get("chapter") != number
     ):
         raise PrivateHostStop("hybrid recovery source brief journal changed")
+    if (
+        reference.get("audit_contract") != _current_audit_contract()
+        or saved.get("audit_contract") != _current_audit_contract()
+    ):
+        raise RecoveryAuditContractMismatch(chapter.STALE_AUDIT_REASON)
     try:
         plan = chapter.ChapterPlan.from_manifest(saved["plan"])
     except (ValueError, TypeError, KeyError):
@@ -2081,6 +2103,9 @@ def private_recovery_archive(artifact_root: Path) -> dict[str, object]:
     chapters = cast(dict[str, dict[str, object]], status["chapters"])
     for number in (1, 7):
         info = chapters[str(number)]
+        # Archive diagnostics belong in the inventory. The owner verifies the status schema.
+        info.pop("reason", None)
+        info.pop("next_action", None)
         state = info["recovery_state"]
         if state in {"NEVER_STARTED", "INCOMPLETE"}:
             manifests.append(
@@ -2115,13 +2140,21 @@ def private_recovery_archive(artifact_root: Path) -> dict[str, object]:
                     previous[field] != entry[field] for field in ("kind", "sha256", "bytes")
                 ):
                     raise PrivateHostStop("private shared output hash or type conflict")
-        except (PrivateHostStop, evaluation.EvaluationStop, ValueError, OSError, KeyError):
+        except (PrivateHostStop, evaluation.EvaluationStop, ValueError, OSError, KeyError) as error:
+            diagnostic = (
+                chapter.PHASE_DIAGNOSTICS[chapter.StaleReviewedAudit]
+                if isinstance(error, RecoveryAuditContractMismatch)
+                else {}
+            )
+            if diagnostic:
+                info["last_verified_artifact_identities"] = {}
             info["retrieval_status"] = "INCOMPLETE"
             manifests.append(
                 {
                     "chapter": number,
                     "inventory_status": "INCOMPLETE",
                     "files": [],
+                    **diagnostic,
                 }
             )
             continue
@@ -2197,6 +2230,7 @@ def private_recovery_archive(artifact_root: Path) -> dict[str, object]:
     }
 
 
+@pipeline_plan.profile_scope(None)
 def recovery_report(artifact_root: Path, *, tolerate_corrupt: bool = False) -> dict[str, object]:
     """Read-only, bounded, model-free owner recovery manifest with no source prose.
 
@@ -2257,6 +2291,14 @@ def recovery_report(artifact_root: Path, *, tolerate_corrupt: bool = False) -> d
                     value = artifacts.get(key)
                     if key not in identities and isinstance(value, str) and DIGEST.fullmatch(value):
                         identities[key] = value
+            stale_audit = any(
+                record["phase"] == "AWAITING_HUMAN_REVIEW"
+                and record["artifacts"].get("chapter_mode") == "DIRECT_SOURCE_HYBRID"
+                and record["artifacts"].get("audit_contract") != _current_audit_contract()
+                for record in records
+            )
+            if stale_audit:
+                identities.clear()
             last_subphase = (
                 str(records[-2]["phase"]) if phase == "STOPPED" and len(records) > 1 else phase
             )
@@ -2280,6 +2322,7 @@ def recovery_report(artifact_root: Path, *, tolerate_corrupt: bool = False) -> d
                 "scope_sha256": head["scope_sha256"],
                 "last_verified_artifact_identities": identities,
                 "committed_phase_event_sha256": head["event_sha256"],
+                **(chapter.PHASE_DIAGNOSTICS[chapter.StaleReviewedAudit] if stale_audit else {}),
                 **(
                     {"output_manifest_sha256": identities["output_manifest_sha256"]}
                     if phase == "PREPRODUCTION_READY" and "output_manifest_sha256" in identities

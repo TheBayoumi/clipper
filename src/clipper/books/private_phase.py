@@ -530,8 +530,9 @@ def _execute_private_phase(
                     verified = selected_scope.import_chapter(root, selected)
                     chapter_host._hybrid_review_packet(runner, verified.chapter_number, result)
                 output = collect(root)
-            except Exception:
-                return failed_phase(root, run, result)
+            except Exception as error:
+                report, partial = failed_phase(root, run, result)
+                return {**report, **chapter.phase_diagnostic(error)}, partial
         return {
             "status": expected_status,
             "retention": "COMPLETE",
