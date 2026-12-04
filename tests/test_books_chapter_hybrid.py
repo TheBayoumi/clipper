@@ -4367,27 +4367,27 @@ def test_quote_uniqueness_counts_overlapping_matches_and_rejects_blank_quotes() 
     assert (unicode_ref["start"], unicode_ref["end"]) == (3, 5)
 
 
-def test_the_700_character_bound_applies_to_every_citation_form() -> None:
+def test_the_character_bound_applies_to_every_citation_form() -> None:
     # A unit whose long tail is unique, so a quote of it is unambiguous.
-    entries = _unit_entries("head " + "".join(f"{n:04d}" for n in range(200)))
-    ok = {"id": "s1", "start": 0, "end": 700, "role": "ASSERTION"}
-    assert hybrid._canonical_span(ok, entries)["end"] == 700
+    limit = hybrid.MAX_SPAN_CHARS
+    entries = _unit_entries("head " + "".join(f"{n:04d}" for n in range(limit // 4 + 1)))
+    ok = {"id": "s1", "start": 0, "end": limit, "role": "ASSERTION"}
+    assert hybrid._canonical_span(ok, entries)["end"] == limit
     tail = entries["s1"]["text"][5:]
-    assert len(tail) == 800
     forms = {
         "whole unit": {"id": "s1", "role": "ASSERTION"},
-        "quote": {"id": "s1", "role": "ASSERTION", "quote": tail[:701]},
-        "legacy offsets": {**ok, "end": 701},
+        "quote": {"id": "s1", "role": "ASSERTION", "quote": tail[: limit + 1]},
+        "legacy offsets": {**ok, "end": limit + 1},
     }
     for name, bad in forms.items():
         with pytest.raises(hybrid.HybridStop) as caught:
             hybrid._canonical_span(bad, entries)
         assert caught.value.diagnostics == [{"code": "SPAN_TOO_LONG"}], name
-    quote = {"id": "s1", "role": "ASSERTION", "quote": tail[:700]}
+    quote = {"id": "s1", "role": "ASSERTION", "quote": tail[:limit]}
     assert hybrid._canonical_span(quote, entries) == {
         "id": "s1",
         "start": 5,
-        "end": 705,
+        "end": 5 + limit,
         "role": "ASSERTION",
     }
 
@@ -5145,9 +5145,9 @@ def test_constrained_audit_schema_has_only_enum_strings() -> None:
 
 
 @pytest.mark.parametrize("eligible_text", ["x" * hybrid.MAX_SPAN_CHARS, ""])
-def test_constrained_audit_schema_choices_pass_validation(eligible_text: str) -> None:
+def test_constrained_audit_schema_choices_and_all_omit_validation(eligible_text: str) -> None:
     units, gaps, ordered = _original(3)
-    for unit, source_text in zip(units, [eligible_text, "x" * 701, " "], strict=True):
+    for unit, source_text in zip(units, [eligible_text, "", " "], strict=True):
         unit.update(text=source_text, text_sha256=hashlib.sha256(source_text.encode()).hexdigest())
     ledger = hybrid.freeze(units, gaps, ordered, {"chapter": 1})
     (window,) = hybrid.audit_windows(ledger)
@@ -5162,10 +5162,7 @@ def test_constrained_audit_schema_choices_pass_validation(eligible_text: str) ->
         del row["beat_role"]
         row.update(reason=hybrid.OMIT_REASON, decision="omit", evidence=[])
     assert _audit_parser_accepts(schema, reply) is (not eligible_text)
-    if eligible_text:
-        with pytest.raises(hybrid.HybridStop, match="ALL_TEXT_OMITTED"):
-            hybrid.validate_audit(copy.deepcopy(reply), ledger, window, constrained_json=True)
-    else:
+    with pytest.raises(hybrid.HybridStop, match="ALL_TEXT_OMITTED"):
         hybrid.validate_audit(copy.deepcopy(reply), ledger, window, constrained_json=True)
     assert all("anyOf" not in row for row in rows[1:])
     if not eligible_text:
@@ -5193,6 +5190,64 @@ def test_constrained_audit_schema_choices_pass_validation(eligible_text: str) ->
     assert not _audit_parser_accepts(schema, reply)
     with pytest.raises(hybrid.HybridStop, match="eligible text"):
         hybrid.validate_audit(reply, ledger, window, constrained_json=True)
+
+
+def test_constrained_audit_allows_gap_only_window_and_rejects_all_omitted_units() -> None:
+    ledger = _ledger(hybrid.MAX_CORE_UNITS)
+    unit_window, gap_window = hybrid.audit_windows(ledger)
+    gap_reply = _minimal_audit(ledger, gap_window)
+    (gap_row,) = gap_reply["decisions"]
+    assert gap_row["decision"] == "omit"
+    assert gap_row["reason"] == hybrid.GAP_REASON
+    assert hybrid.validate_audit(gap_reply, ledger, gap_window, constrained_json=True) == gap_reply
+
+    unit_reply = _minimal_audit(ledger, unit_window)
+    for row in unit_reply["decisions"]:
+        del row["beat_role"]
+        row.update(decision="omit", evidence=[], reason=hybrid.OMIT_REASON)
+    with pytest.raises(hybrid.HybridStop, match=r"^ALL_TEXT_OMITTED$"):
+        hybrid.validate_audit(unit_reply, ledger, unit_window, constrained_json=True)
+
+
+def test_constrained_audit_can_keep_a_350_word_unit() -> None:
+    units, gaps, ordered = _original(1)
+    text = " ".join(["Clear goals help teams make good plans."] * 50)
+    units[0].update(text=text, text_sha256=hashlib.sha256(text.encode()).hexdigest())
+    ledger = hybrid.freeze(units, gaps, ordered, {"chapter": 1})
+    (window,) = hybrid.audit_windows(ledger)
+    assert len(text.split()) == 350
+    assert hybrid._audit_text_can_be_cited(text)
+    rows = hybrid.audit_reply_schema(window)["properties"]["decisions"]["items"]
+    assert rows[0]["anyOf"][0]["properties"]["decision"]["enum"] == ["keep", "compress"]
+    reply = _minimal_audit(ledger, window)
+    audit = hybrid.validate_audit(reply, ledger, window, constrained_json=True)
+    row = audit["decisions"][0]
+    assert row["decision"] == "keep"
+    assert row["evidence"] == [{"id": row["id"], "start": 0, "end": len(text), "role": "ASSERTION"}]
+
+
+def test_constrained_audit_rejects_all_omitted_long_units() -> None:
+    units, _, ordered = _original(2)
+    for unit in units:
+        text = " ".join(["Clear goals help teams make good plans."] * 50)
+        unit.update(text=text, text_sha256=hashlib.sha256(text.encode()).hexdigest())
+    ledger = hybrid.freeze(units, [], ordered[:-1], {"chapter": 1})
+    (window,) = hybrid.audit_windows(ledger)
+    reply = _minimal_audit(ledger, window)
+    for row in reply["decisions"]:
+        row.pop("beat_role", None)
+        row.update(decision="omit", evidence=[], reason=hybrid.OMIT_REASON)
+    with pytest.raises(hybrid.HybridStop, match=r"^ALL_TEXT_OMITTED$"):
+        hybrid.validate_audit(reply, ledger, window, constrained_json=True)
+
+
+def test_freeze_rejects_a_unit_above_the_citation_limit() -> None:
+    units, gaps, ordered = _original(1)
+    limit = hybrid.MAX_SPAN_CHARS
+    text = "x" * (limit + 1)
+    units[0].update(text=text, text_sha256=hashlib.sha256(text.encode()).hexdigest())
+    with pytest.raises(hybrid.HybridStop, match=rf"{units[0]['source_id']}.*{limit} characters"):
+        hybrid.freeze(units, gaps, ordered, {"chapter": 1})
 
 
 def test_constrained_audit_rejects_real_run_all_omit_and_guides_retry() -> None:

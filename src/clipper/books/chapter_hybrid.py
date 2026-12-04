@@ -87,7 +87,9 @@ CHAT_TEMPLATE_CONTRACT = "pinned-qwen-chat-enable-thinking-false-v1"
 MAX_REQUEST_BYTES = 280_000
 SPAN_ROLES = frozenset({"ASSERTION", "AUTHOR_EXAMPLE", "COUNTEREXAMPLE", "QUALIFICATION"})
 DECISIONS = frozenset({"keep", "compress", "omit"})
-MAX_SPAN_CHARS = 700
+# Units are 350-word chunks. 7000 characters allows 20 characters per word,
+# so the guard is a safety net rather than a routine rejection.
+MAX_SPAN_CHARS = 7000
 
 
 class HybridStop(ValueError):
@@ -211,6 +213,10 @@ def freeze(
         if item.get("kind") == "CANONICAL_WORK_UNIT":
             if hashlib.sha256(item["text"].encode("utf-8")).hexdigest() != item.get("text_sha256"):
                 raise HybridStop("selected chapter original source text digest changed")
+            if len(item["text"]) > MAX_SPAN_CHARS:
+                raise HybridStop(
+                    f"selected chapter source {sid} exceeds {MAX_SPAN_CHARS} characters"
+                )
         elif item.get("kind") != "UNRECOVERED_OR_EMPTY_SOURCE_MARKER" or item["text"]:
             raise HybridStop("selected chapter gap has unsupported source content")
         by_id[sid] = item
@@ -1572,16 +1578,14 @@ def validate_audit(
         evidence[:] = _canonical_spans(evidence, source, f"decision:{sid}", core=expected)
     if seen != expected:
         raise HybridStop("hybrid audit silently omitted original units")
-    if (
-        constrained_json
-        and any(
-            source[sid]["kind"] == "CANONICAL_WORK_UNIT"
-            and _audit_text_can_be_cited(source[sid]["text"])
-            for sid in core
-        )
-        and all(row["decision"] == "omit" for row in decisions)
-    ):
-        raise HybridStop(_ALL_TEXT_OMITTED)
+    if constrained_json:
+        unit_rows = [
+            row
+            for sid, row in zip(core, decisions, strict=True)
+            if source[sid]["kind"] == "CANONICAL_WORK_UNIT"
+        ]
+        if unit_rows and all(row["decision"] == "omit" for row in unit_rows):
+            raise HybridStop(_ALL_TEXT_OMITTED)
     disagreements = _list(data["disagreements"], 0 if constrained_json else 24)
     for index, value in enumerate(disagreements, 1):
         item = _object(value, {"id", "issue", "proposed_change", "evidence"})
