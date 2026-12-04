@@ -32,7 +32,7 @@ TIMED_TOKENS = 256  # same timed decode length as the transformers probe
 BREAKDOWN_TOKENS = 64  # same short decode length as the transformers breakdown
 # CUDA graph capture failed: max_num_seqs (256) exceeds available Mamba cache blocks (40).
 # The decode probe needs one sequence, which limits KV cache demand on the two L4s.
-MAX_NUM_SEQS = 1
+MAX_NUM_SEQS = 8
 MAX_TIMEOUT = 1800  # vLLM needs longer than the transformers probe: graph capture is slow
 DEFAULT_ACCELERATOR = "L4:2"
 WEIGHTS_DIR = "/root/hf/Qwen3.6-35B-A3B-FP8"
@@ -132,7 +132,7 @@ def _ensure_image_packages() -> list[str]:
     return added
 
 
-def import_check() -> dict[str, Any]:
+def import_check(max_num_seqs: int = MAX_NUM_SEQS) -> dict[str, Any]:
     """Runs in a CPU container: proves the image's wheels import under Modal's interpreter.
 
     A GPU launch is the expensive way to discover an import path problem, so this mode
@@ -231,7 +231,7 @@ def import_check() -> dict[str, Any]:
                 tokenizer=MODEL_ID,
                 trust_remote_code=True,
                 tensor_parallel_size=2,
-                max_num_seqs=MAX_NUM_SEQS,
+                max_num_seqs=max_num_seqs,
                 language_model_only=True,
                 max_model_len=8192,
             )
@@ -288,6 +288,9 @@ def import_check() -> dict[str, Any]:
 def _measure(vllm: Any, torch: Any, llm: Any, prompt: str) -> dict[str, Any]:
     """Warm up, then time the same decode lengths the transformers probe reports."""
     sampling = vllm.SamplingParams
+    device_count = torch.cuda.device_count()
+    peak_used_bytes = [0] * device_count
+    total_bytes = [0] * device_count
 
     def run(tokens: int) -> dict[str, Any]:
         started = time.monotonic()
@@ -295,6 +298,11 @@ def _measure(vllm: Any, torch: Any, llm: Any, prompt: str) -> dict[str, Any]:
             [prompt], sampling(temperature=0.0, max_tokens=tokens, ignore_eos=True)
         )
         elapsed = time.monotonic() - started
+        # Device-wide usage includes the engine's worker subprocesses.
+        for index in range(device_count):
+            free, total = torch.cuda.mem_get_info(index)
+            peak_used_bytes[index] = max(peak_used_bytes[index], total - free)
+            total_bytes[index] = total
         completion = output[0].outputs[0]
         produced = len(completion.token_ids)
         return {
@@ -314,10 +322,8 @@ def _measure(vllm: Any, torch: Any, llm: Any, prompt: str) -> dict[str, Any]:
         "warmup": warmup,
         "breakdown": breakdown,
         "timed_256": timed,
-        "peak_gib_per_gpu": [
-            round(torch.cuda.max_memory_allocated(index) / 1024**3, 2)
-            for index in range(torch.cuda.device_count())
-        ],
+        "peak_gib_per_gpu": [round(used / 1024**3, 2) for used in peak_used_bytes],
+        "total_gib_per_gpu": [round(total / 1024**3, 2) for total in total_bytes],
     }
 
 
@@ -353,7 +359,9 @@ def _capture_output() -> Iterator[Callable[[], str]]:
             sys.stderr.flush()
 
 
-def probe_in_container(profile_name: str, speed: bool, breakdown: bool) -> dict[str, Any]:
+def probe_in_container(
+    profile_name: str, speed: bool, breakdown: bool, max_num_seqs: int = MAX_NUM_SEQS
+) -> dict[str, Any]:
     """Runs inside the GPU container. Synthetic prompt only; no private input."""
     with _capture_output() as log_tail:
         import importlib
@@ -377,7 +385,7 @@ def probe_in_container(profile_name: str, speed: bool, breakdown: bool) -> dict[
                 model=WEIGHTS_DIR,
                 tokenizer=WEIGHTS_DIR,
                 tensor_parallel_size=2,
-                max_num_seqs=MAX_NUM_SEQS,
+                max_num_seqs=max_num_seqs,
                 language_model_only=True,
                 max_model_len=8192,
                 # On two L4s, the weights leave too little room for cache blocks at 0.85.
@@ -500,6 +508,7 @@ def run(
     collect: str | None = None,
     cpu_check: bool = False,
     workspace: str | None = None,
+    max_num_seqs: int = MAX_NUM_SEQS,
 ) -> dict[str, Any]:
     # Imported here, not at module scope: the GPU container imports this module to run
     # `probe_in_container`, and the private-phase package needs the pinned stack's
@@ -515,6 +524,7 @@ def run(
         "speed": speed,
         "breakdown": breakdown,
         "timeout_seconds": timeout_seconds,
+        "max_num_seqs": max_num_seqs,
         "workspace": workspace or private_phase.WORKSPACE,
         "inputs": "none" if cpu_check else "made-up public sentence only",
     }
@@ -536,7 +546,7 @@ def run(
             raise private_phase.PrivatePhaseError("this probe plan already started") from None
         os.close(descriptor)
         app, function = build(modal, timeout_seconds, accelerator, cpu_only=cpu_check)
-        arguments: tuple[Any, ...] = () if cpu_check else (profile_name, speed, breakdown)
+        arguments = (max_num_seqs,) if cpu_check else (profile_name, speed, breakdown, max_num_seqs)
         if detach:
             with app.run(client=client, detach=True, environment_name="main"):
                 call = function.spawn(*arguments)
@@ -554,6 +564,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", default="qwen3.6-35b-a3b-fp8-constrained-audit")
     parser.add_argument("--timeout-seconds", type=int, default=MAX_TIMEOUT)
+    parser.add_argument("--max-num-seqs", type=int, default=MAX_NUM_SEQS)
     parser.add_argument("--journal-root", type=Path)
     parser.add_argument("--accelerator", default=DEFAULT_ACCELERATOR)
     parser.add_argument("--speed", action="store_true")
@@ -585,6 +596,7 @@ def main(argv: list[str] | None = None) -> int:
             collect=args.collect,
             cpu_check=args.cpu_check,
             workspace=args.workspace,
+            max_num_seqs=args.max_num_seqs,
         )
     except Exception as exc:
         print(

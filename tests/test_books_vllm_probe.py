@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import types
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -93,6 +94,20 @@ def test_probe_caps_engine_sequences_and_reports_cutlass(
     cutlass_installed: bool,
 ) -> None:
     sequence_limits: list[int] = []
+    reports: list[dict[str, Any]] = []
+
+    def build(*args: Any, cpu_only: bool) -> tuple[types.SimpleNamespace, types.SimpleNamespace]:
+        target = vllm_probe.import_check if cpu_only else vllm_probe.probe_in_container
+
+        def remote(*arguments: Any) -> dict[str, Any]:
+            report = target(*arguments)
+            reports.append(report)
+            return report
+
+        return (
+            types.SimpleNamespace(run=lambda **kwargs: nullcontext()),
+            types.SimpleNamespace(remote=remote),
+        )
 
     def configure_engine(*, max_num_seqs: int, **kwargs: Any) -> types.SimpleNamespace:
         sequence_limits.append(max_num_seqs)
@@ -112,6 +127,8 @@ def test_probe_caps_engine_sequences_and_reports_cutlass(
     monkeypatch.setitem(sys.modules, "cutlass", cutlass)
     monkeypatch.setattr(vllm_probe, "_ensure_image_packages", lambda: [])
     monkeypatch.setattr(vllm_probe, "_measure", lambda *args: {})
+    monkeypatch.setattr(vllm_probe, "_probe_client", lambda workspace: (None, nullcontext()))
+    monkeypatch.setattr(vllm_probe, "build", build)
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     monkeypatch.setattr(importlib.metadata, "version", distribution_version)
     monkeypatch.setattr(importlib.metadata, "requires", lambda name: [])
@@ -139,10 +156,12 @@ def test_probe_caps_engine_sequences_and_reports_cutlass(
     )
     monkeypatch.setitem(sys.modules, "transformers", None)
 
-    assert (
-        vllm_probe.probe_in_container("test", speed=False, breakdown=False)["status"] == "PROBE_OK"
-    )
-    report = vllm_probe.import_check()
+    args = ["--execute", "--journal-root", str(tmp_path), "--max-num-seqs", "3"]
+    assert vllm_probe.main(args) == 0
+    assert vllm_probe.main([*args, "--cpu-check"]) == 0
+    decode_report, report = reports
+    assert decode_report["status"] == "PROBE_OK"
+    assert report["status"] == "IMPORT_OK"
     engine = report["engine"]
     assert engine["model_config"] == "ok"
     assert report["sys_path"] == sys.path
@@ -154,5 +173,38 @@ def test_probe_caps_engine_sequences_and_reports_cutlass(
         assert engine["cutlass_import"].startswith("ModuleNotFoundError:")
         assert engine["cutlass_origin"] is None
         assert engine["version_cutlass"] is None
-    assert sequence_limits == [vllm_probe.MAX_NUM_SEQS] * 2
-    assert all(1 <= limit <= 40 for limit in sequence_limits)
+    assert sequence_limits == [3, 3]
+
+
+def test_measure_samples_device_wide_memory_after_each_run() -> None:
+    gib = 1024**3
+    totals = (24 * gib - gib // 8, 20 * gib)
+    free_by_tokens = {
+        vllm_probe.PROBE_TOKENS: (4 * gib, 6 * gib),
+        vllm_probe.BREAKDOWN_TOKENS: (6 * gib, 2 * gib + gib // 8),
+        vllm_probe.TIMED_TOKENS: (5 * gib, 4 * gib),
+    }
+    samples: list[tuple[int, int]] = []
+    generated_tokens = 0
+
+    def generate(
+        prompts: list[str], sampling: types.SimpleNamespace
+    ) -> list[types.SimpleNamespace]:
+        nonlocal generated_tokens
+        generated_tokens = sampling.max_tokens
+        completion = types.SimpleNamespace(text="sample", token_ids=[1])
+        return [types.SimpleNamespace(outputs=[completion])]
+
+    def mem_get_info(index: int) -> tuple[int, int]:
+        samples.append((generated_tokens, index))
+        return free_by_tokens[generated_tokens][index], totals[index]
+
+    vllm = types.SimpleNamespace(SamplingParams=types.SimpleNamespace)
+    torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(device_count=lambda: 2, mem_get_info=mem_get_info)
+    )
+    measured = vllm_probe._measure(vllm, torch, types.SimpleNamespace(generate=generate), "test")
+
+    assert samples == [(tokens, index) for tokens in free_by_tokens for index in range(2)]
+    assert measured["peak_gib_per_gpu"] == [19.88, 17.88]
+    assert measured["total_gib_per_gpu"] == [23.88, 20.0]

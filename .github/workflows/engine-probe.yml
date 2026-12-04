@@ -24,6 +24,11 @@ on:
         required: false
         default: "1800"
         type: string
+      max_num_seqs:
+        description: "Maximum number of sequences for the probe engine"
+        required: false
+        default: "8"
+        type: string
 
 permissions:
   contents: read
@@ -116,6 +121,7 @@ jobs:
             --speed \
             --breakdown \
             --timeout-seconds "${{ inputs.timeout_seconds }}" \
+            --max-num-seqs "${{ inputs.max_num_seqs }}" \
             --journal-root "$RUNNER_TEMP/probe-journal" \
             | tee probe-result.json
 
