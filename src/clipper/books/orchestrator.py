@@ -297,6 +297,9 @@ class BookOrchestrator:
             )
             if isinstance(choice, SourceUnresolved):
                 return choice
+            # Reject a request that cannot apply to the resolved edition before any
+            # adopted artifact or manifest is committed for it.
+            pdf_chapter.validate_candidate(choice)
             acquired = acquisition.ArchiveAcquirer(
                 self.root / "book-candidates", transport
             ).adopt_local_pdf_artifact(choice, pdf_chapter.artifact_path)
@@ -359,8 +362,14 @@ class BookOrchestrator:
             ),
             "ocr_producer": producer_fingerprint,
         }
+        chapter_resolution_fingerprint: str | None = None
         if extraction is not None:
-            configuration["pdf_chapter"] = extraction.configuration
+            # One read of the reviewed resolutions binds the stage identity and the
+            # extraction check to the same fingerprint.
+            chapter_resolution_fingerprint = extraction.resolution_fingerprint
+            configuration["pdf_chapter"] = extraction.configuration_for(
+                chapter_resolution_fingerprint
+            )
         identity = stage_identity(
             BOOK_STAGE_CONTRACTS["ingest"],
             source_hash=content_fingerprint(configuration),
@@ -382,6 +391,7 @@ class BookOrchestrator:
                     ocr=ocr,
                     ocr_identity=ocr_identity,
                     pdf_chapter=extraction,
+                    pdf_chapter_resolution_fingerprint=chapter_resolution_fingerprint,
                 )
             )
 

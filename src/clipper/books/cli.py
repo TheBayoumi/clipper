@@ -438,25 +438,24 @@ def dispatch_books(args: argparse.Namespace) -> int:
             print(json.dumps(asdict(recovered), ensure_ascii=False))
             return 1
         dossier = json.loads(recovered.dossier_path.read_text(encoding="utf-8"))
-        print(
-            json.dumps(
-                {
-                    "book_id": recovered.candidate.book_id,
-                    "raw_sha256": recovered.acquired.observed_sha256,
-                    "stage_key": recovered.stage_key,
-                    "analysis_ref_path": str(recovered.analysis_ref_path),
-                    "recovery_status": recovered.book.recovery_status,
-                    "parser_version": recovered.book.parser_version,
-                    "sections": len(recovered.book.sections),
-                    "dossier_path": str(recovered.dossier_path),
-                    "unique_images": dossier["unique_images"],
-                    "image_occurrences": dossier["image_occurrences"],
-                    "excluded_pages": dossier["excluded_pages"],
-                    "warnings": dossier["warnings"],
-                    "authorization_status": recovered.book.source.authorization_status,
-                }
-            )
-        )
+        response: dict[str, object] = {
+            "book_id": recovered.candidate.book_id,
+            "raw_sha256": recovered.acquired.observed_sha256,
+            "stage_key": recovered.stage_key,
+            "analysis_ref_path": str(recovered.analysis_ref_path),
+            "recovery_status": recovered.book.recovery_status,
+            "dossier_path": str(recovered.dossier_path),
+            "unique_images": dossier["unique_images"],
+            "image_occurrences": dossier["image_occurrences"],
+            "excluded_pages": dossier["excluded_pages"],
+            "warnings": dossier["warnings"],
+            "authorization_status": recovered.book.source.authorization_status,
+        }
+        if chapter_request is not None:
+            # Only a chapter-level run reports these; the page-level response is unchanged.
+            response["parser_version"] = recovered.book.parser_version
+            response["sections"] = len(recovered.book.sections)
+        print(json.dumps(response))
         return 2 if recovered.book.recovery_status == "incomplete_recovery" else 0
     if args.books_action == "mine":
         runner = BookOrchestrator(args.artifact_root)

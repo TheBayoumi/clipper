@@ -841,6 +841,7 @@ def _pdf_chapter_book(
     raw: bytes,
     candidate: ReviewedCandidate,
     request: PDFChapterExtraction,
+    expected_resolution_fingerprint: str | None = None,
 ) -> BookText:
     """Segment a pinned private PDF into the book's own chapters, then convert it."""
     try:
@@ -862,6 +863,11 @@ def _pdf_chapter_book(
         raise ExtractionError("chapter-level PDF candidate disagrees with the pinned edition")
     if _read_bounded_file(request.artifact_path, len(raw) + 1) != raw:
         raise ExtractionError("chapter-level PDF artifact differs from the pinned raw bytes")
+    expected_resolution = (
+        expected_resolution_fingerprint
+        if expected_resolution_fingerprint is not None
+        else request.resolution_fingerprint
+    )
     acquired = pdf_acquisition.acquire_private_pdf(
         request.artifact_path,
         private,
@@ -869,7 +875,7 @@ def _pdf_chapter_book(
         resolution_path=request.resolutions_path,
         chapter_numbers=request.chapter_numbers,
     )
-    if acquired.extraction.resolution_sha256 != request.resolution_fingerprint:
+    if acquired.extraction.resolution_sha256 != expected_resolution:
         raise ExtractionError("chapter-level PDF hyphen resolutions changed during ingest")
     book = pdf_chapter_text.convert_private_pdf(
         acquired,
@@ -897,6 +903,7 @@ def extract_candidate(
     ocr: OCR | None = None,
     ocr_identity: OCRIdentity | None = None,
     pdf_chapter: PDFChapterExtraction | None = None,
+    pdf_chapter_resolution_fingerprint: str | None = None,
 ) -> BookText:
     if overlay is not None:
         _check_evidence_size(overlay)
@@ -926,7 +933,13 @@ def extract_candidate(
     if pdf_chapter is not None:
         if candidate.format != "pdf" or raw[:5] != b"%PDF-":
             raise ExtractionError("chapter-level PDF extraction requires a PDF candidate")
-        return _pdf_chapter_book(source, raw, candidate, pdf_chapter)
+        return _pdf_chapter_book(
+            source,
+            raw,
+            candidate,
+            pdf_chapter,
+            expected_resolution_fingerprint=pdf_chapter_resolution_fingerprint,
+        )
     if candidate.format == "epub" and raw[:4] == b"PK\x03\x04":
         sections, blocks, images, warnings, payloads = _epub(source, raw, candidate)
         excluded: tuple[ExcludedPage, ...] = ()

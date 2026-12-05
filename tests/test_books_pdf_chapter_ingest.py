@@ -9,14 +9,21 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 from test_books_pdf_complete_evidence import RAW, SOURCE_SHA, evidence_document
 
-from clipper.books import acquisition, faithful, pdf_acquisition, pdf_chapter_text
+from clipper.books import (
+    acquisition,
+    faithful,
+    mining,
+    pdf_acquisition,
+    pdf_chapter_text,
+    selected_scope,
+)
 from clipper.books import pdf_chapter_request as chapter_request
 from clipper.books import pdf_chapters as pdf
 from clipper.books.contracts import BookSource, SourceUnresolved, private_pdf_source
@@ -553,3 +560,66 @@ def test_reviewed_resolutions_are_bound_into_the_identity(
     result = runner.ingest_candidate(candidate.title, registry=(candidate,), pdf_chapter=request)
     assert not isinstance(result, SourceUnresolved)
     assert result.book.parser_version == pdf_chapter_text.PARSER_VERSION
+
+
+def test_chapter_bundle_export_is_refused_without_a_citation_uri(
+    tmp_path: Path,
+    staged: tuple[list[pdf.PageDict], chapter_request.PDFChapterRequest],
+) -> None:
+    """A chapter run ingests and resolves, but cannot yet become a selected bundle.
+
+    Adoption deliberately records ``urn:sha256:`` provenance and never claims a fetch,
+    while the selected-scope planner requires a pinned HTTPS citation URI. Which side
+    gives way is the owner's call, so this test records the refusal rather than a gap.
+    """
+    pages, request = staged
+    runner, candidate, result = _ingest(tmp_path, pages, request)
+    section_id = result.book.sections[0].chapter_id
+
+    assert result.book.source.source_uri == f"urn:sha256:{candidate.expected_sha256}"
+    with pytest.raises(mining.BookMiningError, match="citation URI"):
+        selected_scope.export_chapter(
+            runner,
+            result.analysis_ref_path,
+            chapter_number=1,
+            chapter_section_ids=(section_id,),
+        )
+
+
+def test_request_is_validated_before_any_adoption_is_committed(
+    tmp_path: Path,
+    staged: tuple[list[pdf.PageDict], chapter_request.PDFChapterRequest],
+) -> None:
+    pages, request = staged
+    candidate = replace(_candidate(pages), expected_pages=0)
+    runner = BookOrchestrator(tmp_path / "private")
+
+    with pytest.raises(chapter_request.PDFChapterRequestError):
+        runner.ingest_candidate(candidate.title, registry=(candidate,), pdf_chapter=request)
+
+    candidates = runner.root / "book-candidates"
+    assert not list(candidates.rglob("*.pdf"))
+    assert not list((candidates / "manifests").rglob("*.json"))
+
+
+def test_extraction_must_use_the_fingerprint_the_identity_recorded(
+    staged: tuple[list[pdf.PageDict], chapter_request.PDFChapterRequest],
+) -> None:
+    pages, request = staged
+    candidate = _candidate(pages)
+    extraction = request.extraction(artifact_path=request.artifact_path, candidate=candidate)
+    source = private_pdf_source(
+        title=candidate.title,
+        author=candidate.author,
+        edition_identity=candidate.edition_identity,
+        content_sha256=SOURCE_SHA,
+    )
+
+    with pytest.raises(faithful.ExtractionError, match="hyphen resolutions changed"):
+        faithful.extract_candidate(
+            source,
+            RAW,
+            candidate,
+            pdf_chapter=extraction,
+            pdf_chapter_resolution_fingerprint="0" * 64,
+        )

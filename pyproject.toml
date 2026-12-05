@@ -81,5 +81,10 @@ python_version = "3.11"
 strict = true
 packages = ["clipper"]
 
+[[tool.mypy.overrides]]
+# modal is an optional extra; the quality job type-checks without it installed.
+module = ["modal", "modal.*"]
+ignore_missing_imports = true
+
 [tool.setuptools.package-data]
 clipper = ["py.typed"]

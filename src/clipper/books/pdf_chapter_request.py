@@ -38,6 +38,20 @@ class PDFChapterRequest:
     resolutions_path: Path | None = None
     chapter_numbers: tuple[int, ...] | None = None
 
+    def validate_candidate(self, candidate: acquisition.ReviewedCandidate) -> int:
+        """Reject a request that cannot apply to the resolved edition.
+
+        Runs before any adopted artifact or manifest is committed for the candidate,
+        so a rejected request never leaves immutable state behind. Returns the pinned
+        page count it verified.
+        """
+        if candidate.format != "pdf":
+            raise PDFChapterRequestError("chapter-level extraction requires a pinned PDF candidate")
+        pages = candidate.expected_pages
+        if not isinstance(pages, int) or isinstance(pages, bool) or pages < 1:
+            raise PDFChapterRequestError("chapter-level extraction requires a pinned page count")
+        return pages
+
     def extraction(
         self,
         *,
@@ -45,10 +59,7 @@ class PDFChapterRequest:
         candidate: acquisition.ReviewedCandidate,
     ) -> PDFChapterExtraction:
         """Bind the request to the resolved edition and its adopted raw artifact."""
-        if candidate.format != "pdf":
-            raise PDFChapterRequestError("chapter-level extraction requires a pinned PDF candidate")
-        if type(candidate.expected_pages) is not int or candidate.expected_pages < 1:
-            raise PDFChapterRequestError("chapter-level extraction requires a pinned page count")
+        expected_pages = self.validate_candidate(candidate)
         private = pdf_acquisition.PrivatePDFCandidate(
             book_id=candidate.book_id,
             title=candidate.title,
@@ -56,7 +67,7 @@ class PDFChapterRequest:
             edition_identity=candidate.edition_identity,
             expected_sha256=candidate.expected_sha256,
             expected_bytes=candidate.expected_bytes,
-            expected_pages=candidate.expected_pages,
+            expected_pages=expected_pages,
         )
         private.validate()
         return PDFChapterExtraction(
@@ -99,11 +110,15 @@ class PDFChapterExtraction:
     @property
     def configuration(self) -> dict[str, object]:
         """Stage identity inputs; local paths and hostnames are never identity."""
+        return self.configuration_for(self.resolution_fingerprint)
+
+    def configuration_for(self, resolution_fingerprint: str) -> dict[str, object]:
+        """Identity inputs bound to a fingerprint that was read exactly once."""
         return {
             "schema": SCHEMA,
             "private_candidate_fingerprint": self.private_candidate.fingerprint,
             "layout_config_sha256": pdf_chapters.layout_config_sha256(self.layout),
-            "resolution_sha256": self.resolution_fingerprint,
+            "resolution_sha256": resolution_fingerprint,
             "chapter_numbers": (
                 list(self.chapter_numbers) if self.chapter_numbers is not None else None
             ),
