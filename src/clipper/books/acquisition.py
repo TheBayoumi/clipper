@@ -485,6 +485,21 @@ class ArchiveAcquirer:
         keeps ``http_status``, ``metadata_sha256`` and ``asset_url`` empty rather
         than inventing a response that never happened.
         """
+        acquired, _published = self.adopt_local_pdf_artifact_with_publication(
+            candidate, artifact_path
+        )
+        return acquired
+
+    def adopt_local_pdf_artifact_with_publication(
+        self,
+        candidate: ReviewedCandidate,
+        artifact_path: Path,
+    ) -> tuple[AcquiredBook, bool]:
+        """Adopt bytes and report whether this call published the manifest.
+
+        Only the call that published a manifest owns it. A concurrent adoption that
+        found the manifest already present owns nothing and must not remove it.
+        """
         if candidate.format != "pdf":
             raise AcquisitionError("local artifact adoption requires a pinned PDF candidate")
         manifest_path, raw_path = self._paths(candidate)
@@ -492,7 +507,7 @@ class ArchiveAcquirer:
         # a different file can never be silently replaced by the recorded bytes.
         data = _read_pinned_artifact(candidate, artifact_path)
         if manifest_path.is_file():
-            return self._adopted(candidate)
+            return self._adopted(candidate), False
         source = private_pdf_source(
             title=candidate.title,
             author=candidate.author,
@@ -520,7 +535,10 @@ class ArchiveAcquirer:
                 "community-uploaded candidate; publisher authenticity and permissions unverified",
             ],
         }
+        # Raw bytes are content-addressed and legitimately shared: written once and
+        # never removed by a failing ingest, because another run may depend on them.
         _private_write(raw_path, data, private_root=self.root)
+        published = False
         if not manifest_path.is_file():
             try:
                 _private_write(
@@ -530,11 +548,12 @@ class ArchiveAcquirer:
                     ).encode(),
                     private_root=self.root,
                 )
+                published = True
             except AcquisitionError:
                 # A concurrent identical adoption may have committed its own timestamp.
                 if not manifest_path.is_file():
                     raise
-        return self._adopted(candidate)
+        return self._adopted(candidate), published
 
     def _adopted(self, candidate: ReviewedCandidate) -> AcquiredBook:
         """Re-verify an adopted artifact and its manifest; never upgrade provenance."""

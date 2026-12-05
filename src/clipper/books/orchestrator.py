@@ -234,8 +234,6 @@ class BookOrchestrator:
             ),
         )
         self.script_cache_root = artifact_root / "book-script-cache"
-        # Files this run created by adopting a local artifact; removed if the run fails.
-        self._adoption_created: list[Path] = []
 
     def acquire_candidate(
         self,
@@ -282,8 +280,12 @@ class BookOrchestrator:
         ocr_identity: OCRIdentity | None = None,
         pdf_chapter: PDFChapterRequest | None = None,
     ) -> CandidateIngestResult | SourceUnresolved:
-        """Run one ingest atomically: a failure removes only what this run created."""
-        self._adoption_created = []
+        """Run one ingest atomically: a failure withdraws only a manifest this run published.
+
+        Raw bytes are content-addressed and shared, so they are never removed here. A
+        manifest published by another invocation is not this run's to delete.
+        """
+        published: list[Path] = []
         try:
             return self._ingest_candidate_steps(
                 title,
@@ -297,14 +299,13 @@ class BookOrchestrator:
                 ocr=ocr,
                 ocr_identity=ocr_identity,
                 pdf_chapter=pdf_chapter,
+                _published=published,
             )
-        except Exception:
-            for created in reversed(self._adoption_created):
+        except BaseException:
+            for created in reversed(published):
                 with contextlib.suppress(OSError):
                     created.unlink()
             raise
-        finally:
-            self._adoption_created = []
 
     def _ingest_candidate_steps(
         self,
@@ -320,6 +321,7 @@ class BookOrchestrator:
         ocr: faithful.OCR | None = None,
         ocr_identity: OCRIdentity | None = None,
         pdf_chapter: PDFChapterRequest | None = None,
+        _published: list[Path] | None = None,
     ) -> CandidateIngestResult | SourceUnresolved:
         """Preserve separate immutable raw, extracted and evidence dossier identities."""
         producer_fingerprint = faithful.ocr_contract(ocr, ocr_identity)
@@ -354,17 +356,12 @@ class BookOrchestrator:
                 artifact_path=pdf_chapter.artifact_path, candidate=choice
             ).load_resolutions()
             acquirer = acquisition.ArchiveAcquirer(self.root / "book-candidates", transport)
-            manifest_path, raw_path = acquirer._paths(choice)
-            manifest_before = manifest_path.is_file()
-            raw_before = raw_path.is_file()
-            if manifest_before != raw_before:
-                raise BookRunError(
-                    "candidate has a partial adoption on disk; refusing to change it"
-                )
-            acquired = acquirer.adopt_local_pdf_artifact(choice, pdf_chapter.artifact_path)
-            if not manifest_before:
-                # Only what this run created is removable if a later step fails.
-                self._adoption_created = [manifest_path, raw_path]
+            acquired, published_now = acquirer.adopt_local_pdf_artifact_with_publication(
+                choice, pdf_chapter.artifact_path
+            )
+            if published_now and _published is not None:
+                # Only a manifest this invocation published is withdrawn on failure.
+                _published.append(acquirer._paths(choice)[0])
             extraction = pdf_chapter.extraction(
                 artifact_path=acquired.raw_path, candidate=acquired.candidate
             )

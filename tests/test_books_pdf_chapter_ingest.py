@@ -954,7 +954,7 @@ def test_undeclared_chapter_count_leaves_it_to_extraction_and_rolls_back(
     with pytest.raises(pdf.ExtractionError, match="chapter selection"):
         runner.ingest_candidate(candidate.title, registry=(candidate,), pdf_chapter=undeclared)
 
-    assert not list(candidates_root.rglob("*.pdf"))
+    # The manifest this run published is withdrawn; the shared raw bytes are not.
     assert not list((candidates_root / "manifests").rglob("*.json"))
 
     good = runner.ingest_candidate(
@@ -964,3 +964,82 @@ def test_undeclared_chapter_count_leaves_it_to_extraction_and_rolls_back(
     )
     assert not isinstance(good, SourceUnresolved)
     assert [section.chapter_id for section in good.book.sections] == ["pdf-chapter-0001"]
+
+
+def test_a_failing_ingest_leaves_a_successful_runs_adoption_intact(
+    tmp_path: Path,
+    staged: tuple[list[pdf.PageDict], chapter_request.PDFChapterRequest],
+) -> None:
+    """The race Codex described: a second run reuses an adoption and then fails.
+
+    It published nothing, so it owns nothing: the successful run's manifest and raw
+    artifact must both survive, and its ref must still resolve afterwards.
+    """
+    pages, request = staged
+    candidate = _candidate(pages)
+    runner = BookOrchestrator(tmp_path / "private")
+    first = runner.ingest_candidate(candidate.title, registry=(candidate,), pdf_chapter=request)
+    assert not isinstance(first, SourceUnresolved)
+    candidates_root = runner.root / "book-candidates"
+    manifest = next((candidates_root / "manifests").rglob("*.json"))
+    raw = next(candidates_root.rglob("*.pdf"))
+
+    failing = replace(
+        request,
+        layout=replace(request.layout, expected_chapter_count=None),
+        chapter_numbers=(99,),
+    )
+    with pytest.raises(pdf.ExtractionError, match="chapter selection"):
+        runner.ingest_candidate(candidate.title, registry=(candidate,), pdf_chapter=failing)
+
+    assert manifest.is_file()
+    assert raw.is_file()
+    ref, book = runner.load_candidate_for_analysis(first.analysis_ref_path)
+    assert book == first.book
+    assert ref.raw_sha256 == candidate.expected_sha256
+
+
+def test_an_interrupted_ingest_still_withdraws_the_manifest_it_published(
+    tmp_path: Path,
+    staged: tuple[list[pdf.PageDict], chapter_request.PDFChapterRequest],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pages, request = staged
+    candidate = _candidate(pages)
+    runner = BookOrchestrator(tmp_path / "private")
+
+    def interrupted(*args: object, **kwargs: object) -> object:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(faithful, "extract_candidate", interrupted)
+
+    with pytest.raises(KeyboardInterrupt):
+        runner.ingest_candidate(candidate.title, registry=(candidate,), pdf_chapter=request)
+
+    candidates_root = runner.root / "book-candidates"
+    assert not list((candidates_root / "manifests").rglob("*.json"))
+
+
+def test_a_failed_manifest_publication_leaves_no_manifest_behind(
+    tmp_path: Path,
+    staged: tuple[list[pdf.PageDict], chapter_request.PDFChapterRequest],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The raw write succeeds and publication fails: nothing is owned, nothing is claimed."""
+    pages, request = staged
+    candidate = _candidate(pages)
+    runner = BookOrchestrator(tmp_path / "private")
+    real_write = acquisition._private_write
+
+    def failing(path: Path, data: bytes, *, private_root: Path) -> None:
+        if path.suffix == ".json" and "manifests" in str(path):
+            raise acquisition.AcquisitionError("manifest publication failed")
+        real_write(path, data, private_root=private_root)
+
+    monkeypatch.setattr(acquisition, "_private_write", failing)
+
+    with pytest.raises(acquisition.AcquisitionError):
+        runner.ingest_candidate(candidate.title, registry=(candidate,), pdf_chapter=request)
+
+    candidates_root = runner.root / "book-candidates"
+    assert not list((candidates_root / "manifests").rglob("*.json"))
