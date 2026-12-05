@@ -819,3 +819,70 @@ def test_two_sidecar_revisions_produce_distinct_stage_keys(
         keys.append(result.stage_key)
 
     assert keys[0] != keys[1]
+
+
+def _paged_pdf(page_count: int) -> bytes:
+    pymupdf = pytest.importorskip("pymupdf")
+    document = pymupdf.open()
+    for _ in range(page_count):
+        document.new_page()
+    data: bytes = document.tobytes()
+    document.close()
+    return data
+
+
+def test_physical_page_count_reads_real_pdf_bytes() -> None:
+    assert pdf_acquisition.physical_page_count(_paged_pdf(3)) == 3
+
+
+def test_real_pdf_with_a_disagreeing_pin_is_refused_before_adoption(tmp_path: Path) -> None:
+    raw = _paged_pdf(3)
+    artifact = tmp_path / "real.pdf"
+    artifact.write_bytes(raw)
+    candidate = replace(
+        _candidate([]),
+        expected_pages=2,
+        expected_sha256=hashlib.sha256(raw).hexdigest(),
+        expected_bytes=len(raw),
+    )
+    request = chapter_request.PDFChapterRequest(
+        artifact_path=artifact,
+        layout=pdf.LayoutConfig(contents_start_page=1, contents_end_page=1),
+        chapter_numbers=(1,),
+    )
+    runner = BookOrchestrator(tmp_path / "private")
+
+    with pytest.raises(chapter_request.PDFChapterRequestError, match="physical page count"):
+        runner.ingest_candidate(candidate.title, registry=(candidate,), pdf_chapter=request)
+
+    candidates = runner.root / "book-candidates"
+    assert not list(candidates.rglob("*.pdf"))
+    assert not list((candidates / "manifests").rglob("*.json"))
+
+
+def test_real_pdf_over_the_page_budget_is_refused_before_adoption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = _paged_pdf(3)
+    artifact = tmp_path / "real.pdf"
+    artifact.write_bytes(raw)
+    candidate = replace(
+        _candidate([]),
+        expected_pages=3,
+        expected_sha256=hashlib.sha256(raw).hexdigest(),
+        expected_bytes=len(raw),
+    )
+    request = chapter_request.PDFChapterRequest(
+        artifact_path=artifact,
+        layout=pdf.LayoutConfig(contents_start_page=1, contents_end_page=2),
+        chapter_numbers=(1,),
+    )
+    monkeypatch.setattr(pdf, "MAX_PAGES", 2)
+    runner = BookOrchestrator(tmp_path / "private")
+
+    with pytest.raises(chapter_request.PDFChapterRequestError, match="page budget"):
+        runner.ingest_candidate(candidate.title, registry=(candidate,), pdf_chapter=request)
+
+    candidates = runner.root / "book-candidates"
+    assert not list(candidates.rglob("*.pdf"))
+    assert not list((candidates / "manifests").rglob("*.json"))
