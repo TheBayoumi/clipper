@@ -23,12 +23,15 @@ from typing import Any, Protocol
 
 from clipper.stage_contracts import content_fingerprint
 
-from .contracts import BookSource, SourceUnresolved
+from .contracts import BookSource, SourceUnresolved, private_pdf_source
 
 REGISTRY = Path("niches/book-source-candidates-v1.json")
 REGISTRY_SCHEMA = "clipper-reviewed-book-candidates-v1"
 MAX_METADATA_BYTES = 2_000_000
 MAX_ASSET_BYTES = 12_000_000
+ACQUISITION_SCHEMA = "clipper-book-acquisition-v1"
+ARCHIVE_FETCH = "archive_fetch"
+LOCAL_ARTIFACT_ADOPTION = "local_artifact_adoption"
 _HEX = re.compile(r"^[0-9a-f]{64}$")
 _CDN = re.compile(r"^(?:ia[0-9]{2,7}\.(?:us|eu)|dn[0-9]{6}\.ca)\.archive\.org$")
 
@@ -73,18 +76,26 @@ class BookTransport(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class AcquiredBook:
+    """One immutable raw artifact, however it reached the private store.
+
+    Archive acquisitions record a metadata digest, an asset URL and an HTTP status.
+    A locally adopted artifact records none of those, because no request happened;
+    its identity is the pinned hash and its provenance is the reviewed record URL.
+    """
+
     source: BookSource
     candidate: ReviewedCandidate
     record_url: str
-    asset_url: str
-    fetched_at: str
-    http_status: int
+    asset_url: str | None
+    fetched_at: str | None
+    http_status: int | None
     raw_path: Path
     observed_bytes: int
     observed_sha256: str
-    metadata_sha256: str
+    metadata_sha256: str | None
     cache_hit: bool
     warnings: tuple[str, ...]
+    acquisition_method: str = ARCHIVE_FETCH
 
     @property
     def fingerprint(self) -> str:
@@ -368,6 +379,26 @@ def _private_write(path: Path, data: bytes, *, private_root: Path | None = None)
         temporary.unlink(missing_ok=True)
 
 
+def _read_pinned_artifact(candidate: ReviewedCandidate, artifact_path: Path) -> bytes:
+    """Read one local artifact, verified against the pinned edition before any use."""
+    if artifact_path.is_symlink() or not artifact_path.is_file():
+        raise AcquisitionError("local artifact path is not a regular file")
+    data = _read_bounded_file(artifact_path, MAX_ASSET_BYTES + 1)
+    if len(data) > MAX_ASSET_BYTES:
+        raise AcquisitionError("local artifact exceeds the bounded asset size")
+    if len(data) != candidate.expected_bytes or (
+        hashlib.sha256(data).hexdigest() != candidate.expected_sha256
+    ):
+        raise AcquisitionError(
+            "local artifact bytes/hash differ from the pinned reviewed edition: "
+            f"expected {candidate.expected_bytes}/{candidate.expected_sha256}, "
+            f"observed {len(data)}/{hashlib.sha256(data).hexdigest()}"
+        )
+    if not data.startswith(b"%PDF-"):
+        raise AcquisitionError("local artifact is not the declared PDF format")
+    return data
+
+
 class ArchiveAcquirer:
     """Immutable first acquisition plus explicit, separately recorded refresh checks."""
 
@@ -391,8 +422,13 @@ class ArchiveAcquirer:
             raise AcquisitionError("offline candidate cache is absent; no network allowed")
         try:
             saved: object = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if not isinstance(saved, dict) or saved.get("schema") != "clipper-book-acquisition-v1":
+            if not isinstance(saved, dict) or saved.get("schema") != ACQUISITION_SCHEMA:
                 raise AcquisitionError("offline acquisition manifest schema mismatch")
+            if saved.get("acquisition_method") == LOCAL_ARTIFACT_ADOPTION:
+                raise AcquisitionError(
+                    "candidate raw artifact was adopted from local bytes; "
+                    "no Archive acquisition exists to reuse"
+                )
             if saved.get("candidate_fingerprint") != candidate.fingerprint:
                 raise AcquisitionError("offline acquisition manifest identity mismatch")
             data = raw_path.read_bytes()
@@ -436,6 +472,129 @@ class ArchiveAcquirer:
             if isinstance(exc, AcquisitionError):
                 raise
             raise AcquisitionError("offline acquisition manifest malformed") from exc
+
+    def adopt_local_pdf_artifact(
+        self,
+        candidate: ReviewedCandidate,
+        artifact_path: Path,
+    ) -> AcquiredBook:
+        """Adopt already-present pinned bytes as the immutable raw artifact.
+
+        Nothing is fetched. The identity of the bytes is their hash; ``record_url``
+        records the reviewed provenance without claiming a request, so the manifest
+        keeps ``http_status``, ``metadata_sha256`` and ``asset_url`` empty rather
+        than inventing a response that never happened.
+        """
+        if candidate.format != "pdf":
+            raise AcquisitionError("local artifact adoption requires a pinned PDF candidate")
+        manifest_path, raw_path = self._paths(candidate)
+        # The supplied file is verified even when the artifact is already adopted, so
+        # a different file can never be silently replaced by the recorded bytes.
+        data = _read_pinned_artifact(candidate, artifact_path)
+        if manifest_path.is_file():
+            return self._adopted(candidate)
+        source = private_pdf_source(
+            title=candidate.title,
+            author=candidate.author,
+            edition_identity=candidate.edition_identity,
+            content_sha256=candidate.expected_sha256,
+        )
+        manifest = {
+            "schema": ACQUISITION_SCHEMA,
+            "acquisition_method": LOCAL_ARTIFACT_ADOPTION,
+            "candidate_fingerprint": candidate.fingerprint,
+            "record_url": candidate.record_url,
+            "asset_url": None,
+            "asset_requested_url": None,
+            "http_status": None,
+            "fetched_at": None,
+            "metadata_sha256": None,
+            "adopted_at": datetime.now(UTC).isoformat(),
+            "observed_bytes": len(data),
+            "observed_sha256": candidate.expected_sha256,
+            "source": asdict(source),
+            "authorization_status": "unverified",
+            "edition_authenticated": False,
+            "warnings": [
+                "local artifact adoption: owner-supplied bytes, no network fetch performed",
+                "community-uploaded candidate; publisher authenticity and permissions unverified",
+            ],
+        }
+        _private_write(raw_path, data, private_root=self.root)
+        if not manifest_path.is_file():
+            try:
+                _private_write(
+                    manifest_path,
+                    (
+                        json.dumps(manifest, sort_keys=True, ensure_ascii=False, indent=2) + "\n"
+                    ).encode(),
+                    private_root=self.root,
+                )
+            except AcquisitionError:
+                # A concurrent identical adoption may have committed its own timestamp.
+                if not manifest_path.is_file():
+                    raise
+        return self._adopted(candidate)
+
+    def _adopted(self, candidate: ReviewedCandidate) -> AcquiredBook:
+        """Re-verify an adopted artifact and its manifest; never upgrade provenance."""
+        manifest_path, raw_path = self._paths(candidate)
+        try:
+            saved: object = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(saved, dict) or saved.get("schema") != ACQUISITION_SCHEMA:
+                raise AcquisitionError("adopted artifact manifest schema mismatch")
+            if saved.get("acquisition_method") != LOCAL_ARTIFACT_ADOPTION:
+                raise AcquisitionError("candidate manifest is not a local artifact adoption")
+            if (
+                saved.get("candidate_fingerprint") != candidate.fingerprint
+                or saved.get("record_url") != candidate.record_url
+                or saved.get("observed_sha256") != candidate.expected_sha256
+                or saved.get("observed_bytes") != candidate.expected_bytes
+                or saved.get("http_status") is not None
+                or saved.get("asset_url") is not None
+                or saved.get("asset_requested_url") is not None
+                or saved.get("metadata_sha256") is not None
+                or saved.get("fetched_at") is not None
+                or saved.get("authorization_status") != "unverified"
+                or saved.get("edition_authenticated") is not False
+                or not isinstance(saved.get("adopted_at"), str)
+            ):
+                raise AcquisitionError("adopted artifact manifest provenance mismatch")
+            source = BookSource(**saved["source"])
+            if source != private_pdf_source(
+                title=candidate.title,
+                author=candidate.author,
+                edition_identity=candidate.edition_identity,
+                content_sha256=candidate.expected_sha256,
+            ):
+                raise AcquisitionError("adopted artifact source identity mismatch")
+            warnings = saved["warnings"]
+            if not isinstance(warnings, list) or any(not isinstance(x, str) for x in warnings):
+                raise AcquisitionError("adopted artifact warnings malformed")
+            data = _read_bounded_file(raw_path, candidate.expected_bytes + 1)
+            if len(data) != candidate.expected_bytes or (
+                hashlib.sha256(data).hexdigest() != candidate.expected_sha256
+            ):
+                raise AcquisitionError("adopted raw artifact changed; review required")
+            return AcquiredBook(
+                source,
+                candidate,
+                candidate.record_url,
+                None,
+                None,
+                None,
+                raw_path,
+                len(data),
+                candidate.expected_sha256,
+                None,
+                True,
+                tuple(warnings),
+                LOCAL_ARTIFACT_ADOPTION,
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            if isinstance(exc, AcquisitionError):
+                raise
+            raise AcquisitionError("adopted artifact manifest malformed") from exc
 
     def acquire(
         self,
@@ -520,7 +679,7 @@ class ArchiveAcquirer:
                 "community-uploaded candidate; publisher authenticity and permissions unverified",
             )
             manifest = {
-                "schema": "clipper-book-acquisition-v1",
+                "schema": ACQUISITION_SCHEMA,
                 "candidate_fingerprint": key,
                 "record_url": candidate.record_url,
                 "asset_url": download.final_url,

@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import asdict, replace
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from clipper.stage_contracts import content_fingerprint
 
@@ -36,6 +36,9 @@ from .contracts import (
     ReadingBlock,
     SourceBlock,
 )
+
+if TYPE_CHECKING:
+    from .pdf_chapter_request import PDFChapterExtraction
 
 PARSER_VERSION = "clipper-book-ordered-extract-v3"
 MAX_MEMBERS = 1500
@@ -833,6 +836,57 @@ def _overlay_v2(
     return blocks, tuple(updated)
 
 
+def _pdf_chapter_book(
+    source: BookSource,
+    raw: bytes,
+    candidate: ReviewedCandidate,
+    request: PDFChapterExtraction,
+) -> BookText:
+    """Segment a pinned private PDF into the book's own chapters, then convert it."""
+    try:
+        from . import pdf_acquisition, pdf_chapter_text
+    except ImportError as exc:
+        raise ExtractionError(
+            "chapter-level PDF extraction requires the optional book-pdf dependency"
+        ) from exc
+    private = request.private_candidate
+    if (
+        private.book_id != candidate.book_id
+        or private.title != candidate.title
+        or private.author != candidate.author
+        or private.edition_identity != candidate.edition_identity
+        or private.expected_sha256 != candidate.expected_sha256
+        or private.expected_bytes != candidate.expected_bytes
+        or private.expected_pages != candidate.expected_pages
+    ):
+        raise ExtractionError("chapter-level PDF candidate disagrees with the pinned edition")
+    if _read_bounded_file(request.artifact_path, len(raw) + 1) != raw:
+        raise ExtractionError("chapter-level PDF artifact differs from the pinned raw bytes")
+    acquired = pdf_acquisition.acquire_private_pdf(
+        request.artifact_path,
+        private,
+        config=request.layout,
+        resolution_path=request.resolutions_path,
+        chapter_numbers=request.chapter_numbers,
+    )
+    if acquired.extraction.resolution_sha256 != request.resolution_fingerprint:
+        raise ExtractionError("chapter-level PDF hyphen resolutions changed during ingest")
+    book = pdf_chapter_text.convert_private_pdf(
+        acquired,
+        expected_acquisition_fingerprint=acquired.fingerprint,
+    )
+    if (
+        book.source != source
+        or book.source_fingerprint != source.fingerprint
+        or book.content_sha256 != hashlib.sha256(raw).hexdigest()
+        or book.edition_identity != candidate.edition_identity
+        or book.parser_version != pdf_chapter_text.PARSER_VERSION
+        or book.source.authorization_status != "unverified"
+    ):
+        raise ExtractionError("chapter-level PDF extraction provenance mismatch")
+    return book
+
+
 def extract_candidate(
     source: BookSource,
     raw: bytes,
@@ -842,13 +896,23 @@ def extract_candidate(
     research_payload: bytes | None = None,
     ocr: OCR | None = None,
     ocr_identity: OCRIdentity | None = None,
+    pdf_chapter: PDFChapterExtraction | None = None,
 ) -> BookText:
     if overlay is not None:
         _check_evidence_size(overlay)
     if research_payload is not None:
         _check_evidence_size(research_payload)
     producer_fingerprint = ocr_contract(ocr, ocr_identity)
-    if source.source_kind != "archive_candidate":
+    if pdf_chapter is not None:
+        if overlay is not None or research_payload is not None or ocr is not None:
+            raise ExtractionError(
+                "chapter-level PDF extraction does not accept overlay, research or OCR evidence"
+            )
+        if source.source_kind != "private_user_supplied":
+            raise ExtractionError(
+                "chapter-level PDF extraction requires an adopted private PDF source"
+            )
+    elif source.source_kind != "archive_candidate":
         raise ExtractionError("faithful extraction requires an explicit Archive candidate")
     digest = hashlib.sha256(raw).hexdigest()
     if (
@@ -859,6 +923,10 @@ def extract_candidate(
         raise ExtractionError("candidate raw bytes do not match pinned source and edition")
     if source.authorization_status != "unverified":
         raise ExtractionError("candidate source authorization cannot be auto-upgraded")
+    if pdf_chapter is not None:
+        if candidate.format != "pdf" or raw[:5] != b"%PDF-":
+            raise ExtractionError("chapter-level PDF extraction requires a PDF candidate")
+        return _pdf_chapter_book(source, raw, candidate, pdf_chapter)
     if candidate.format == "epub" and raw[:4] == b"PK\x03\x04":
         sections, blocks, images, warnings, payloads = _epub(source, raw, candidate)
         excluded: tuple[ExcludedPage, ...] = ()

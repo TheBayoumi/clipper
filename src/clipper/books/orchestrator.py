@@ -8,7 +8,7 @@ import re
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
-from typing import Any, NoReturn, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 from clipper.dag import DagStore
 from clipper.stage_contracts import (
@@ -50,6 +50,9 @@ from .contracts import (
     SourceUnresolved,
 )
 from .storyboards import StoryboardProvenance
+
+if TYPE_CHECKING:
+    from .pdf_chapter_request import PDFChapterExtraction, PDFChapterRequest
 
 
 class BookRunError(ValueError):
@@ -243,12 +246,23 @@ class BookOrchestrator:
         refresh: bool = False,
     ) -> acquisition.AcquiredBook | SourceUnresolved:
         """Discover the reviewed edition before any network or parser work."""
-        available = registry if registry is not None else acquisition.load_registry()
-        choice = acquisition.discover(title, available, author=author, edition=edition)
+        choice = self._resolve_candidate(title, author=author, edition=edition, registry=registry)
         if isinstance(choice, SourceUnresolved):
             return choice
         store = acquisition.ArchiveAcquirer(self.root / "book-candidates", transport)
         return store.acquire(choice, offline=offline, refresh=refresh)
+
+    def _resolve_candidate(
+        self,
+        title: str,
+        *,
+        author: str | None = None,
+        edition: str | None = None,
+        registry: tuple[acquisition.ReviewedCandidate, ...] | None = None,
+    ) -> acquisition.ReviewedCandidate | SourceUnresolved:
+        """Resolve exactly one reviewed candidate; never acquire anything."""
+        available = registry if registry is not None else acquisition.load_registry()
+        return acquisition.discover(title, available, author=author, edition=edition)
 
     def ingest_candidate(
         self,
@@ -263,20 +277,45 @@ class BookOrchestrator:
         overlay_path: Path | None = None,
         ocr: faithful.OCR | None = None,
         ocr_identity: OCRIdentity | None = None,
+        pdf_chapter: PDFChapterRequest | None = None,
     ) -> CandidateIngestResult | SourceUnresolved:
         """Preserve separate immutable raw, extracted and evidence dossier identities."""
         producer_fingerprint = faithful.ocr_contract(ocr, ocr_identity)
-        acquired = self.acquire_candidate(
-            title,
-            author=author,
-            edition=edition,
-            registry=registry,
-            transport=transport,
-            offline=offline,
-            refresh=refresh,
-        )
-        if isinstance(acquired, SourceUnresolved):
-            return acquired
+        extraction: PDFChapterExtraction | None = None
+        acquired: acquisition.AcquiredBook
+        if pdf_chapter is not None:
+            if refresh:
+                raise BookRunError(
+                    "adopted chapter-level PDF bytes are never re-fetched; drop --refresh"
+                )
+            if overlay_path is not None or ocr is not None:
+                raise BookRunError(
+                    "chapter-level PDF ingest does not accept overlay or OCR evidence"
+                )
+            choice = self._resolve_candidate(
+                title, author=author, edition=edition, registry=registry
+            )
+            if isinstance(choice, SourceUnresolved):
+                return choice
+            acquired = acquisition.ArchiveAcquirer(
+                self.root / "book-candidates", transport
+            ).adopt_local_pdf_artifact(choice, pdf_chapter.artifact_path)
+            extraction = pdf_chapter.extraction(
+                artifact_path=acquired.raw_path, candidate=acquired.candidate
+            )
+        else:
+            found = self.acquire_candidate(
+                title,
+                author=author,
+                edition=edition,
+                registry=registry,
+                transport=transport,
+                offline=offline,
+                refresh=refresh,
+            )
+            if isinstance(found, SourceUnresolved):
+                return found
+            acquired = found
         raw = acquired.raw_path.read_bytes()
         if (
             hashlib.sha256(raw).hexdigest() != acquired.observed_sha256
@@ -304,8 +343,11 @@ class BookOrchestrator:
                     research_payload = faithful.read_evidence(research_path)
                     if hashlib.sha256(research_payload).hexdigest() != declared_digest:
                         raise faithful.ExtractionError("cached research bytes do not match digest")
-        configuration = {
-            "parser_version": faithful.PARSER_VERSION,
+        parser_version = (
+            extraction.parser_version if extraction is not None else faithful.PARSER_VERSION
+        )
+        configuration: dict[str, object] = {
+            "parser_version": parser_version,
             "candidate_fingerprint": acquired.candidate.fingerprint,
             "raw_sha256": acquired.observed_sha256,
             "acquisition_fingerprint": acquired.fingerprint,
@@ -317,12 +359,14 @@ class BookOrchestrator:
             ),
             "ocr_producer": producer_fingerprint,
         }
+        if extraction is not None:
+            configuration["pdf_chapter"] = extraction.configuration
         identity = stage_identity(
             BOOK_STAGE_CONTRACTS["ingest"],
             source_hash=content_fingerprint(configuration),
             dependency_output_hashes=(acquired.fingerprint,),
             decoding_parameters={
-                "parser": faithful.PARSER_VERSION,
+                "parser": parser_version,
                 "ocr": producer_fingerprint or "none",
             },
         )
@@ -337,6 +381,7 @@ class BookOrchestrator:
                     research_payload=research_payload,
                     ocr=ocr,
                     ocr_identity=ocr_identity,
+                    pdf_chapter=extraction,
                 )
             )
 
@@ -347,14 +392,14 @@ class BookOrchestrator:
             book.content_sha256 != acquired.observed_sha256
             or book.source_fingerprint != acquired.source.fingerprint
             or book.source.authorization_status != "unverified"
-            or book.parser_version != faithful.PARSER_VERSION
+            or book.parser_version != parser_version
         ):
             raise BookRunError("cached candidate extraction disagrees with pinned source")
         extracted_path = (
             self.root
             / "book-candidates"
             / "extracted"
-            / faithful.PARSER_VERSION
+            / book.parser_version
             / f"{identity.cache_key}.json"
         )
         dossier_path = (
@@ -414,6 +459,9 @@ class BookOrchestrator:
             "editorial_approved": False,
             "publish_eligible": False,
         }
+        if acquired.acquisition_method != acquisition.ARCHIVE_FETCH:
+            # Recorded only where no fetch happened; archive dossiers keep their bytes.
+            dossier["acquisition_method"] = acquired.acquisition_method
         dossier["reviewed_occurrences"] = reconciliation["reviewed_occurrences"]
         dossier["normalized_only_occurrences"] = reconciliation["normalized_only_occurrences"]
         dossier["linked_occurrences"] = reconciliation["linked_occurrences"]

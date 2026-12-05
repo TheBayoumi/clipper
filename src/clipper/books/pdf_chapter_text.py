@@ -35,6 +35,7 @@ from .contracts import (
     ImageEvidence,
     ImageOccurrence,
     SourceBlock,
+    private_pdf_source,
 )
 
 PARSER_VERSION = "clipper-book-pdf-chapters-v1"
@@ -418,19 +419,13 @@ def _source(
     candidate = acquired.candidate
 
     # Content-addressed URI deliberately excludes the original local
-    # filename, directory, hostname and user account.
-    return BookSource(
+    # filename, directory, hostname and user account. The single shared
+    # constructor keeps adopted acquisition bytes and converted text identical.
+    return private_pdf_source(
         title=candidate.title,
         author=candidate.author,
         edition_identity=candidate.edition_identity,
-        source_uri=f"urn:sha256:{candidate.expected_sha256}",
-        source_kind="private_user_supplied",
-        declared_by="private_pdf_candidate",
-        declared_at="",
         content_sha256=candidate.expected_sha256,
-        format="pdf",
-        authorization_status="unverified",
-        authorization_basis=None,
     )
 
 

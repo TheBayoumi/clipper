@@ -87,6 +87,11 @@ def configure_books_parser(subparsers: Any) -> None:
     )
     ingest_cmd.add_argument("--overlay", type=Path, help="private reviewed image sidecar")
     ingest_cmd.add_argument("--ocr", choices=("none", "tesseract"), default="none")
+    ingest_cmd.add_argument(
+        "--pdf-chapter-request",
+        type=Path,
+        help="private chapter-level PDF extraction request (layout, chapters, resolutions)",
+    )
     ingest_cmd.add_argument("--artifact-root", type=Path, default=Path("artifacts/books"))
 
     private_import = actions.add_parser(
@@ -363,6 +368,8 @@ def dispatch_books(args: argparse.Namespace) -> int:
         if args.books_action == "ingest" and args.source is not None:
             if args.author is None:
                 raise BookRunError("explicit owner-file ingest requires --author")
+            if args.pdf_chapter_request is not None:
+                raise BookRunError("--pdf-chapter-request cannot be combined with --source")
             book = runner.ingest(args.title, args.author, ingest.LocalFileResolver(args.source))
             if isinstance(book, SourceUnresolved):
                 print(json.dumps(asdict(book), ensure_ascii=False))
@@ -410,6 +417,11 @@ def dispatch_books(args: argparse.Namespace) -> int:
             )
             return 0
 
+        chapter_request = None
+        if args.pdf_chapter_request is not None:
+            from . import pdf_chapter_request
+
+            chapter_request = pdf_chapter_request.load_request(args.pdf_chapter_request)
         recovered = runner.ingest_candidate(
             args.title,
             author=args.author,
@@ -420,6 +432,7 @@ def dispatch_books(args: argparse.Namespace) -> int:
             overlay_path=args.overlay,
             ocr=faithful.cpu_tesseract if args.ocr == "tesseract" else None,
             ocr_identity=faithful.tesseract_identity() if args.ocr == "tesseract" else None,
+            pdf_chapter=chapter_request,
         )
         if isinstance(recovered, SourceUnresolved):
             print(json.dumps(asdict(recovered), ensure_ascii=False))
@@ -433,6 +446,8 @@ def dispatch_books(args: argparse.Namespace) -> int:
                     "stage_key": recovered.stage_key,
                     "analysis_ref_path": str(recovered.analysis_ref_path),
                     "recovery_status": recovered.book.recovery_status,
+                    "parser_version": recovered.book.parser_version,
+                    "sections": len(recovered.book.sections),
                     "dossier_path": str(recovered.dossier_path),
                     "unique_images": dossier["unique_images"],
                     "image_occurrences": dossier["image_occurrences"],

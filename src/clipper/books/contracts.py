@@ -48,6 +48,33 @@ class BookSource:
         return content_fingerprint(asdict(self))
 
 
+def private_pdf_source(
+    *,
+    title: str,
+    author: str,
+    edition_identity: str | None,
+    content_sha256: str,
+) -> BookSource:
+    """Hash-only provenance for owner-supplied PDF bytes; never a fetch claim.
+
+    The content-addressed URI deliberately excludes the original local filename,
+    directory, hostname and user account. Authorization stays unverified.
+    """
+    return BookSource(
+        title=title,
+        author=author,
+        edition_identity=edition_identity,
+        source_uri=f"urn:sha256:{content_sha256}",
+        source_kind="private_user_supplied",
+        declared_by="private_pdf_candidate",
+        declared_at="",
+        content_sha256=content_sha256,
+        format="pdf",
+        authorization_status="unverified",
+        authorization_basis=None,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class BookSection:
     chapter_id: str
