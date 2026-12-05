@@ -71,6 +71,7 @@ def staged(
         "_page_dictionaries_with_diagnostics",
         native_boundary,
     )
+    monkeypatch.setattr(pdf_acquisition, "physical_page_count", lambda raw: len(pages))
 
     artifact = tmp_path / "synthetic.pdf"
     artifact.write_bytes(RAW)
@@ -769,3 +770,52 @@ def test_catalog_refuses_a_malformed_digest_and_an_https_book_with_a_hash_lesson
     lesson["claim_source_url"] = f"urn:sha256:{'b' * 64}#pdf-chapter-0001-p0001"
     with pytest.raises(selection.BookSelectionError, match="must be HTTPS"):
         selection._validate_catalog(catalog)
+
+
+def test_stale_physical_page_pin_is_refused_before_adoption(
+    tmp_path: Path,
+    staged: tuple[list[pdf.PageDict], chapter_request.PDFChapterRequest],
+) -> None:
+    pages, request = staged
+    candidate = replace(_candidate(pages), expected_pages=len(pages) + 1)
+    runner = BookOrchestrator(tmp_path / "private")
+
+    with pytest.raises(chapter_request.PDFChapterRequestError, match="physical page count"):
+        runner.ingest_candidate(candidate.title, registry=(candidate,), pdf_chapter=request)
+
+    candidates = runner.root / "book-candidates"
+    assert not list(candidates.rglob("*.pdf"))
+    assert not list((candidates / "manifests").rglob("*.json"))
+
+
+def test_two_sidecar_revisions_produce_distinct_stage_keys(
+    tmp_path: Path,
+    staged: tuple[list[pdf.PageDict], chapter_request.PDFChapterRequest],
+) -> None:
+    pages, request = staged
+    candidate = _candidate(pages)
+    runner = BookOrchestrator(tmp_path / "private")
+    keys: list[str] = []
+
+    for index, prefixes in enumerate((["co"], ["zz"])):
+        sidecar = tmp_path / f"resolutions-{index}.json"
+        sidecar.write_text(
+            json.dumps(
+                {
+                    "schema": pdf.RESOLUTION_SCHEMA,
+                    "source_sha256": candidate.expected_sha256,
+                    "prefixes": prefixes,
+                    "resolutions": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = runner.ingest_candidate(
+            candidate.title,
+            registry=(candidate,),
+            pdf_chapter=replace(request, resolutions_path=sidecar),
+        )
+        assert not isinstance(result, SourceUnresolved)
+        keys.append(result.stage_key)
+
+    assert keys[0] != keys[1]

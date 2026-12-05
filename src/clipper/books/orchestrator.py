@@ -300,7 +300,12 @@ class BookOrchestrator:
                 return choice
             # Reject a request that cannot apply to the resolved edition before any
             # adopted artifact or manifest is committed for it.
-            pdf_chapter.validate_candidate(choice)
+            verified = acquisition._read_pinned_artifact(choice, pdf_chapter.artifact_path)
+            from . import pdf_acquisition as _pdf_acquisition
+
+            pdf_chapter.validate_candidate(
+                choice, observed_pages=_pdf_acquisition.physical_page_count(verified)
+            )
             # One read of the reviewed sidecar serves both the stage identity and the
             # extraction, so a change mid-stage can never be published under an old key.
             chapter_resolutions = pdf_chapter.extraction(

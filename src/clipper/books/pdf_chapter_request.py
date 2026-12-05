@@ -38,7 +38,9 @@ class PDFChapterRequest:
     resolutions_path: Path | None = None
     chapter_numbers: tuple[int, ...] | None = None
 
-    def validate_candidate(self, candidate: acquisition.ReviewedCandidate) -> int:
+    def validate_candidate(
+        self, candidate: acquisition.ReviewedCandidate, *, observed_pages: int | None = None
+    ) -> int:
         """Reject a request that cannot apply to the resolved edition.
 
         Runs before any adopted artifact or manifest is committed for the candidate,
@@ -52,6 +54,13 @@ class PDFChapterRequest:
             raise PDFChapterRequestError("chapter-level extraction requires a pinned page count")
         if pages > pdf_chapters.MAX_PAGES:
             raise PDFChapterRequestError("chapter-level extraction exceeds the PDF page budget")
+        if observed_pages is not None:
+            if not 1 <= observed_pages <= pdf_chapters.MAX_PAGES:
+                raise PDFChapterRequestError("chapter-level extraction exceeds the PDF page budget")
+            if observed_pages != pages:
+                raise PDFChapterRequestError(
+                    "chapter-level extraction physical page count disagrees with the pin"
+                )
         try:
             self.layout.validate(pages)
         except pdf_chapters.ExtractionError as exc:

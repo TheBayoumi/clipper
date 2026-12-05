@@ -157,6 +157,31 @@ def inventory_fingerprint(
     )
 
 
+def physical_page_count(raw: bytes) -> int:
+    """The physical page count of verified bytes, before any structure extraction.
+
+    Used to reject a stale or over-budget page pin before an adopted artifact or
+    manifest is committed.
+    """
+    try:
+        import pymupdf
+    except ImportError as exc:  # pragma: no cover - optional dependency
+        raise PrivatePDFAcquisitionError(
+            "chapter-level PDF extraction requires the optional book-pdf dependency"
+        ) from exc
+    try:
+        document: Any = pymupdf.open(  # type: ignore[no-untyped-call]
+            stream=raw,
+            filetype="pdf",
+        )
+    except Exception:
+        raise PrivatePDFAcquisitionError("private PDF cannot be opened") from None
+    with document:
+        if document.needs_pass:
+            raise PrivatePDFAcquisitionError("encrypted private PDF is unsupported")
+        return len(document)
+
+
 def _read_verified_pdf(
     path: Path,
     candidate: PrivatePDFCandidate,
