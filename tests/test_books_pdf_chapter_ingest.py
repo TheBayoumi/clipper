@@ -1020,25 +1020,28 @@ def test_an_interrupted_ingest_still_withdraws_the_manifest_it_published(
     assert not list((candidates_root / "manifests").rglob("*.json"))
 
 
-def test_a_failed_manifest_publication_leaves_no_manifest_behind(
+def test_a_corrupted_in_memory_manifest_is_caught_before_commit(
     tmp_path: Path,
     staged: tuple[list[pdf.PageDict], chapter_request.PDFChapterRequest],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The raw write succeeds and publication fails: nothing is owned, nothing is claimed."""
+    """The fresh path must validate what it just serialised, not trust it.
+
+    A reloaded manifest would fail these checks, so the in-memory one must too.
+    """
     pages, request = staged
     candidate = _candidate(pages)
     runner = BookOrchestrator(tmp_path / "private")
-    real_write = acquisition._private_write
+    real = acquisition._adoption_manifest
 
-    def failing(path: Path, data: bytes, *, private_root: Path) -> None:
-        if path.suffix == ".json" and "manifests" in str(path):
-            raise acquisition.AcquisitionError("manifest publication failed")
-        real_write(path, data, private_root=private_root)
+    def corrupted(cand: acquisition.ReviewedCandidate, data: bytes) -> dict[str, object]:
+        manifest = real(cand, data)
+        manifest["observed_sha256"] = "0" * 64
+        return manifest
 
-    monkeypatch.setattr(acquisition, "_private_write", failing)
+    monkeypatch.setattr(acquisition, "_adoption_manifest", corrupted)
 
-    with pytest.raises(acquisition.AcquisitionError):
+    with pytest.raises(acquisition.AcquisitionError, match="provenance mismatch"):
         runner.ingest_candidate(candidate.title, registry=(candidate,), pdf_chapter=request)
 
     candidates_root = runner.root / "book-candidates"
