@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
-import os
 import re
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields, replace
@@ -281,53 +279,6 @@ class BookOrchestrator:
         ocr_identity: OCRIdentity | None = None,
         pdf_chapter: PDFChapterRequest | None = None,
     ) -> CandidateIngestResult | SourceUnresolved:
-        """Run one ingest atomically: a failure withdraws only a manifest this run published.
-
-        Raw bytes are content-addressed and shared, so they are never removed here. A
-        manifest published by another invocation is not this run's to delete.
-        """
-        staged: list[tuple[Path, Path]] = []
-        try:
-            result = self._ingest_candidate_steps(
-                title,
-                author=author,
-                edition=edition,
-                registry=registry,
-                transport=transport,
-                offline=offline,
-                refresh=refresh,
-                overlay_path=overlay_path,
-                ocr=ocr,
-                ocr_identity=ocr_identity,
-                pdf_chapter=pdf_chapter,
-                _staged=staged,
-            )
-        except BaseException:
-            # Only this invocation's own staged files are removable; raw bytes are shared.
-            for temporary, _final in reversed(staged):
-                with contextlib.suppress(OSError):
-                    temporary.unlink()
-            raise
-        for temporary, final in staged:
-            os.replace(temporary, final)
-        return result
-
-    def _ingest_candidate_steps(
-        self,
-        title: str,
-        *,
-        author: str | None = None,
-        edition: str | None = None,
-        registry: tuple[acquisition.ReviewedCandidate, ...] | None = None,
-        transport: acquisition.BookTransport | None = None,
-        offline: bool = False,
-        refresh: bool = False,
-        overlay_path: Path | None = None,
-        ocr: faithful.OCR | None = None,
-        ocr_identity: OCRIdentity | None = None,
-        pdf_chapter: PDFChapterRequest | None = None,
-        _staged: list[tuple[Path, Path]] | None = None,
-    ) -> CandidateIngestResult | SourceUnresolved:
         """Preserve separate immutable raw, extracted and evidence dossier identities."""
         producer_fingerprint = faithful.ocr_contract(ocr, ocr_identity)
         extraction: PDFChapterExtraction | None = None
@@ -360,13 +311,9 @@ class BookOrchestrator:
             chapter_resolutions = pdf_chapter.extraction(
                 artifact_path=pdf_chapter.artifact_path, candidate=choice
             ).load_resolutions()
-            acquirer = acquisition.ArchiveAcquirer(self.root / "book-candidates", transport)
-            acquired, staged_manifest = acquirer.adopt_local_pdf_artifact_staged(
-                choice, pdf_chapter.artifact_path
-            )
-            if staged_manifest is not None and _staged is not None:
-                # Committed by the caller only after the whole ingest succeeds.
-                _staged.append((staged_manifest, acquirer._paths(choice)[0]))
+            acquired = acquisition.ArchiveAcquirer(
+                self.root / "book-candidates", transport
+            ).adopt_local_pdf_artifact(choice, pdf_chapter.artifact_path)
             extraction = pdf_chapter.extraction(
                 artifact_path=acquired.raw_path, candidate=acquired.candidate
             )

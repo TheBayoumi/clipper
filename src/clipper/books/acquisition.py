@@ -347,104 +347,8 @@ def _matches_immutable_bytes(path: Path, data: bytes) -> bool:
     return _read_bounded_file(path, len(data) + 1) == data
 
 
-def _adoption_manifest(candidate: ReviewedCandidate, data: bytes) -> dict[str, object]:
-    """The adoption manifest for these exact bytes, before it is published."""
-    source = private_pdf_source(
-        title=candidate.title,
-        author=candidate.author,
-        edition_identity=candidate.edition_identity,
-        content_sha256=candidate.expected_sha256,
-    )
-    return {
-        "schema": ACQUISITION_SCHEMA,
-        "acquisition_method": LOCAL_ARTIFACT_ADOPTION,
-        "candidate_fingerprint": candidate.fingerprint,
-        "record_url": candidate.record_url,
-        "asset_url": None,
-        "asset_requested_url": None,
-        "http_status": None,
-        "fetched_at": None,
-        "metadata_sha256": None,
-        "adopted_at": datetime.now(UTC).isoformat(),
-        "observed_bytes": len(data),
-        "observed_sha256": candidate.expected_sha256,
-        "source": asdict(source),
-        "authorization_status": "unverified",
-        "edition_authenticated": False,
-        "warnings": [
-            "local artifact adoption: owner-supplied bytes, no network fetch performed",
-            "community-uploaded candidate; publisher authenticity and permissions unverified",
-        ],
-    }
-
-
-def _verify_adoption_manifest(
-    saved: dict[str, object],
-    candidate: ReviewedCandidate,
-    raw_path: Path,
-) -> AcquiredBook:
-    """One validator for both a fresh in-memory manifest and a reloaded one."""
-    if saved.get("schema") != ACQUISITION_SCHEMA:
-        raise AcquisitionError("adopted artifact manifest schema mismatch")
-    if saved.get("acquisition_method") != LOCAL_ARTIFACT_ADOPTION:
-        raise AcquisitionError("candidate manifest is not a local artifact adoption")
-    if (
-        saved.get("candidate_fingerprint") != candidate.fingerprint
-        or saved.get("record_url") != candidate.record_url
-        or saved.get("observed_sha256") != candidate.expected_sha256
-        or saved.get("observed_bytes") != candidate.expected_bytes
-        or saved.get("http_status") is not None
-        or saved.get("asset_url") is not None
-        or saved.get("asset_requested_url") is not None
-        or saved.get("metadata_sha256") is not None
-        or saved.get("fetched_at") is not None
-        or saved.get("authorization_status") != "unverified"
-        or saved.get("edition_authenticated") is not False
-        or not isinstance(saved.get("adopted_at"), str)
-    ):
-        raise AcquisitionError("adopted artifact manifest provenance mismatch")
-    source_record = saved.get("source")
-    if not isinstance(source_record, dict):
-        raise AcquisitionError("adopted artifact source identity mismatch")
-    source = BookSource(**source_record)
-    if source != private_pdf_source(
-        title=candidate.title,
-        author=candidate.author,
-        edition_identity=candidate.edition_identity,
-        content_sha256=candidate.expected_sha256,
-    ):
-        raise AcquisitionError("adopted artifact source identity mismatch")
-    warnings = saved.get("warnings")
-    if not isinstance(warnings, list) or any(not isinstance(x, str) for x in warnings):
-        raise AcquisitionError("adopted artifact warnings malformed")
-    data = _read_bounded_file(raw_path, candidate.expected_bytes + 1)
-    if len(data) != candidate.expected_bytes or (
-        hashlib.sha256(data).hexdigest() != candidate.expected_sha256
-    ):
-        raise AcquisitionError("adopted raw artifact changed; review required")
-    return AcquiredBook(
-        source,
-        candidate,
-        candidate.record_url,
-        None,
-        None,
-        None,
-        raw_path,
-        len(data),
-        candidate.expected_sha256,
-        None,
-        True,
-        tuple(warnings),
-        LOCAL_ARTIFACT_ADOPTION,
-    )
-
-
-def _private_write(path: Path, data: bytes, *, private_root: Path | None = None) -> bool:
-    """Publish complete immutable bytes with an exclusive atomic link, never replace.
-
-    Returns True only when this call created the file, which is the only honest
-    ownership signal: an existing identical file belongs to whoever linked it first.
-    """
+def _private_write(path: Path, data: bytes, *, private_root: Path | None = None) -> None:
+    """Publish complete immutable bytes with an exclusive atomic link, never replace."""
     _private_directory(path.parent, private_root=private_root)
     if path.is_symlink():
         raise AcquisitionError("private artifact path is a symlink")
@@ -452,7 +356,7 @@ def _private_write(path: Path, data: bytes, *, private_root: Path | None = None)
         os.chmod(path, 0o600)
         if not _matches_immutable_bytes(path, data):
             raise AcquisitionError(f"immutable artifact conflicts with recorded bytes: {path.name}")
-        return False
+        return
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
         temporary = Path(handle.name)
         try:
@@ -462,11 +366,9 @@ def _private_write(path: Path, data: bytes, *, private_root: Path | None = None)
         except BaseException:
             temporary.unlink(missing_ok=True)
             raise
-    created = False
     try:
         try:
             os.link(temporary, path)
-            created = True
         except FileExistsError as exc:
             if path.is_symlink() or not _matches_immutable_bytes(path, data):
                 raise AcquisitionError(
@@ -475,29 +377,6 @@ def _private_write(path: Path, data: bytes, *, private_root: Path | None = None)
         os.chmod(path, 0o600)
     finally:
         temporary.unlink(missing_ok=True)
-    return created
-
-
-def _private_stage(path: Path, data: bytes, *, private_root: Path | None = None) -> Path:
-    """Write bytes to a uniquely named sibling temp file; the caller renames it into place.
-
-    The name is unique to this call, so ownership is structural: a failed run may
-    unlink only its own staged file, and nothing else can hold that name.
-    """
-    _private_directory(path.parent, private_root=private_root)
-    with tempfile.NamedTemporaryFile(
-        dir=path.parent, delete=False, prefix=f".{path.name}.", suffix=".staged"
-    ) as handle:
-        staged = Path(handle.name)
-        try:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        except BaseException:
-            staged.unlink(missing_ok=True)
-            raise
-    os.chmod(staged, 0o600)
-    return staged
 
 
 def _read_pinned_artifact(candidate: ReviewedCandidate, artifact_path: Path) -> bytes:
@@ -606,23 +485,6 @@ class ArchiveAcquirer:
         keeps ``http_status``, ``metadata_sha256`` and ``asset_url`` empty rather
         than inventing a response that never happened.
         """
-        acquired, staged = self.adopt_local_pdf_artifact_staged(candidate, artifact_path)
-        if staged is not None:
-            os.replace(staged, self._paths(candidate)[0])
-        return acquired
-
-    def adopt_local_pdf_artifact_staged(
-        self,
-        candidate: ReviewedCandidate,
-        artifact_path: Path,
-    ) -> tuple[AcquiredBook, Path | None]:
-        """Adopt bytes, returning the AcquiredBook and a staged manifest to commit.
-
-        The manifest is written to a uniquely named sibling and renamed into place by
-        the caller only after the whole ingest succeeds, so a failed ingest publishes
-        nothing and owns nothing but its own staged file. Raw bytes are content
-        addressed and shared, so they are written once and never withdrawn.
-        """
         if candidate.format != "pdf":
             raise AcquisitionError("local artifact adoption requires a pinned PDF candidate")
         manifest_path, raw_path = self._paths(candidate)
@@ -630,26 +492,105 @@ class ArchiveAcquirer:
         # a different file can never be silently replaced by the recorded bytes.
         data = _read_pinned_artifact(candidate, artifact_path)
         if manifest_path.is_file():
-            return self._adopted(candidate), None
-        _private_write(raw_path, data, private_root=self.root)
-        manifest = _adoption_manifest(candidate, data)
-        # The fresh path validates exactly what a reloaded manifest would have to pass.
-        acquired = _verify_adoption_manifest(manifest, candidate, raw_path)
-        staged = _private_stage(
-            manifest_path,
-            (json.dumps(manifest, sort_keys=True, ensure_ascii=False, indent=2) + "\n").encode(),
-            private_root=self.root,
+            return self._adopted(candidate)
+        source = private_pdf_source(
+            title=candidate.title,
+            author=candidate.author,
+            edition_identity=candidate.edition_identity,
+            content_sha256=candidate.expected_sha256,
         )
-        return acquired, staged
+        manifest = {
+            "schema": ACQUISITION_SCHEMA,
+            "acquisition_method": LOCAL_ARTIFACT_ADOPTION,
+            "candidate_fingerprint": candidate.fingerprint,
+            "record_url": candidate.record_url,
+            "asset_url": None,
+            "asset_requested_url": None,
+            "http_status": None,
+            "fetched_at": None,
+            "metadata_sha256": None,
+            "adopted_at": datetime.now(UTC).isoformat(),
+            "observed_bytes": len(data),
+            "observed_sha256": candidate.expected_sha256,
+            "source": asdict(source),
+            "authorization_status": "unverified",
+            "edition_authenticated": False,
+            "warnings": [
+                "local artifact adoption: owner-supplied bytes, no network fetch performed",
+                "community-uploaded candidate; publisher authenticity and permissions unverified",
+            ],
+        }
+        _private_write(raw_path, data, private_root=self.root)
+        if not manifest_path.is_file():
+            try:
+                _private_write(
+                    manifest_path,
+                    (
+                        json.dumps(manifest, sort_keys=True, ensure_ascii=False, indent=2) + "\n"
+                    ).encode(),
+                    private_root=self.root,
+                )
+            except AcquisitionError:
+                # A concurrent identical adoption may have committed its own timestamp.
+                if not manifest_path.is_file():
+                    raise
+        return self._adopted(candidate)
 
     def _adopted(self, candidate: ReviewedCandidate) -> AcquiredBook:
         """Re-verify an adopted artifact and its manifest; never upgrade provenance."""
         manifest_path, raw_path = self._paths(candidate)
         try:
             saved: object = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if not isinstance(saved, dict):
+            if not isinstance(saved, dict) or saved.get("schema") != ACQUISITION_SCHEMA:
                 raise AcquisitionError("adopted artifact manifest schema mismatch")
-            return _verify_adoption_manifest(saved, candidate, raw_path)
+            if saved.get("acquisition_method") != LOCAL_ARTIFACT_ADOPTION:
+                raise AcquisitionError("candidate manifest is not a local artifact adoption")
+            if (
+                saved.get("candidate_fingerprint") != candidate.fingerprint
+                or saved.get("record_url") != candidate.record_url
+                or saved.get("observed_sha256") != candidate.expected_sha256
+                or saved.get("observed_bytes") != candidate.expected_bytes
+                or saved.get("http_status") is not None
+                or saved.get("asset_url") is not None
+                or saved.get("asset_requested_url") is not None
+                or saved.get("metadata_sha256") is not None
+                or saved.get("fetched_at") is not None
+                or saved.get("authorization_status") != "unverified"
+                or saved.get("edition_authenticated") is not False
+                or not isinstance(saved.get("adopted_at"), str)
+            ):
+                raise AcquisitionError("adopted artifact manifest provenance mismatch")
+            source = BookSource(**saved["source"])
+            if source != private_pdf_source(
+                title=candidate.title,
+                author=candidate.author,
+                edition_identity=candidate.edition_identity,
+                content_sha256=candidate.expected_sha256,
+            ):
+                raise AcquisitionError("adopted artifact source identity mismatch")
+            warnings = saved["warnings"]
+            if not isinstance(warnings, list) or any(not isinstance(x, str) for x in warnings):
+                raise AcquisitionError("adopted artifact warnings malformed")
+            data = _read_bounded_file(raw_path, candidate.expected_bytes + 1)
+            if len(data) != candidate.expected_bytes or (
+                hashlib.sha256(data).hexdigest() != candidate.expected_sha256
+            ):
+                raise AcquisitionError("adopted raw artifact changed; review required")
+            return AcquiredBook(
+                source,
+                candidate,
+                candidate.record_url,
+                None,
+                None,
+                None,
+                raw_path,
+                len(data),
+                candidate.expected_sha256,
+                None,
+                True,
+                tuple(warnings),
+                LOCAL_ARTIFACT_ADOPTION,
+            )
         except (KeyError, TypeError, ValueError) as exc:
             if isinstance(exc, AcquisitionError):
                 raise
