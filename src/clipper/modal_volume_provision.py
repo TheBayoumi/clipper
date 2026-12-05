@@ -54,9 +54,12 @@ def provision_volumes(
     missing: list[str] = []
     for name in wanted:
         try:
-            from_name(name, create_if_missing=False, environment_name=environment)
+            handle = from_name(name, create_if_missing=False, environment_name=environment)
+            # from_name is lazy; hydrate() is what asks the server. Without it a
+            # missing volume looks present and the create loop never runs.
+            handle.hydrate()
         except Exception as exc:
-            if type(exc).__name__ in {"NotFoundError", "AuthError"}:
+            if type(exc).__name__ == "NotFoundError":
                 missing.append(name)
                 continue
             raise
@@ -66,9 +69,13 @@ def provision_volumes(
     if not dry_run:
         for name in missing:
             # Only a name this run has just confirmed absent is created, and the
-            # create is idempotent on Modal's side, so a concurrent run cannot
-            # produce a duplicate or clobber data.
-            from_name(name, create_if_missing=True, environment_name=environment)
+            # create is idempotent, so a concurrent run cannot produce a
+            # duplicate or clobber data.
+            objects = getattr(modal.Volume, "objects", None)  # type: ignore[attr-defined]
+            if objects is not None and hasattr(objects, "create"):
+                objects.create(name, allow_existing=True, environment_name=environment)
+            else:  # pragma: no cover - older SDKs
+                from_name(name, create_if_missing=True, environment_name=environment).hydrate()
             created.append(name)
 
     return {"existing": tuple(existing), "missing": tuple(missing), "created": tuple(created)}

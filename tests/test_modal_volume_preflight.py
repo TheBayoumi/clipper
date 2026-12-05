@@ -26,9 +26,19 @@ def _entry(path: str, size: int = 1, kind=FILE):
 
 
 class _Volume:
-    def __init__(self, entries):
+    """A lazy handle: the constructor never asks the server, hydrate() does."""
+
+    def __init__(self, exists, entries):
+        self._exists = exists
         self._entries = entries
         self.reads = []
+        self.hydrated = 0
+
+    def hydrate(self):
+        self.hydrated += 1
+        if not self._exists:
+            raise NotFoundError("no such volume")
+        return self
 
     def iterdir(self, path, recursive=False):
         self.reads.append((path, recursive))
@@ -43,9 +53,7 @@ def _modal(existing, entries=None):
 
     def from_name(name, **kwargs):
         calls.append((name, kwargs))
-        if name not in existing:
-            raise NotFoundError(name)
-        return _Volume(list(entries))
+        return _Volume(name in existing, list(entries))
 
     return SimpleNamespace(Volume=SimpleNamespace(from_name=from_name)), calls
 

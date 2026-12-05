@@ -84,10 +84,16 @@ def check_volumes(
     for name in wanted:
         try:
             volume = from_name(name, create_if_missing=False, environment_name=environment)
-        except Exception as exc:  # NotFoundError, or a client error naming the volume
-            if type(exc).__name__ in {"NotFoundError", "AuthError"}:
+            # from_name is lazy: it builds a handle without asking the server.
+            # hydrate() is the call that actually resolves the name, so absence
+            # is only established here, never by the constructor.
+            volume.hydrate()
+        except Exception as exc:
+            if type(exc).__name__ == "NotFoundError":
                 missing.append(name)
                 continue
+            # An authentication or authorization failure is not evidence that the
+            # volume is absent, so it must not be reported as one.
             raise
         try:
             # A recursive read is one call and counts real files; a single-level

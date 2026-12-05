@@ -11,19 +11,37 @@ class NotFoundError(Exception):
     """Stand-in for modal.exception.NotFoundError, matched by class name."""
 
 
+class _Handle:
+    """Lazy handle: existence is only known once hydrate() asks the server."""
+
+    def __init__(self, state, name, create_if_missing):
+        self.state = state
+        self.name = name
+        self.create_if_missing = create_if_missing
+
+    def hydrate(self):
+        self.state["hydrations"].append((self.name, self.create_if_missing))
+        if self.name in self.state["volumes"]:
+            return self
+        if self.create_if_missing:
+            self.state["volumes"].add(self.name)
+            return self
+        raise NotFoundError(self.name)
+
+
 def _modal(existing):
-    state = {"volumes": set(existing), "calls": []}
+    state = {"volumes": set(existing), "calls": [], "hydrations": [], "created": []}
 
     def from_name(name, **kwargs):
         state["calls"].append((name, kwargs.get("create_if_missing")))
-        if name in state["volumes"]:
-            return SimpleNamespace(name=name)
-        if kwargs.get("create_if_missing"):
-            state["volumes"].add(name)
-            return SimpleNamespace(name=name)
-        raise NotFoundError(name)
+        return _Handle(state, name, kwargs.get("create_if_missing"))
 
-    return SimpleNamespace(Volume=SimpleNamespace(from_name=from_name)), state
+    def create(name, **kwargs):
+        state["created"].append((name, kwargs.get("allow_existing")))
+        state["volumes"].add(name)
+
+    volume_cls = SimpleNamespace(from_name=from_name, objects=SimpleNamespace(create=create))
+    return SimpleNamespace(Volume=volume_cls), state
 
 
 def test_creates_only_the_missing_volumes():
@@ -33,8 +51,9 @@ def test_creates_only_the_missing_volumes():
 
     assert result["existing"] == ("clipper-media-cache",)
     assert result["created"] == ("clipper-hf-cache",)
-    # the read came first, and creation was never requested for a present volume
-    assert state["calls"][:2] == [("clipper-media-cache", False), ("clipper-hf-cache", False)]
+    # the read came first and was hydrated, and nothing was created for a present volume
+    assert state["hydrations"][:2] == [("clipper-media-cache", False), ("clipper-hf-cache", False)]
+    assert [name for name, _ in state["created"]] == ["clipper-hf-cache"]
     assert ("clipper-media-cache", True) not in state["calls"]
 
 
@@ -57,6 +76,7 @@ def test_dry_run_creates_nothing():
     assert result["missing"] == ("clipper-hf-cache",)
     assert result["created"] == ()
     assert all(kwargs is False for _, kwargs in state["calls"])
+    assert state["created"] == []
 
 
 def test_worker_volume_names_covers_every_mount_site():
