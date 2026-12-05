@@ -74,7 +74,9 @@ def test_empty_data_volume_is_rejected_not_treated_as_a_cold_cache():
     modal, _ = _modal(existing={"clipper-trellis2-weights"}, entries=[])
 
     with pytest.raises(VolumePreflightError) as excinfo:
-        check_volumes(modal, ["clipper-trellis2-weights"], require_data=["clipper-trellis2-weights"])
+        check_volumes(
+            modal, ["clipper-trellis2-weights"], require_data=["clipper-trellis2-weights"]
+        )
 
     assert excinfo.value.missing == ()
     assert excinfo.value.empty == ("clipper-trellis2-weights",)

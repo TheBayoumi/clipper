@@ -2746,7 +2746,9 @@ def test_pinned_loader_enforces_profile_cuda_placement(
     monkeypatch.setattr(scripting, "_require_profile_transformers", lambda: None)
     monkeypatch.setattr(scripting, "_pinned_qwen_snapshot", lambda: tmp_path)
     monkeypatch.setattr(
-        scripting.importlib, "import_module", {"torch": torch, "transformers": transformers}.__getitem__
+        scripting.importlib,
+        "import_module",
+        {"torch": torch, "transformers": transformers}.__getitem__,
     )
     scripting._script_pipeline_cached.cache_clear()
     try:
@@ -2770,9 +2772,11 @@ def test_pinned_loader_enforces_profile_cuda_placement(
 def test_validator_rejection_digest_versions_new_material() -> None:
     error = ValueError("invalid quote")
     material = {"contract_version": 2, "error_type": "builtins.ValueError", "message": str(error)}
-    assert chapter._validator_rejection_digest(error) == hashlib.sha256(
-        json.dumps(material, sort_keys=True).encode("utf-8")
-    ).hexdigest()
-    assert chapter._validator_rejection_digest(error, legacy=True) == hashlib.sha256(
-        b"builtins.ValueError:invalid quote"
-    ).hexdigest()
+    assert (
+        chapter._validator_rejection_digest(error)
+        == hashlib.sha256(json.dumps(material, sort_keys=True).encode("utf-8")).hexdigest()
+    )
+    assert (
+        chapter._validator_rejection_digest(error, legacy=True)
+        == hashlib.sha256(b"builtins.ValueError:invalid quote").hexdigest()
+    )
