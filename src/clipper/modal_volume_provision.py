@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-from typing import Iterable, Sequence
+from collections.abc import Iterable, Sequence
 
 from .modal_volume_preflight import APP_VOLUMES
 
@@ -91,13 +91,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     result = provision_volumes(modal, environment=args.environment, dry_run=args.dry_run)
     print(
-        "existing=%d missing=%d created=%d"
-        % (len(result["existing"]), len(result["missing"]), len(result["created"]))
+        f"existing={len(result['existing'])} missing={len(result['missing'])} "
+        f"created={len(result['created'])}"
     )
     for name in result["existing"]:
-        print("  present %s" % name)
+        print(f"  present {name}")
     for name in result["missing"]:
-        print("  %s %s" % ("would create" if args.dry_run else "created", name))
+        print(f"  {'would create' if args.dry_run else 'created'} {name}")
     return 0
 
 

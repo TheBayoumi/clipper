@@ -58,7 +58,7 @@ def test_creates_only_the_missing_volumes():
 
 
 def test_second_run_creates_nothing():
-    modal, state = _modal(set())
+    modal, _ = _modal(set())
 
     first = provision_volumes(modal, ["clipper-hf-cache"])
     second = provision_volumes(modal, ["clipper-hf-cache"])
