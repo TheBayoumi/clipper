@@ -863,7 +863,7 @@ def test_real_pdf_with_a_disagreeing_pin_is_refused_before_adoption(tmp_path: Pa
 def test_real_pdf_over_the_page_budget_is_refused_before_adoption(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    raw = _paged_pdf(3)
+    raw = _paged_pdf(4)
     artifact = tmp_path / "real.pdf"
     artifact.write_bytes(raw)
     candidate = replace(
@@ -877,7 +877,8 @@ def test_real_pdf_over_the_page_budget_is_refused_before_adoption(
         layout=pdf.LayoutConfig(contents_start_page=1, contents_end_page=2),
         chapter_numbers=(1,),
     )
-    monkeypatch.setattr(pdf, "MAX_PAGES", 2)
+    # The pin is inside the budget; only the real page count exceeds it.
+    monkeypatch.setattr(pdf, "MAX_PAGES", 3)
     runner = BookOrchestrator(tmp_path / "private")
 
     with pytest.raises(chapter_request.PDFChapterRequestError, match="page budget"):
@@ -886,3 +887,25 @@ def test_real_pdf_over_the_page_budget_is_refused_before_adoption(
     candidates = runner.root / "book-candidates"
     assert not list(candidates.rglob("*.pdf"))
     assert not list((candidates / "manifests").rglob("*.json"))
+
+
+def test_plan_for_refuses_a_private_source_with_a_malformed_or_mismatched_hash(
+    tmp_path: Path,
+    staged: tuple[list[pdf.PageDict], chapter_request.PDFChapterRequest],
+) -> None:
+    pages, request = staged
+    _runner, _candidate, result = _ingest(tmp_path, pages, request)
+
+    malformed = replace(
+        result.book,
+        source=replace(result.book.source, content_sha256="not-a-digest"),
+    )
+    with pytest.raises(mining.BookMiningError, match="citation URI"):
+        whole_book.plan_for(malformed)
+
+    mismatched = replace(
+        result.book,
+        source=replace(result.book.source, content_sha256="b" * 64),
+    )
+    with pytest.raises(mining.BookMiningError, match="citation URI"):
+        whole_book.plan_for(mismatched)
