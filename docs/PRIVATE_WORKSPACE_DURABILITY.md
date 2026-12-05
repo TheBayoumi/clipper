@@ -34,3 +34,29 @@ The bootstrap venv has no torch or transformers, so three tests that need them f
 `test_oversized_full_prompt_is_rejected_before_book_model_loading`,
 `test_mocked_real_qwen_raw_receipt_uses_generated_token_ids_without_weights`). CI installs them
 and is the authority. Install the CPU torch wheel and transformers==4.57.3 to run them locally.
+
+## Inventories and reported numbers
+
+Any inventory, count, or list we report must come from a complete read that states its total
+and what the total covers. If a tool returns only a page or a truncated table, report
+“the first N of an unknown total.” A number with no denominator is not an inventory.
+
+## Known open limitation: a host that fabricates its own archive
+
+The supervisor verifies the integrity of the archive it receives and the per-chapter identities
+inside it. A compromised host can still withhold the real outputs and send a complete-looking,
+self-consistent archive that authorises deletion. This is an open hole. Closing it requires a
+terminal inventory the owner can trust independently of the host.
+
+Two related limitations, recorded rather than fixed:
+
+- The owner chapter history is not independent evidence yet. The run key is a hash of the
+  codespace `created_at`, so it identifies a codespace lifetime, not a unique execution
+  attempt, and the observations inside the history were supplied by the remote. Wiring the
+  history into the NOT_STARTED decision makes that claim checkable against what the owner has
+  already seen; it does not make the history authoritative about what the host actually did.
+- Recovery authorisation is decided by archive status, not by the run's own outcome. A failed
+  run whose archive happens to verify can still reach cleanup. The intended direction is that a
+  failed or partial run preserves the owner's work and is cleaned up by hand. Requiring a
+  successful original status in that path was attempted and reverted because it broke six
+  existing supervisor tests; it is open work, not a closed gap.
