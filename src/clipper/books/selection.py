@@ -20,6 +20,7 @@ RECENT_BOOK_WINDOW = 2
 RECENT_LESSON_WINDOW = 6
 SCRIPT_VERSION = "book-lesson-complete-sentences-v2"
 IDENTIFIER = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+CONTENT_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
 class BookSelectionError(ValueError):
@@ -75,7 +76,9 @@ def _angles(idea: dict[str, Any]) -> list[dict[str, str]]:
 
 def _hash_citation(value: object, *, source_kind: object, content_sha256: object) -> bool:
     """A private adopted source may cite its own hash, optionally with an evidence anchor."""
-    if source_kind != "private_user_supplied" or not isinstance(content_sha256, str):
+    if source_kind != "private_user_supplied":
+        return False
+    if not isinstance(content_sha256, str) or not CONTENT_SHA256.fullmatch(content_sha256):
         return False
     if not isinstance(value, str):
         return False

@@ -753,3 +753,19 @@ def test_catalog_refuses_a_hash_citation_for_a_different_content_hash() -> None:
 
     with pytest.raises(selection.BookSelectionError, match="must be HTTPS"):
         selection._validate_catalog(catalog)
+
+
+def test_catalog_refuses_a_malformed_digest_and_an_https_book_with_a_hash_lesson() -> None:
+    empty = _catalog_for("private_user_supplied", "")
+    with pytest.raises(selection.BookSelectionError):
+        selection._validate_catalog(empty)
+
+    catalog = _catalog_for("private_user_supplied", "a" * 64)
+    book = catalog["books"][0]
+    assert isinstance(book, dict)
+    book["source_url"] = "https://archive.org/details/synthetic-evidence"
+    lesson = book["lessons"][0]
+    assert isinstance(lesson, dict)
+    lesson["claim_source_url"] = f"urn:sha256:{'b' * 64}#pdf-chapter-0001-p0001"
+    with pytest.raises(selection.BookSelectionError, match="must be HTTPS"):
+        selection._validate_catalog(catalog)

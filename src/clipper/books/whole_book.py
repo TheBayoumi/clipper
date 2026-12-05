@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import asdict, dataclass
 from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -207,6 +208,8 @@ def _citation_uri(source: BookSource) -> bool:
     by a public source.
     """
     if source.source_kind == "private_user_supplied":
+        if not re.fullmatch(r"[0-9a-f]{64}", source.content_sha256):
+            return False
         return source.source_uri == f"urn:sha256:{source.content_sha256}"
     return selection._source_url(source.source_uri)
 
