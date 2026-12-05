@@ -282,6 +282,7 @@ class BookOrchestrator:
         """Preserve separate immutable raw, extracted and evidence dossier identities."""
         producer_fingerprint = faithful.ocr_contract(ocr, ocr_identity)
         extraction: PDFChapterExtraction | None = None
+        chapter_resolutions: Any = None
         acquired: acquisition.AcquiredBook
         if pdf_chapter is not None:
             if refresh:
@@ -300,6 +301,11 @@ class BookOrchestrator:
             # Reject a request that cannot apply to the resolved edition before any
             # adopted artifact or manifest is committed for it.
             pdf_chapter.validate_candidate(choice)
+            # One read of the reviewed sidecar serves both the stage identity and the
+            # extraction, so a change mid-stage can never be published under an old key.
+            chapter_resolutions = pdf_chapter.extraction(
+                artifact_path=pdf_chapter.artifact_path, candidate=choice
+            ).load_resolutions()
             acquired = acquisition.ArchiveAcquirer(
                 self.root / "book-candidates", transport
             ).adopt_local_pdf_artifact(choice, pdf_chapter.artifact_path)
@@ -364,9 +370,7 @@ class BookOrchestrator:
         }
         chapter_resolution_fingerprint: str | None = None
         if extraction is not None:
-            # One read of the reviewed resolutions binds the stage identity and the
-            # extraction check to the same fingerprint.
-            chapter_resolution_fingerprint = extraction.resolution_fingerprint
+            chapter_resolution_fingerprint = chapter_resolutions.fingerprint
             configuration["pdf_chapter"] = extraction.configuration_for(
                 chapter_resolution_fingerprint
             )
@@ -392,6 +396,7 @@ class BookOrchestrator:
                     ocr_identity=ocr_identity,
                     pdf_chapter=extraction,
                     pdf_chapter_resolution_fingerprint=chapter_resolution_fingerprint,
+                    pdf_chapter_resolutions=chapter_resolutions,
                 )
             )
 

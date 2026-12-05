@@ -38,6 +38,7 @@ from .contracts import (
 )
 
 if TYPE_CHECKING:
+    from . import pdf_chapters
     from .pdf_chapter_request import PDFChapterExtraction
 
 PARSER_VERSION = "clipper-book-ordered-extract-v3"
@@ -842,6 +843,7 @@ def _pdf_chapter_book(
     candidate: ReviewedCandidate,
     request: PDFChapterExtraction,
     expected_resolution_fingerprint: str | None = None,
+    resolutions: pdf_chapters.HyphenResolutions | None = None,
 ) -> BookText:
     """Segment a pinned private PDF into the book's own chapters, then convert it."""
     try:
@@ -864,9 +866,13 @@ def _pdf_chapter_book(
     if _read_bounded_file(request.artifact_path, len(raw) + 1) != raw:
         raise ExtractionError("chapter-level PDF artifact differs from the pinned raw bytes")
     expected_resolution = (
-        expected_resolution_fingerprint
-        if expected_resolution_fingerprint is not None
-        else request.resolution_fingerprint
+        resolutions.fingerprint
+        if resolutions is not None
+        else (
+            expected_resolution_fingerprint
+            if expected_resolution_fingerprint is not None
+            else request.resolution_fingerprint
+        )
     )
     acquired = pdf_acquisition.acquire_private_pdf(
         request.artifact_path,
@@ -874,6 +880,7 @@ def _pdf_chapter_book(
         config=request.layout,
         resolution_path=request.resolutions_path,
         chapter_numbers=request.chapter_numbers,
+        resolutions=resolutions,
     )
     if acquired.extraction.resolution_sha256 != expected_resolution:
         raise ExtractionError("chapter-level PDF hyphen resolutions changed during ingest")
@@ -904,6 +911,7 @@ def extract_candidate(
     ocr_identity: OCRIdentity | None = None,
     pdf_chapter: PDFChapterExtraction | None = None,
     pdf_chapter_resolution_fingerprint: str | None = None,
+    pdf_chapter_resolutions: pdf_chapters.HyphenResolutions | None = None,
 ) -> BookText:
     if overlay is not None:
         _check_evidence_size(overlay)
@@ -939,6 +947,7 @@ def extract_candidate(
             candidate,
             pdf_chapter,
             expected_resolution_fingerprint=pdf_chapter_resolution_fingerprint,
+            resolutions=pdf_chapter_resolutions,
         )
     if candidate.format == "epub" and raw[:4] == b"PK\x03\x04":
         sections, blocks, images, warnings, payloads = _epub(source, raw, candidate)

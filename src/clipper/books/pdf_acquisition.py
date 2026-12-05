@@ -441,19 +441,25 @@ def acquire_private_pdf(
     config: pdf_chapters.LayoutConfig,
     resolution_path: Path | None = None,
     chapter_numbers: Sequence[int] | None = None,
+    resolutions: pdf_chapters.HyphenResolutions | None = None,
 ) -> AcquiredPrivatePDF:
-    """Acquire a pinned PDF with complete verified structural evidence."""
+    """Acquire a pinned PDF with complete verified structural evidence.
+
+    Pass ``resolutions`` when the caller already loaded and fingerprinted them, so the
+    reviewed sidecar is read exactly once for the whole stage.
+    """
     raw = _read_verified_pdf(path, candidate)
     source_sha256 = hashlib.sha256(raw).hexdigest()
 
-    resolutions = (
-        pdf_chapters.load_hyphen_resolutions(
-            resolution_path,
-            source_sha256=source_sha256,
+    if resolutions is None:
+        resolutions = (
+            pdf_chapters.load_hyphen_resolutions(
+                resolution_path,
+                source_sha256=source_sha256,
+            )
+            if resolution_path is not None
+            else pdf_chapters.empty_hyphen_resolutions(source_sha256)
         )
-        if resolution_path is not None
-        else pdf_chapters.empty_hyphen_resolutions(source_sha256)
-    )
 
     pages, warned_pages = _page_dictionaries_with_diagnostics(
         raw,

@@ -23,6 +23,7 @@ from clipper.books import (
     pdf_acquisition,
     pdf_chapter_text,
     selected_scope,
+    whole_book,
 )
 from clipper.books import pdf_chapter_request as chapter_request
 from clipper.books import pdf_chapters as pdf
@@ -562,28 +563,108 @@ def test_reviewed_resolutions_are_bound_into_the_identity(
     assert result.book.parser_version == pdf_chapter_text.PARSER_VERSION
 
 
-def test_chapter_bundle_export_is_refused_without_a_citation_uri(
+def test_chapter_bundle_refs_resolve_against_a_real_ingest_run(
     tmp_path: Path,
     staged: tuple[list[pdf.PageDict], chapter_request.PDFChapterRequest],
 ) -> None:
-    """A chapter run ingests and resolves, but cannot yet become a selected bundle.
-
-    Adoption deliberately records ``urn:sha256:`` provenance and never claims a fetch,
-    while the selected-scope planner requires a pinned HTTPS citation URI. Which side
-    gives way is the owner's call, so this test records the refusal rather than a gap.
-    """
     pages, request = staged
     runner, candidate, result = _ingest(tmp_path, pages, request)
     section_id = result.book.sections[0].chapter_id
 
     assert result.book.source.source_uri == f"urn:sha256:{candidate.expected_sha256}"
+    exported, digest = selected_scope.export_chapter(
+        runner,
+        result.analysis_ref_path,
+        chapter_number=1,
+        chapter_section_ids=(section_id,),
+    )
+    bundle = json.loads(exported.read_text(encoding="utf-8"))
+
+    assert hashlib.sha256(exported.read_bytes()).hexdigest() == digest
+    assert bundle["parent_ref"]["ingest_stage_key"] == result.stage_key
+    assert bundle["parent_ref"]["raw_sha256"] == candidate.expected_sha256
+    assert bundle["parent_ref"]["acquisition_fingerprint"] == result.acquired.fingerprint
+    assert bundle["chapter_section_ids"] == [section_id]
+    assert bundle["reading_blocks"]
+    assert bundle["source_identity"]["parser_version"] == pdf_chapter_text.PARSER_VERSION
+
+
+def test_hash_citation_is_refused_for_a_public_source(
+    tmp_path: Path,
+    staged: tuple[list[pdf.PageDict], chapter_request.PDFChapterRequest],
+) -> None:
+    """The urn:sha256: citation is a private-adoption exception and cannot be borrowed."""
+    pages, request = staged
+    _runner, _candidate, result = _ingest(tmp_path, pages, request)
+    public = replace(result.book, source=replace(result.book.source, source_kind="public_domain"))
+
     with pytest.raises(mining.BookMiningError, match="citation URI"):
-        selected_scope.export_chapter(
-            runner,
-            result.analysis_ref_path,
-            chapter_number=1,
-            chapter_section_ids=(section_id,),
+        whole_book.plan_for(public)
+    with pytest.raises(mining.BookMiningError, match="citation URI"):
+        whole_book.plan_for(
+            replace(
+                result.book,
+                source=replace(result.book.source, source_kind="archive_candidate"),
+            )
         )
+
+
+def test_layout_outside_the_pinned_page_count_is_refused_before_adoption(
+    tmp_path: Path,
+    staged: tuple[list[pdf.PageDict], chapter_request.PDFChapterRequest],
+) -> None:
+    pages, request = staged
+    candidate = _candidate(pages)
+    beyond = replace(
+        request,
+        layout=replace(request.layout, contents_end_page=candidate.expected_pages + 5),
+    )
+    runner = BookOrchestrator(tmp_path / "private")
+
+    with pytest.raises(chapter_request.PDFChapterRequestError, match="does not fit"):
+        runner.ingest_candidate(candidate.title, registry=(candidate,), pdf_chapter=beyond)
+
+    candidates = runner.root / "book-candidates"
+    assert not list(candidates.rglob("*.pdf"))
+    assert not list((candidates / "manifests").rglob("*.json"))
+
+
+def test_reviewed_resolutions_are_read_exactly_once_per_ingest(
+    tmp_path: Path,
+    staged: tuple[list[pdf.PageDict], chapter_request.PDFChapterRequest],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pages, request = staged
+    candidate = _candidate(pages)
+    resolutions_path = tmp_path / "resolutions.json"
+    resolutions_path.write_text(
+        json.dumps(
+            {
+                "schema": pdf.RESOLUTION_SCHEMA,
+                "source_sha256": candidate.expected_sha256,
+                "prefixes": ["co"],
+                "resolutions": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    reads: list[Path] = []
+    real = pdf.load_hyphen_resolutions
+
+    def counting(path: Path, *, source_sha256: str) -> pdf.HyphenResolutions:
+        reads.append(path)
+        return real(path, source_sha256=source_sha256)
+
+    monkeypatch.setattr(pdf, "load_hyphen_resolutions", counting)
+    runner = BookOrchestrator(tmp_path / "private")
+    result = runner.ingest_candidate(
+        candidate.title,
+        registry=(candidate,),
+        pdf_chapter=replace(request, resolutions_path=resolutions_path),
+    )
+
+    assert not isinstance(result, SourceUnresolved)
+    assert reads == [resolutions_path]
 
 
 def test_request_is_validated_before_any_adoption_is_committed(

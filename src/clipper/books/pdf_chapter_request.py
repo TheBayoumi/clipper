@@ -50,6 +50,14 @@ class PDFChapterRequest:
         pages = candidate.expected_pages
         if not isinstance(pages, int) or isinstance(pages, bool) or pages < 1:
             raise PDFChapterRequestError("chapter-level extraction requires a pinned page count")
+        if pages > pdf_chapters.MAX_PAGES:
+            raise PDFChapterRequestError("chapter-level extraction exceeds the PDF page budget")
+        try:
+            self.layout.validate(pages)
+        except pdf_chapters.ExtractionError as exc:
+            raise PDFChapterRequestError(
+                f"chapter extraction layout does not fit the pinned edition: {exc}"
+            ) from exc
         return pages
 
     def extraction(
@@ -93,19 +101,21 @@ class PDFChapterExtraction:
     def parser_version(self) -> str:
         return pdf_chapter_text.PARSER_VERSION
 
-    @property
-    def resolution_fingerprint(self) -> str:
-        """The resolutions fingerprint this extraction must record, read now."""
+    def load_resolutions(self) -> pdf_chapters.HyphenResolutions:
+        """The reviewed resolutions, read once for both identity and extraction."""
         if self.resolutions_path is None:
-            return pdf_chapters.empty_hyphen_resolutions(
-                self.private_candidate.expected_sha256
-            ).fingerprint
+            return pdf_chapters.empty_hyphen_resolutions(self.private_candidate.expected_sha256)
         if self.resolutions_path.is_symlink() or not self.resolutions_path.is_file():
             raise PDFChapterRequestError("reviewed hyphen resolution evidence is missing")
         return pdf_chapters.load_hyphen_resolutions(
             self.resolutions_path,
             source_sha256=self.private_candidate.expected_sha256,
-        ).fingerprint
+        )
+
+    @property
+    def resolution_fingerprint(self) -> str:
+        """The resolutions fingerprint this extraction must record, read now."""
+        return self.load_resolutions().fingerprint
 
     @property
     def configuration(self) -> dict[str, object]:

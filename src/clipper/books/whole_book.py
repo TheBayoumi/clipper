@@ -198,6 +198,19 @@ class WorkPlan:
         )
 
 
+def _citation_uri(source: BookSource) -> bool:
+    """A private adopted source cites its own bytes; a public source needs pinned HTTPS.
+
+    Adoption never claims a fetch, so its citation is the content address
+    ``urn:sha256:<sha>``. That form is accepted only for the private kind, and only
+    when it matches the source's own content hash, so the exception cannot be borrowed
+    by a public source.
+    """
+    if source.source_kind == "private_user_supplied":
+        return source.source_uri == f"urn:sha256:{source.content_sha256}"
+    return selection._source_url(source.source_uri)
+
+
 def plan_for(
     book: BookText | SelectedSource, *, section_ids: tuple[str, ...] | None = None
 ) -> WorkPlan:
@@ -213,7 +226,7 @@ def plan_for(
         raise mining.BookMiningError("candidate analysis requires faithful ordered reading blocks")
     if book.source.authorization_status != "unverified":
         raise mining.BookMiningError("analysis cannot upgrade source authorization")
-    if not selection._source_url(book.source.source_uri):
+    if not _citation_uri(book.source):
         raise mining.BookMiningError("candidate analysis requires the pinned HTTPS citation URI")
     fields = {
         "source": "native_text",
