@@ -909,3 +909,58 @@ def test_plan_for_refuses_a_private_source_with_a_malformed_or_mismatched_hash(
     )
     with pytest.raises(mining.BookMiningError, match="citation URI"):
         whole_book.plan_for(mismatched)
+
+
+def test_chapter_outside_a_declared_chapter_count_is_refused_before_adoption(
+    tmp_path: Path,
+    staged: tuple[list[pdf.PageDict], chapter_request.PDFChapterRequest],
+) -> None:
+    pages, request = staged
+    candidate = _candidate(pages)
+    declared = replace(
+        request,
+        layout=replace(request.layout, expected_chapter_count=1),
+        chapter_numbers=(2,),
+    )
+    runner = BookOrchestrator(tmp_path / "private")
+
+    with pytest.raises(chapter_request.PDFChapterRequestError, match="declared chapter count"):
+        runner.ingest_candidate(candidate.title, registry=(candidate,), pdf_chapter=declared)
+
+    candidates = runner.root / "book-candidates"
+    assert not list(candidates.rglob("*.pdf"))
+    assert not list((candidates / "manifests").rglob("*.json"))
+
+
+def test_undeclared_chapter_count_leaves_it_to_extraction_and_rolls_back(
+    tmp_path: Path,
+    staged: tuple[list[pdf.PageDict], chapter_request.PDFChapterRequest],
+) -> None:
+    """With no declared count the guard cannot settle it, so extraction decides.
+
+    The request is refused only after adoption has run, which is the case the atomic
+    ingest exists for: nothing this run wrote may survive the failure.
+    """
+    pages, request = staged
+    candidate = _candidate(pages)
+    runner = BookOrchestrator(tmp_path / "private")
+    candidates_root = runner.root / "book-candidates"
+    undeclared = replace(
+        request,
+        layout=replace(request.layout, expected_chapter_count=None),
+        chapter_numbers=(99,),
+    )
+
+    with pytest.raises(pdf.ExtractionError, match="chapter selection"):
+        runner.ingest_candidate(candidate.title, registry=(candidate,), pdf_chapter=undeclared)
+
+    assert not list(candidates_root.rglob("*.pdf"))
+    assert not list((candidates_root / "manifests").rglob("*.json"))
+
+    good = runner.ingest_candidate(
+        candidate.title,
+        registry=(candidate,),
+        pdf_chapter=replace(request, chapter_numbers=(1,)),
+    )
+    assert not isinstance(good, SourceUnresolved)
+    assert [section.chapter_id for section in good.book.sections] == ["pdf-chapter-0001"]

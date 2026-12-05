@@ -61,6 +61,17 @@ class PDFChapterRequest:
                 raise PDFChapterRequestError(
                     "chapter-level extraction physical page count disagrees with the pin"
                 )
+        # A layout that declares no chapter count cannot settle this; extraction decides.
+        declared = self.layout.expected_chapter_count
+        if (
+            declared is not None
+            and declared > 0
+            and self.chapter_numbers is not None
+            and any(number < 1 or number > declared for number in self.chapter_numbers)
+        ):
+            raise PDFChapterRequestError(
+                "requested chapter is outside the edition's declared chapter count"
+            )
         try:
             self.layout.validate(pages)
         except pdf_chapters.ExtractionError as exc:
