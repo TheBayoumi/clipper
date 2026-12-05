@@ -508,7 +508,7 @@ recover_private() (
       if critical archive_verification python3 -c '
 import fcntl, hashlib, json, os, pathlib, re, sys, tarfile
 created_path, archive_path, report_path, safe_path = map(pathlib.Path, sys.argv[1:5])
-owner_directory = sys.argv[5]
+owner_directory = sys.argv[5] if len(sys.argv) > 5 else ""
 artifact_root = os.environ["PRIVATE_CHAPTER_ROOT"]
 dig = re.compile(r"[0-9a-f]{64}\Z")
 def digest(raw):
