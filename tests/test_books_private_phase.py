@@ -13,10 +13,10 @@ from clipper.books import private_phase as phase
 from clipper.stage_contracts import content_fingerprint
 
 
-def _brief():
+def _brief(profile: str | None = None):
     source = b"selected fixture"
     section = b"section fixture"
-    config = pipeline_plan.template(phase.sha(source), "brief")
+    config = pipeline_plan.template(phase.sha(source), "brief", profile=profile)
     manifest = {
         "schema": phase.MANIFEST_SCHEMA,
         "commit": "a" * 40,
@@ -43,6 +43,27 @@ def _brief():
         }
     )
     return manifest, packet
+
+
+@pytest.mark.parametrize(
+    ("accelerator", "approval", "accepted"),
+    [
+        ("L4", "EXPLICIT_PRIVATE_L4_PHASE", False),
+        ("none", "EXPLICIT_PRIVATE_CPU_PHASE", False),
+        ("L4:2", "EXPLICIT_PRIVATE_L4_PHASE", True),
+    ],
+)
+def test_fp8_preflight_requires_two_l4s(accelerator: str, approval: str, accepted: bool) -> None:
+    manifest, packet = _brief("qwen3.6-35b-a3b-fp8-constrained-audit")
+    manifest.update(accelerator=accelerator, resource_approval=approval)
+    if accepted:
+        run, _, _ = phase.preflight(manifest, packet)
+        assert run["accelerator"] == "L4:2"
+    else:
+        with pytest.raises(
+            phase.PrivatePhaseError, match="accelerator does not match model profile"
+        ):
+            phase.preflight(manifest, packet)
 
 
 def test_packet_roundtrip_and_durable_checkpoint(tmp_path: Path) -> None:

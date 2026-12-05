@@ -597,13 +597,31 @@ def _script_pipeline_cached(profile_fingerprint: str) -> tuple[Any, Any]:
     tokenizer = transformers.AutoTokenizer.from_pretrained(snapshot, local_files_only=True)
     _public_cpu_smoke_phase("tokenizer_initialization_complete")
     _public_cpu_smoke_phase("cpu_weight_loading_start")
-    loader = getattr(transformers, model_profile.active().model_class)
-    model = loader.from_pretrained(snapshot, local_files_only=True, dtype="auto").eval()
+    profile = model_profile.active()
+    loader = getattr(transformers, profile.model_class)
+    use_cuda = _qwen_device() == "cuda"
+    if use_cuda and not torch.cuda.is_available():
+        raise NicheVideoError("CUDA device requested but unavailable")
+    device_map = profile.load_device_map if use_cuda else ""
+    if device_map:
+        if torch.cuda.device_count() != profile.gpu_count:
+            raise NicheVideoError("CUDA device count does not match the pinned model profile")
+        model = loader.from_pretrained(
+            snapshot, local_files_only=True, dtype="auto", device_map=device_map
+        ).eval()
+        placement = getattr(model, "hf_device_map", {})
+        expected = {f"cuda:{index}" for index in range(profile.gpu_count)}
+        observed = {
+            f"cuda:{device}" if type(device) is int else str(device)
+            for device in placement.values()
+        }
+        if observed != expected:
+            raise NicheVideoError("CUDA placement does not match the pinned model profile")
+    else:
+        model = loader.from_pretrained(snapshot, local_files_only=True, dtype="auto").eval()
+        if use_cuda:
+            model = model.to("cuda")
     _public_cpu_smoke_phase("cpu_weight_loading_complete")
-    if _qwen_device() == "cuda":
-        if not torch.cuda.is_available():
-            raise NicheVideoError("CUDA device requested but unavailable")
-        model = model.to("cuda")
     return model, tokenizer
 
 

@@ -11,7 +11,7 @@ umask 077
 # keys or a usable retrieval path. Identity recheck precedes those preflights.
 PRIVATE_CHAPTER_SUPERVISOR_PRIVATE_KEY="${PRIVATE_CHAPTER_SUPERVISOR_PRIVATE_KEY:-}"
 PRIVATE_CHAPTER_SUPERVISOR_PUBLIC_KEY="${PRIVATE_CHAPTER_SUPERVISOR_PUBLIC_KEY:-}"
-PRIVATE_CHAPTER_ROOT="${PRIVATE_CHAPTER_ROOT:-}"
+export PRIVATE_CHAPTER_ROOT="${PRIVATE_CHAPTER_ROOT:-}"
 PRIVATE_CHAPTER_RECOVERY_DIR="${PRIVATE_CHAPTER_RECOVERY_DIR:-}"
 # Only an owner-supplied finite free-inclusion attestation, signed into EVERY
 # heartbeat, may select the extended lifecycle. No unsigned duration override.
@@ -69,7 +69,8 @@ saved=root/"owner-safe-phase.json"
 try:
     obj=json.loads(saved.read_text(encoding="utf-8"))
     if (obj.get("codespace_id")==int(os.environ["SUPERVISED_CODESPACE_ID"])
-        and obj.get("created_at")==os.environ["SUPERVISED_CREATED_AT"]):
+        and obj.get("created_at")==os.environ["SUPERVISED_CREATED_AT"]
+        and obj.get("artifact_root")==os.environ["PRIVATE_CHAPTER_ROOT"]):
         phase={k:v for k,v in obj["chapters"].items()
                if k in ("1","7") and isinstance(v,str)
                and re.fullmatch(r"[A-Z0-9_]{1,64}",v)}
@@ -331,7 +332,10 @@ except (ValueError,TypeError,KeyError,AttributeError,UnicodeDecodeError,OSError)
     sys.exit(22)
 ' "$session/rest-identity-response" >/dev/null 2>&1 || rc=$?
   if (( rc == 0 )); then
-    rm -f -- "$session/rest-failure-category"
+    if [[ -f "$session/rest-failure-category" ]]; then
+      bounded mv -f -- "$session/rest-failure-category" \
+        "$session/rest-failure-category.superseded" >/dev/null 2>&1 || true
+    fi
     return 0
   fi
   category=MALFORMED
@@ -492,7 +496,7 @@ recover_private() (
   local destination="${SNAPSHOT_STAGE_DIR:-$PRIVATE_CHAPTER_RECOVERY_DIR/$CODESPACE_NAME}"
   bounded mkdir -p -m 700 -- "$destination" || return 2
   bounded chmod 700 "$destination" || return 2
-  local transfer_stage
+  local transfer_stage rejection=""
   transfer_stage="$(mktemp -d "$destination/.recovery-stage.XXXXXXXX")" || return 2
   chmod 700 "$transfer_stage" || return 2
   # One scoped, allowlisted private output TAR includes final WAVs, text
@@ -502,11 +506,66 @@ recover_private() (
     >"$session/recovery-created.json" 2>/dev/null; then
     if identity_matches && stream_recovery_archive "$transfer_stage/chapter-recovery.tar" >/dev/null 2>&1 && identity_matches; then
       if critical archive_verification python3 -c '
-import hashlib, json, pathlib, re, sys, tarfile
-created_path, archive_path, report_path, safe_path = map(pathlib.Path, sys.argv[1:])
+import fcntl, hashlib, json, os, pathlib, re, sys, tarfile
+created_path, archive_path, report_path, safe_path = map(pathlib.Path, sys.argv[1:5])
+owner_directory = sys.argv[5]
+artifact_root = os.environ["PRIVATE_CHAPTER_ROOT"]
 dig = re.compile(r"[0-9a-f]{64}\Z")
 def digest(raw):
     return hashlib.sha256(raw).hexdigest()
+identity = {"codespace_id": int(os.environ["SUPERVISED_CODESPACE_ID"]),
+            "created_at": os.environ["SUPERVISED_CREATED_AT"],
+            "artifact_root": artifact_root}
+
+def unique_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate history key")
+        result[key] = value
+    return result
+
+def read_owner_history():
+    if not owner_directory:
+        return {}, "REJECTED_HISTORY_MISSING"
+    parent = pathlib.Path(owner_directory)
+    run_key = digest(identity["created_at"].encode())
+    codespace_id = identity["codespace_id"]
+    history = parent / f"owner-chapter-history-{codespace_id}-{run_key}.json"
+    try:
+        directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_SH)
+            with history.open("rb") as stream:
+                raw = stream.read(4097)
+        finally:
+            os.close(directory)
+    except FileNotFoundError:
+        return {}, "REJECTED_HISTORY_MISSING"
+    except OSError:
+        return {}, "REJECTED_HISTORY_UNREADABLE"
+    try:
+        if len(raw) > 4096:
+            raise ValueError("oversized history")
+        record = json.loads(raw, object_pairs_hook=unique_keys)
+        if (not isinstance(record, dict)
+            or set(record) != {*identity, "schema", "started_chapters"}
+            or record["schema"] != "clipper-owner-private-chapter-history-v1"
+            or type(record["codespace_id"]) is not int):
+            raise ValueError("invalid history schema")
+        started = record["started_chapters"]
+        if (not isinstance(started, dict)
+            or any(key not in {"1", "7"} or not isinstance(value, str)
+                   or not re.fullmatch(r"[A-Z0-9_]{1,64}", value)
+                   or value in {"NOT_STARTED", "UNOBSERVED", "UNKNOWN", "UNVERIFIED"}
+                   for key, value in started.items())):
+            raise ValueError("invalid start records")
+    except (ValueError, RecursionError):
+        return {}, "REJECTED_HISTORY_MALFORMED"
+    if any(record[key] != value for key, value in identity.items()):
+        return {}, "REJECTED_HISTORY_IDENTITY_MISMATCH"
+    return started, None
+
 created_raw = created_path.read_bytes()
 if len(created_raw) > 2048:
     sys.exit(2)
@@ -562,6 +621,7 @@ with tarfile.open(archive_path, mode="r:") as source:
         or digest(manifest_bytes) != created.get("manifest_sha256")
         or manifest.get("runtime_status_sha256") != digest(safe_bytes)
         or safe.get("schema") != "clipper-private-chapter-safe-recovery-v1"
+        or safe.get("artifact_root") != artifact_root
         or set(safe.get("chapters", {})) != {"1", "7"}
         or safe.get("publish_eligible") is not False
         or safe.get("files_retrieved") is not False):
@@ -576,9 +636,13 @@ with tarfile.open(archive_path, mode="r:") as source:
         if (not isinstance(chapter_manifest, dict)
             or chapter_manifest.get("chapter") not in (1, 7)
             or chapter_manifest["chapter"] in by_chapter
-            or chapter_manifest.get("inventory_status") not in {"VERIFIED", "INCOMPLETE", "NOT_STARTED"}
             or not isinstance(chapter_manifest.get("files"), list)
             or len(chapter_manifest["files"]) > 256):
+            sys.exit(2)
+        inventory_status = chapter_manifest.get("inventory_status")
+        if inventory_status == "UNATTESTED":
+            sys.exit(3)
+        if inventory_status not in ("VERIFIED", "INCOMPLETE", "NOT_STARTED"):
             sys.exit(2)
         by_chapter[chapter_manifest["chapter"]] = chapter_manifest
         if chapter_manifest["inventory_status"] != "VERIFIED" and chapter_manifest["files"]:
@@ -631,6 +695,8 @@ with tarfile.open(archive_path, mode="r:") as source:
             if any(scoped[field] != canonical[field] for field in ("kind","sha256","bytes")):
                 sys.exit(2)
         safe_row = safe["chapters"][str(number)]
+        if safe_row.get("retrieval_status") == "INVENTORY_UNATTESTED_NOT_RETRIEVED":
+            sys.exit(3)
         expected_retrieval = (
             "INVENTORY_VERIFIED_NOT_RETRIEVED"
             if chapter_manifest["inventory_status"] == "VERIFIED"
@@ -640,7 +706,7 @@ with tarfile.open(archive_path, mode="r:") as source:
         )
         if safe_row.get("retrieval_status") != expected_retrieval:
             sys.exit(2)
-    if set(safe) != {"schema","status","chapters","files_retrieved","publish_eligible"}:
+    if set(safe) != {"schema","status","artifact_root","chapters","files_retrieved","publish_eligible"}:
         sys.exit(2)
     allowed = {"recovery_state","last_subphase","runtime_journal_status",
                "retrieval_status","last_verified_artifact_identities",
@@ -670,12 +736,33 @@ with tarfile.open(archive_path, mode="r:") as source:
         "final_result_identity":None,
     }
     chapter_results = {}
+    not_started_claims = {}
+    if any(row["inventory_status"] == "NOT_STARTED" for row in by_chapter.values()):
+        started, history_rejection = read_owner_history()
     for number, manifest_row in by_chapter.items():
         label = str(number)
         state = safe["chapters"][label]["recovery_state"]
         contents = manifest_row["files"]
         if manifest_row["inventory_status"] == "NOT_STARTED":
-            chapter_results[label] = "NOT_STARTED"
+            safe_row = safe["chapters"][label]
+            never_started = (
+                state == "NEVER_STARTED"
+                and safe_row.get("last_subphase") == "NOT_STARTED"
+                and safe_row.get("runtime_journal_status") == "NOT_STARTED"
+                and not safe_row["last_verified_artifact_identities"]
+            )
+            if not never_started:
+                reason = "REJECTED_SAFE_STATUS"
+            elif history_rejection:
+                reason = history_rejection
+            elif label in started:
+                reason = "REJECTED_OWNER_RECORDED_START"
+            else:
+                reason = "CORROBORATED_BY_OWNER_HISTORY"
+            not_started_claims[label] = reason
+            chapter_results[label] = (
+                "NOT_STARTED" if reason == "CORROBORATED_BY_OWNER_HISTORY" else "INCOMPLETE"
+            )
             continue
         if manifest_row["inventory_status"] != "VERIFIED":
             chapter_results[label] = "INCOMPLETE"
@@ -1098,20 +1185,29 @@ with tarfile.open(archive_path, mode="r:") as source:
                 chapter_results[label] = "INCOMPLETE"
                 continue
         chapter_results[label] = "READY_OUTPUTS_VERIFIED"
-    complete = all(value == "READY_OUTPUTS_VERIFIED" for value in chapter_results.values())
+    uncovered = sorted(
+        label for label, result in chapter_results.items()
+        if result not in {"READY_OUTPUTS_VERIFIED", "NOT_STARTED"}
+    )
+    complete = not uncovered
     summary = {
         "schema": "clipper-private-owner-recovery-verification-v1",
         "archive_integrity_status": "VERIFIED",
         "retrieval_status": "VERIFIED_PRIVATE_ARCHIVE" if complete else "VERIFIED_PRIVATE_ARCHIVE_PARTIAL",
+        **identity,
         "chapters": chapter_results,
+        "not_started_claims": not_started_claims,
+        "uncovered_chapters": uncovered,
+        "attestation_status": "OUTPUTS_ATTESTED" if complete else "CHAPTER_COVERAGE_INCOMPLETE",
         "recovered_file_count": len(rows),
-        "output_scope": "COMPLETE" if complete else "PARTIAL" if rows else "NONE",
+        "output_scope": ("COMPLETE" if complete else "PARTIAL") if rows else "NONE",
         "host_cleanup_status": "NOT_YET_REST_VERIFIED",
     }
     report_path.write_text(json.dumps(summary, sort_keys=True) + "\n", encoding="utf-8")
     safe_path.write_bytes(safe_bytes)
 ' "$session/recovery-created.json" "$transfer_stage/chapter-recovery.tar" \
-  "$transfer_stage/retrieval-verification.json" "$transfer_stage/safe-recovery-status.json"; then
+  "$transfer_stage/retrieval-verification.json" "$transfer_stage/safe-recovery-status.json" \
+  "$journal_dir"; then
         if identity_matches && bounded chmod 600 "$transfer_stage/chapter-recovery.tar" \
           "$transfer_stage/retrieval-verification.json" \
           "$transfer_stage/safe-recovery-status.json"; then
@@ -1125,7 +1221,7 @@ with tarfile.open(archive_path, mode="r:") as source:
               return 0
             fi
           elif critical archive_verification python3 -c '
-import json, os, pathlib, sys, uuid
+import json, os, pathlib, stat, sys, uuid
 root, stage = map(pathlib.Path, sys.argv[1:])
 names = ("chapter-recovery.tar", "retrieval-verification.json", "safe-recovery-status.json")
 link = root / "recovery-current"
@@ -1137,6 +1233,12 @@ def pointer(folder):
     tmp = root / (".recovery-pointer-" + uuid.uuid4().hex)
     os.symlink(folder, tmp)
     os.replace(tmp, link)
+def sync_path(path, flags):
+    fd = os.open(path, os.O_RDONLY | flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 # A previously verified direct-file trio is migrated to a hard-linked,
 # identical baseline before any reader-facing path changes. Interruptions
 # before the final pointer switch still resolve to the old coherent trio.
@@ -1192,32 +1294,49 @@ if link.is_symlink():
         or any(importance.get(new_chapters.get(ch), 0) < importance.get(status, 0)
                for ch, status in old_chapters.items())):
         sys.exit(2)
+report = json.loads((stage / names[1]).read_bytes())
 # Stage becomes a complete immutable bundle with one atomic directory rename.
 bundle = ".recovery-bundle-" + uuid.uuid4().hex
 os.replace(stage, root / bundle)
-# This is the sole commit point for the three verified artifacts.
+for item in (root / bundle).iterdir():
+    if stat.S_ISREG(item.lstat().st_mode):
+        sync_path(item, os.O_NOFOLLOW)
+sync_path(root / bundle, os.O_DIRECTORY)
+# The pointer swap is the sole commit point for the three verified artifacts.
 # Reader contract: resolve recovery-current ONCE, then open all three files
 # under that pinned immutable bundle directory. Separate alias opens can
 # straddle pointer generations and do NOT guarantee a coherent read.
 pointer(bundle)
-' "$destination" "$transfer_stage" >/dev/null 2>&1; then
+# A visible pointer is not a durable attestation until its parent is synced.
+sync_path(root, os.O_DIRECTORY)
+print(report["attestation_status"])
+' "$destination" "$transfer_stage" 2>/dev/null; then
             return 0
           fi
         fi
+      elif [[ $? == 3 ]]; then
+        rejection="UNATTESTED_INVENTORY_REJECTED"
       fi
     fi
   fi
   # Incomplete is distinct from REST cleanup; never report files recovered.
-  bounded rm -rf -- "$transfer_stage" || true
+  # A failed transfer can leave the only local copy of received evidence.
+  # Remove only an empty stage, even if a delayed receiver is still exiting.
+  if [[ -d "$transfer_stage" ]] && ! bounded rmdir -- "$transfer_stage" 2>/dev/null; then
+    echo "EXTERNAL_SUPERVISOR_TRANSFER_STAGE_PRESERVED=$transfer_stage" >&2
+  fi
   # An unsuccessful new transfer cannot overwrite an earlier verified report.
   if [[ ! -e "$destination/retrieval-verification.json" ]]; then
   bounded python3 -c '
 import json, sys
 with open(sys.argv[1], "w", encoding="utf-8") as f:
-    json.dump({"schema":"clipper-private-owner-recovery-verification-v1",
-               "retrieval_status":"INCOMPLETE",
-               "host_cleanup_status":"NOT_YET_REST_VERIFIED"}, f)
-' "$destination/retrieval-verification.json" || true
+    report = {"schema":"clipper-private-owner-recovery-verification-v1",
+              "retrieval_status":"INCOMPLETE",
+              "host_cleanup_status":"NOT_YET_REST_VERIFIED"}
+    if sys.argv[2]:
+        report["attestation_status"] = sys.argv[2]
+    json.dump(report, f)
+' "$destination/retrieval-verification.json" "$rejection" || true
   fi
   # A new INCOMPLETE report must not suppress the independent phase-only
   # fallback. Never modify the status of an existing verified archive/bundle.
@@ -1229,13 +1348,14 @@ with open(sys.argv[1], "w", encoding="utf-8") as f:
       "cd /workspaces/clipper && if [ -x .venv/bin/python ]; then .venv/bin/python -m clipper.books.chapter_host status --artifact-root '$PRIVATE_CHAPTER_ROOT'; else PYTHONPATH=/workspaces/clipper/src python -m clipper.books.chapter_host status --artifact-root '$PRIVATE_CHAPTER_ROOT'; fi" \
       >"$session/safe-status.json" 2>/dev/null || true
     bounded python3 -c '
-import json, pathlib, sys
+import json, os, pathlib, sys
 p=pathlib.Path(sys.argv[1])
 raw=p.read_bytes()
 if len(raw) > 16384: sys.exit(2)
 x=json.loads(raw)
 if x.get("schema") != "clipper-private-chapter-safe-recovery-v1" or set(x.get("chapters",{})) != {"1","7"}: sys.exit(2)
-if set(x) != {"schema","status","chapters","files_retrieved","publish_eligible"}:
+if (set(x) != {"schema","status","artifact_root","chapters","files_retrieved","publish_eligible"}
+    or x["artifact_root"] != os.environ["PRIVATE_CHAPTER_ROOT"]):
     sys.exit(2)
 allowed={"recovery_state","last_subphase","runtime_journal_status",
          "retrieval_status","last_verified_artifact_identities",
@@ -1251,6 +1371,10 @@ for chapter in x["chapters"].values():
 pathlib.Path(sys.argv[2]).write_bytes(raw)
 ' "$session/safe-status.json" "$destination/safe-recovery-status.json" || true
   fi
+  if [[ -n "$rejection" && -z "${SNAPSHOT_STAGE_DIR:-}" ]]; then
+    printf "%s\n" "$rejection"
+    return 0
+  fi
   return 2
 )
 
@@ -1265,13 +1389,14 @@ poll_safe_phase() (
     >"$phase_file" 2>/dev/null || return 2
   identity_matches || return 2
   bounded python3 -c '
-import json, os, pathlib, re, sys
+import fcntl, hashlib, json, os, pathlib, re, sys, tempfile
 source,target=sys.argv[1:]
 raw=pathlib.Path(source).read_bytes()
 if len(raw)>16384: sys.exit(2)
 x=json.loads(raw)
 if (not isinstance(x,dict) or x.get("schema")!="clipper-private-chapter-safe-recovery-v1"
-    or set(x)!={"schema","status","chapters","files_retrieved","publish_eligible"}
+    or set(x)!={"schema","status","artifact_root","chapters","files_retrieved","publish_eligible"}
+    or x["artifact_root"] != os.environ["PRIVATE_CHAPTER_ROOT"]
     or x["files_retrieved"] is not False or x["publish_eligible"] is not False
     or not isinstance(x["chapters"],dict) or set(x["chapters"])!={"1","7"}):
     sys.exit(2)
@@ -1284,17 +1409,67 @@ for number,chapter in x["chapters"].items():
         or state not in ("NEVER_STARTED","IN_FLIGHT","INTERRUPTED",
                          "AWAITING_REVIEW","READY","INCOMPLETE")):
         sys.exit(2)
-    phase[number]=value
-record={"schema":"clipper-owner-private-safe-phase-v1",
-        "codespace_id":int(os.environ["SUPERVISED_CODESPACE_ID"]),
-        "created_at":os.environ["SUPERVISED_CREATED_AT"],
-        "chapters":phase,
-        "status_source":"HOST_STATUS_READ_ONLY_NOT_RETRIEVAL"}
+    journal_status=chapter.get("runtime_journal_status")
+    identities=chapter.get("last_verified_artifact_identities")
+    if state == "NEVER_STARTED":
+        if (value != "NOT_STARTED" or journal_status != "NOT_STARTED"
+            or chapter.get("retrieval_status") != "NOT_ATTEMPTED" or identities != {}):
+            sys.exit(2)
+    elif state != "INCOMPLETE":
+        if value == "NOT_STARTED":
+            value=journal_status
+        if (not isinstance(value,str) or not re.fullmatch(r"[A-Z0-9_]{1,64}",value)
+            or value in {"NOT_STARTED","UNOBSERVED","UNKNOWN","UNVERIFIED"}):
+            sys.exit(2)
+        phase[number]=value
+
+identity={"codespace_id":int(os.environ["SUPERVISED_CODESPACE_ID"]),
+          "created_at":os.environ["SUPERVISED_CREATED_AT"],
+          "artifact_root":x["artifact_root"]}
+run_key=hashlib.sha256(identity["created_at"].encode()).hexdigest()
 dest=pathlib.Path(target)
-tmp=dest.with_name("."+dest.name+".tmp")
-tmp.write_text(json.dumps(record,sort_keys=True)+"\n",encoding="utf-8")
-os.chmod(tmp,0o600)
-os.replace(tmp,dest)
+codespace_id=identity["codespace_id"]
+history=dest.with_name(f"owner-chapter-history-{codespace_id}-{run_key}.json")
+schema="clipper-owner-private-chapter-history-v1"
+
+def persist(path, record):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                     delete=False) as stream:
+        pending=pathlib.Path(stream.name)
+        try:
+            stream.write(json.dumps(record,sort_keys=True)+"\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(pending,path)
+            os.fsync(directory)
+        finally:
+            pending.unlink(missing_ok=True)
+
+# Serialize updates to the owner journal across supervisor processes.
+directory=os.open(dest.parent,os.O_RDONLY | os.O_DIRECTORY)
+fcntl.flock(directory,fcntl.LOCK_EX)
+try:
+    with history.open("rb") as stream:
+        raw=stream.read(4097)
+except FileNotFoundError:
+    started={}
+else:
+    if len(raw)>4096: sys.exit(2)
+    previous=json.loads(raw)
+    started=previous["started_chapters"]
+    if (previous["schema"]!=schema
+        or any(previous.get(key)!=value for key,value in identity.items())
+        or not isinstance(started,dict)
+        or any(key not in {"1","7"} or not isinstance(value,str)
+               or not re.fullmatch(r"[A-Z0-9_]{1,64}",value)
+               or value in {"NOT_STARTED","UNOBSERVED","UNKNOWN","UNVERIFIED"}
+               for key,value in started.items())):
+        sys.exit(2)
+started.update(phase)
+persist(history,{"schema":schema,**identity,"started_chapters":started})
+persist(dest,{"schema":"clipper-owner-private-safe-phase-v1",**identity,
+              "chapters":{number:started.get(number,"UNOBSERVED") for number in ("1","7")},
+              "status_source":"HOST_STATUS_READ_ONLY_NOT_RETRIEVAL"})
 ' "$phase_file" "$journal_dir/owner-safe-phase.json" || return 2
 )
 
@@ -1308,11 +1483,12 @@ checkpoint_private() (
   local stage now final pointer report hash
   stage="$(mktemp -d "$journal_dir/.snapshot-stage.XXXXXX")" || return 2
   chmod 700 "$stage" || return 2
+  # An empty-only removal cannot consume a transfer stage left by recovery.
   if ! SNAPSHOT_STAGE_DIR="$stage" recover_private >/dev/null 2>&1; then
-    rm -rf -- "$stage"
+    rmdir -- "$stage" 2>/dev/null || true
     return 2
   fi
-  identity_matches || { rm -rf -- "$stage"; return 2; }
+  identity_matches || { rmdir -- "$stage" 2>/dev/null || true; return 2; }
   # Do not assign a VERIFIED directory name to a valid empty/status-only TAR.
   # Reject before rename; a prior pointer and its archive remain unchanged.
   if ! critical archive_verification python3 -c '
@@ -1335,13 +1511,13 @@ if (data.get("schema")!="clipper-private-owner-recovery-verification-v1"
     }):
     sys.exit(2)
 ' "$stage" >/dev/null 2>&1; then
-    rm -rf -- "$stage"
+    rmdir -- "$stage" 2>/dev/null || true
     return 2
   fi
   now="$(date -u +%s)"
   final="$journal_dir/verified-snapshot-$now"
   if [[ -e "$final" ]] || ! mv -T -- "$stage" "$final"; then
-    rm -rf -- "$stage"
+    rmdir -- "$stage" 2>/dev/null || true
     return 2
   fi
   # The only published pointer is owner-private, atomic and refers to a
@@ -1450,6 +1626,58 @@ cleanup_identity_failure() {
   fi
 }
 
+# A branch that leaves the host alive must leave a durable record of why, and
+# must never delete the only copy of the scratch evidence. $session is a
+# mktemp directory; the durable owner record lives under
+# $PRIVATE_CHAPTER_RECOVERY_DIR/$CODESPACE_NAME. When that path is unusable,
+# $session is the only record, so it is kept and its path is reported.
+preserve_session_record() {
+  local code="$1"
+  if (( owner_recovery_safe == 1 )) && [[ -n "$journal_dir" && -d "$journal_dir" ]]; then
+    bounded python3 -c '
+import hashlib,json,os,pathlib,shutil,sys,tempfile
+journal, code, scratch = pathlib.Path(sys.argv[1]), sys.argv[2], pathlib.Path(sys.argv[3])
+codespace_id = int(os.environ["SUPERVISED_CODESPACE_ID"])
+created_at = os.environ["SUPERVISED_CREATED_AT"]
+identity = hashlib.sha256(created_at.encode("utf-8")).hexdigest()
+folder = pathlib.Path(tempfile.mkdtemp(prefix=f"preserved-{codespace_id}-{identity}-", dir=journal))
+data = {"schema":"clipper-private-owner-host-preserved-v1",
+        "reason_code":code,
+        "host_preserved":True,
+        "host_deletion_verified":False,
+        "codespace_id":codespace_id,
+        "codespace_name":os.environ["CODESPACE_NAME"],
+        "created_at":created_at,
+        "scratch_session":str(scratch)}
+record = folder / "host-preserved.json"
+record.write_text(json.dumps(data,sort_keys=True)+"\n", encoding="utf-8")
+record.chmod(0o600)
+for name in ("rest-failure-category", "rest-identity-response"):
+    source = scratch / name
+    if source.is_file():
+        target = folder / name
+        shutil.copyfile(source, target)
+        target.chmod(0o600)
+try:
+    with (journal / "owner-safe-phase.json").open("rb") as source:
+        raw = source.read(4097)
+    if len(raw) <= 4096:
+        phase = json.loads(raw)
+        if (isinstance(phase, dict)
+            and phase.get("schema") == "clipper-owner-private-safe-phase-v1"
+            and phase.get("codespace_id") == codespace_id
+            and phase.get("created_at") == created_at):
+            target = folder / "owner-safe-phase.json"
+            target.write_bytes(raw)
+            target.chmod(0o600)
+except (OSError, ValueError):
+    pass
+' "$journal_dir" "$code" "$session" >/dev/null 2>&1 || true
+  fi
+  echo "EXTERNAL_SUPERVISOR_SCRATCH_SESSION_PRESERVED" >&2
+  echo "PRESERVED_SESSION_DIR=$session" >&2
+}
+
 terminate_host() {
   original_status=$?
   trap - EXIT
@@ -1457,7 +1685,7 @@ terminate_host() {
   # identity-checked DELETE. GNU timeout still bounds hung child processes.
   trap '' INT TERM HUP
   set +e
-  # At the hard cutoff, exact-identity DELETE outranks local journaling.
+  # Leave the final seconds for identity and recovery-evidence checks.
   if (( verified_identity == 1 && deadline_epoch - $(date -u +%s) > 25 )); then
     write_owner_exit_reason "$original_status"
   fi
@@ -1467,24 +1695,19 @@ terminate_host() {
   optional_epoch=0
   heartbeat_expiry_epoch=0
   if [[ "$verified_identity" != 1 ]]; then
-    rm -rf -- "$session"
+    preserve_session_record "IDENTITY_UNVERIFIED"
     echo "EXTERNAL_SUPERVISOR_IDENTITY_UNVERIFIED_OWNER_MUST_CHECK_HOST" >&2
     exit 2
   fi
   stop_verified=0
   deletion_verified=0
   delete_dispatched=0
-  # Recovery is never allowed to consume the final DELETE reserve.
-  if (( recovery_allowed == 1 && cleanup_only == 0 &&
-        deadline_epoch - $(date -u +%s) > 45 )); then
-    recover_private >/dev/null 2>&1 || true
-  fi
-  # Near the original hard deadline, DELETE is the FIRST destructive request.
-  # It takes priority over graceful STOP, polling, recovery, and local reports.
-  # Use short probes to reserve time for the exact-identity-checked DELETE.
+  recovery_attestation=""
+  # Near the original hard deadline, skip STOP and leave time for the
+  # identity and evidence checks that authorize any DELETE.
   remaining="$(( deadline_epoch - $(date -u +%s) ))"
   if (( remaining <= 0 )); then
-    rm -rf -- "$session"
+    preserve_session_record "DEADLINE_EXPIRED_PRE_CHECK"
     echo "EXTERNAL_SUPERVISOR_TOTAL_DEADLINE_EXPIRED_MANUAL_REST_CHECK_REQUIRED" >&2
     exit 2
   fi
@@ -1492,7 +1715,7 @@ terminate_host() {
     OP_LIMIT=2
     if ! identity_matches; then
       cleanup_identity_failure "EXTERNAL_SUPERVISOR_REJECTED_HOST_IDENTITY_NO_DESTRUCTIVE_CALL"
-      rm -rf -- "$session"
+      preserve_session_record "IDENTITY_MISMATCH_NO_DESTRUCTIVE_CALL"
       exit 2
     fi
     # Only attempt STOP while enough time remains to probe and DELETE later.
@@ -1516,12 +1739,35 @@ terminate_host() {
   OP_LIMIT=1
   if ! identity_matches; then
     cleanup_identity_failure "EXTERNAL_SUPERVISOR_REJECTED_HOST_IDENTITY_NO_DELETE"
-    rm -rf -- "$session"
+    preserve_session_record "IDENTITY_MISMATCH_NO_DELETE"
     exit 2
   fi
   if (( deadline_epoch - $(date -u +%s) <= 0 )); then
-    rm -rf -- "$session"
+    preserve_session_record "DEADLINE_EXPIRED_AT_DELETE"
     echo "EXTERNAL_SUPERVISOR_TOTAL_DEADLINE_EXPIRED_MANUAL_REST_CHECK_REQUIRED" >&2
+    exit 2
+  fi
+  # Never destroy the last copy of a chapter. Attempt recovery once, only
+  # after STOP is verified and with >45s plus the 16s recovery budget left.
+  if (( stop_verified == 1 && recovery_allowed == 1 && cleanup_only == 0 &&
+        deadline_epoch - $(date -u +%s) > 45 + 16 )); then
+    recovery_attestation="$(recover_private 2>/dev/null)" || recovery_attestation=""
+  fi
+  # OUTPUTS_ATTESTED proves the received archive is internally consistent with
+  # the chapter identities it carries. It does not prove provenance: a host
+  # that authored both the archive and its expected hashes can satisfy it.
+  if [[ "$recovery_attestation" != OUTPUTS_ATTESTED ]]; then
+    case "$recovery_attestation" in
+      UNATTESTED_INVENTORY_REJECTED|CHAPTER_COVERAGE_INCOMPLETE)
+        echo "EXTERNAL_SUPERVISOR_RECOVERY_ATTESTATION=$recovery_attestation" >&2 ;;
+    esac
+    preserve_session_record "RECOVERY_UNAVAILABLE_HOST_PRESERVED"
+    echo "EXTERNAL_SUPERVISOR_HOST_PRESERVED_RECOVERY_UNAVAILABLE" >&2
+    exit 2
+  fi
+  if ! identity_matches; then
+    cleanup_identity_failure "EXTERNAL_SUPERVISOR_REJECTED_HOST_IDENTITY_NO_DELETE"
+    preserve_session_record "IDENTITY_MISMATCH_NO_DELETE"
     exit 2
   fi
   # Even a hung STOP cannot consume the last DELETE slot: near expiry STOP
@@ -1542,7 +1788,11 @@ terminate_host() {
     done
   fi
   write_owner_cleanup_status
-  rm -rf -- "$session"
+  if (( deletion_verified == 1 )); then
+    rm -rf -- "$session"
+  else
+    preserve_session_record "DELETION_NOT_VERIFIED"
+  fi
   if (( deletion_verified == 1 )); then
     cleanup_verified=1
     if (( stop_verified == 1 )); then
@@ -1567,14 +1817,18 @@ trap 'signal_exit HUP 129' HUP
 trap terminate_host EXIT
 
 # This is a retrieval capability check only. An invalid owner path must
-# NEVER veto independent REST STOP/DELETE after the numeric host ID matches.
+# NEVER veto an independent, identity-checked REST STOP.
 if [[ "$PRIVATE_CHAPTER_RECOVERY_DIR" == /* &&
       ! -L "$PRIVATE_CHAPTER_RECOVERY_DIR" ]] &&
    bounded python3 -c '
 import pathlib, sys
 target = pathlib.Path(sys.argv[1]).resolve()
-if any((part / ".git").exists() for part in (target, *target.parents)):
-    sys.exit(2)
+for part in (target, *target.parents):
+    marker = part / ".git"
+    # Linked worktrees use a file. A bare, empty marker directory has
+    # no Git metadata, but any nonempty marker directory is unsafe.
+    if marker.is_symlink() or marker.is_file() or (marker.is_dir() and any(marker.iterdir())):
+        sys.exit(2)
 ' "$PRIVATE_CHAPTER_RECOVERY_DIR"; then
   owner_recovery_safe=1
 fi
@@ -1651,8 +1905,10 @@ x=json.load(sys.stdin)
 path=pathlib.Path(os.environ["PRIVATE_CHAPTER_FREE_GRANT_FILE"])
 if not path.is_absolute() or path.is_symlink() or not path.is_file():
     sys.exit(2)
-if any((part/".git").exists() for part in (path.parent,*path.parents)):
-    sys.exit(2)
+for part in path.parents:
+    marker = part / ".git"
+    if marker.is_symlink() or marker.is_file() or (marker.is_dir() and any(marker.iterdir())):
+        sys.exit(2)
 if path.stat().st_size>4096 or path.stat().st_mode & 0o077:
     sys.exit(2)
 try:

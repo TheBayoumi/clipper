@@ -29,8 +29,6 @@ MAX_TIMEOUT = 900  # the approved invocation ceiling for the load probe
 
 def probe_in_container(profile_name: str) -> dict[str, object]:
     """Runs inside the container. Returns facts only; generated text is hashed, not kept."""
-    import os
-
     from . import scripting
 
     os.environ["CLIPPER_QWEN_DEVICE"] = "cuda"
@@ -74,13 +72,17 @@ def probe_in_container(profile_name: str) -> dict[str, object]:
 
 
 def build(modal: Any, commit: str, profile_name: str, timeout_seconds: int) -> tuple[Any, Any]:
-    """The reviewed private-phase image with the probe as the entry point (L4, no network)."""
+    """Use the reviewed private-phase image and the profile GPU allocation."""
     if re.fullmatch(r"[0-9a-f]{40}", commit) is None:
         raise private_phase.PrivatePhaseError("invalid source commit")
     if not 60 <= timeout_seconds <= MAX_TIMEOUT:
         raise private_phase.PrivatePhaseError("probe timeout out of range")
     profile = model_profile.get(profile_name)
-    manifest = {"commit": commit, "accelerator": "L4", "timeout_seconds": timeout_seconds}
+    manifest = {
+        "commit": commit,
+        "accelerator": profile.modal_accelerator,
+        "timeout_seconds": timeout_seconds,
+    }
     return private_modal.factory(modal, manifest, profile=profile, entry=probe_in_container)
 
 
@@ -95,7 +97,7 @@ def run(
     plan = {
         "commit": commit,
         "profile": profile_name,
-        "accelerator": "L4",
+        "accelerator": model_profile.get(profile_name).modal_accelerator,
         "timeout_seconds": timeout_seconds,
         "inputs": "made-up public sentence only",
     }

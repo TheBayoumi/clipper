@@ -6,16 +6,19 @@ import copy
 import hashlib
 import io
 import json
+import os
 import random
 import subprocess
 import sys
 import tarfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
@@ -27,7 +30,7 @@ from public_book_fixture_support import (
     _selected_hybrid_source,
     ingested,
 )
-from test_books_chapter_host import _call, _locked, _private_setup
+from test_books_chapter_host import _call, _legacy_approval, _locked, _private_setup
 
 from clipper.books import (
     chapter,
@@ -2794,6 +2797,12 @@ def test_hybrid_private_host_journal_recovery_is_runtime_bound_and_mining_free(
                 str(report_path),
                 str(status_path),
             ],
+            env={
+                **os.environ,
+                "PRIVATE_CHAPTER_ROOT": str(runner.root),
+                "SUPERVISED_CODESPACE_ID": "12",
+                "SUPERVISED_CREATED_AT": "2026-01-01T00:00:00Z",
+            },
             capture_output=True,
             text=True,
             check=False,
@@ -4460,6 +4469,14 @@ def test_quote_uniqueness_counts_overlapping_matches_and_rejects_blank_quotes() 
     assert (unicode_ref["start"], unicode_ref["end"]) == (3, 5)
 
 
+@pytest.mark.parametrize(("ledger", "quote"), [("Hello hello", "HELLO"), ("aaaa", "AAA")])
+def test_case_insensitive_quote_fallback_rejects_multiple_matches(ledger: str, quote: str) -> None:
+    entry = _unit_entries(ledger)["s1"]
+    with pytest.raises(hybrid.HybridStop) as caught:
+        hybrid._resolve_reference({"id": "s1", "role": "ASSERTION", "quote": quote}, entry)
+    assert caught.value.diagnostics == [{"code": "QUOTE_AMBIGUOUS"}]
+
+
 def test_the_character_bound_applies_to_every_citation_form() -> None:
     # A unit whose long tail is unique, so a quote of it is unambiguous.
     limit = hybrid.MAX_SPAN_CHARS
@@ -5612,3 +5629,650 @@ def test_reconcile_rejects_all_text_omitted_in_mixed_window(constrained_json: bo
         pytest.raises(hybrid.HybridStop, match=r"^ALL_TEXT_OMITTED$"),
     ):
         hybrid.reconcile(response, ledger, _argument(ledger), [reply])
+
+
+def test_busy_phase_lock_on_one_chapter_does_not_block_recovery_of_the_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A locked chapter must not stop the other chapter from being recovered."""
+    runner, bundle, scope, manifest, saved, final_id = _complete_recovery_before_ready(
+        tmp_path, monkeypatch
+    )
+    _commit_recovery_ready(runner, bundle, scope, saved, final_id)
+    chapter_host.private_recovery_archive(tmp_path)
+    assert _recovery_archive_inventory(tmp_path)[0] == {**manifest, "inventory_status": "VERIFIED"}
+
+    chapter_host._phase(runner, 7, bundle, scope, "NOT_STARTED")
+    chapter_host._phase(runner, 7, bundle, scope, "HYBRID_BRIEF_IN_FLIGHT")
+    start = clock = 10.0
+
+    def advance(delay: float) -> None:
+        nonlocal clock
+        clock += delay
+
+    monkeypatch.setattr(chapter_host, "monotonic", lambda: clock)
+    monkeypatch.setattr(chapter_host, "sleep", advance)
+    output = b"synthetic chapter seven inventory"
+    relative_path = "book-candidates/private-host/chapter-7-output.txt"
+    seventh_manifest = {
+        "chapter": 7,
+        "files": [
+            {
+                "chapter": 7,
+                "kind": "text",
+                "relative_path": relative_path,
+                "sha256": hashlib.sha256(output).hexdigest(),
+                "bytes": len(output),
+            }
+        ],
+    }
+    reconstruct = chapter_host._chapter_output_manifest
+
+    def reconstruct_chapter(
+        root: Path, number: int, *args: Any, **kwargs: Any
+    ) -> dict[str, object]:
+        if number == 7:
+            return seventh_manifest
+        return reconstruct(root, number, *args, **kwargs)
+
+    monkeypatch.setattr(chapter_host, "_chapter_output_manifest", reconstruct_chapter)
+
+    with ThreadPoolExecutor(max_workers=1) as executor, chapter_host._phase_lock(tmp_path, 1):
+        (tmp_path / relative_path).write_bytes(output)
+        future = executor.submit(chapter_host.private_recovery_archive, tmp_path)
+        # Replacing the bounded acquisition with blocking _phase_lock must time out here.
+        busy_receipt = future.result(timeout=1)
+        assert busy_receipt["file_count"] == 1
+    assert clock - start == pytest.approx(1.0)
+
+    archive_path = tmp_path / "book-candidates/private-host/chapter-recovery.tar"
+    with tarfile.open(archive_path) as archive:
+        index = archive.extractfile("private-recovery-manifest.json")
+        safe = archive.extractfile("safe-recovery-status.json")
+        recovered_output = archive.extractfile(relative_path)
+        assert index is not None and safe is not None and recovered_output is not None
+        first, seventh = json.load(index)["chapters"]
+        status = json.load(safe)["chapters"]
+        assert recovered_output.read() == output
+    assert first["chapter"] == 1
+    assert first["inventory_status"] == "INCOMPLETE"
+    assert first["files"] == []
+    assert first["reason"] == chapter_host.RECOVERY_PHASE_LOCK_BUSY
+    assert "busy" in first["reason"]
+    assert status["1"]["retrieval_status"] == "INCOMPLETE"
+    assert status["1"]["last_verified_artifact_identities"] == {}
+    assert seventh == {
+        **seventh_manifest,
+        "inventory_status": "UNATTESTED",
+        "final_manifest_attestation": "UNATTESTED",
+    }
+    assert status["7"]["retrieval_status"] == "INVENTORY_UNATTESTED_NOT_RETRIEVED"
+
+    (tmp_path / "busy.tar").write_bytes(archive_path.read_bytes())
+    (tmp_path / "busy.json").write_bytes(evaluation._json_bytes(busy_receipt))
+    retry_receipt = chapter_host.private_recovery_archive(tmp_path)
+    (tmp_path / "retry.tar").write_bytes(archive_path.read_bytes())
+    (tmp_path / "retry.json").write_bytes(evaluation._json_bytes(retry_receipt))
+
+
+def _recovery_before_ready(
+    tmp_path: Path,
+) -> tuple[BookOrchestrator, str, str, dict[str, object], Path]:
+    runner = BookOrchestrator(tmp_path)
+    bundle, scope = "a" * 64, "b" * 64
+    for phase in (
+        "NOT_STARTED",
+        "MINING_IN_FLIGHT",
+        "BRIEF_IN_FLIGHT",
+        "AWAITING_HUMAN_REVIEW",
+        "RESUME_IN_FLIGHT",
+    ):
+        chapter_host._phase(runner, 1, bundle, scope, phase)
+    manifest = chapter_host._chapter_output_manifest(tmp_path, 1, bundle, scope)
+    raw = evaluation._json_bytes(manifest)
+    output = tmp_path / "book-candidates/private-host/chapter-1-output-manifest.json"
+    output.write_bytes(raw)
+
+    return runner, bundle, scope, manifest, output
+
+
+def _complete_recovery_before_ready(
+    root: Path, monkeypatch: pytest.MonkeyPatch, *, bind_final_early: bool = False
+) -> tuple[BookOrchestrator, str, str, dict[str, object], Path, str]:
+    runner = BookOrchestrator(root)
+    bundle, scope = "a" * 64, "b" * 64
+    base = root / "book-candidates"
+    audio_rel = "chapter-audio-injected_test_wav/segment.wav"
+    audio = base / audio_rel
+    audio.parent.mkdir(parents=True)
+    audio.write_bytes(b"synthetic WAV")
+    report = {
+        "schema": "clipper-chapter-narration-v2",
+        "provenance": "INJECTED_TEST_WAV",
+        "records": [
+            {
+                "wav_relative_path": audio_rel,
+                "sha256": hashlib.sha256(audio.read_bytes()).hexdigest(),
+            }
+        ],
+    }
+    report_id = chapter_host.content_fingerprint(report)
+    (base / f"narration-report-{report_id}.json").write_bytes(evaluation._json_bytes(report))
+    result_dir = base / "chapter-evaluations" / "fixture"
+    result_dir.mkdir(parents=True)
+    ledger = b"synthetic ledger"
+    (result_dir / "source-ledger.json").write_bytes(ledger)
+    approval = _legacy_approval("1" * 64)
+    review_id = approval["review_sha256"]
+    (result_dir / f"human-review-{review_id}.json").write_bytes(evaluation._json_bytes(approval))
+    result = {
+        "selected_source_bundle_sha256": bundle,
+        "source_boundary": "HOST_VERIFIED_SELECTED_BUNDLE_EXPORTER_ATTESTED_PARENT",
+        "parent_original_reverified_on_host": False,
+        "publish_eligible": False,
+        "source_ledger_sha256": hashlib.sha256(ledger).hexdigest(),
+        "human_review_sha256": review_id,
+        "narration_report_key": report_id,
+    }
+    for stage, identity in (
+        ("brief", "1" * 64),
+        ("adaptation", "2" * 64),
+        ("script", "3" * 64),
+        ("direction", "4" * 64),
+    ):
+        result[f"{stage}_key"] = identity
+    final_id = chapter_host.content_fingerprint(result)
+    (result_dir / f"chapter-result-{final_id}.json").write_bytes(evaluation._json_bytes(result))
+
+    def stage_entries(
+        root: Path, number: int, stage: str, identity: str
+    ) -> list[dict[str, object]]:
+        validated = root / "book-candidates" / stage / identity / "validated.json"
+        validated.parent.mkdir(parents=True, exist_ok=True)
+        validated.write_bytes(b"synthetic validated stage")
+        return [chapter_host._private_output_entry(root, validated, number, "text", 250_000)]
+
+    monkeypatch.setattr(chapter_host, "_stage_output_entries", stage_entries)
+    for phase in (
+        "NOT_STARTED",
+        "MINING_IN_FLIGHT",
+        "BRIEF_IN_FLIGHT",
+        "AWAITING_HUMAN_REVIEW",
+        "RESUME_IN_FLIGHT",
+    ):
+        chapter_host._phase(runner, 1, bundle, scope, phase)
+    identities = {
+        f"{stage}_identity": result[f"{stage}_key"]
+        for stage in ("brief", "adaptation", "script", "direction", "narration_report")
+    }
+    if bind_final_early:
+        identities["final_result_identity"] = final_id
+    chapter_host._phase(runner, 1, bundle, scope, "ADAPTATION_IN_FLIGHT", identities)
+    for phase in (
+        "ADAPTATION_VERIFIED",
+        "SCRIPT_IN_FLIGHT",
+        "SCRIPT_VERIFIED",
+        "NARRATION_IN_FLIGHT",
+        "NARRATION_VERIFIED",
+        "DIRECTION_IN_FLIGHT",
+        "DIRECTION_VERIFIED",
+    ):
+        chapter_host._phase(runner, 1, bundle, scope, phase)
+    manifest = chapter_host._chapter_output_manifest(
+        root, 1, bundle, scope, final_result_identity=final_id
+    )
+    saved = base / "private-host/chapter-1-output-manifest.json"
+    saved.write_bytes(evaluation._json_bytes(manifest))
+    return runner, bundle, scope, manifest, saved, final_id
+
+
+def _recovery_archive_inventory(root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    with tarfile.open(root / "book-candidates/private-host/chapter-recovery.tar") as archive:
+        index = archive.extractfile("private-recovery-manifest.json")
+        safe = archive.extractfile("safe-recovery-status.json")
+        assert index is not None and safe is not None
+        return json.load(index)["chapters"][0], json.load(safe)["chapters"]["1"]
+
+
+def _commit_recovery_ready(
+    runner: BookOrchestrator, bundle: str, scope: str, saved: Path, final_id: str
+) -> dict[str, Any]:
+    return chapter_host._phase(
+        runner,
+        1,
+        bundle,
+        scope,
+        "PREPRODUCTION_READY",
+        {
+            "output_manifest_sha256": hashlib.sha256(saved.read_bytes()).hexdigest(),
+            "final_result_identity": final_id,
+        },
+    )
+
+
+def _try_recovery_lock(root: Path, number: int) -> bool:
+    fcntl = pytest.importorskip("fcntl")
+    with (root / "book-candidates/private-host" / f"chapter-{number}-phase.lock").open(
+        "rb"
+    ) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+    return True
+
+
+def _install_recovery_event(folder: Path, event: dict[str, Any]) -> Path:
+    raw = evaluation._json_bytes(event)
+    path = folder / f"{event['sequence']:05d}-{hashlib.sha256(raw).hexdigest()}.json"
+    path.write_bytes(raw)
+    return path
+
+
+def test_attempt_matching_rejects_equal_non_v4_ids() -> None:
+    malformed = {"attempt_id": "123456789abc1def8123456789abcdef"}
+    assert not chapter_host._matches_hybrid_attempt(malformed, malformed)
+
+
+def test_attempt_matching_accepts_historical_pair_without_fields() -> None:
+    assert chapter_host._matches_hybrid_attempt({}, {})
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_hybrid_recovery_without_terminal_record_keeps_checkpoint_behavior(
+    tmp_path: Path, corrupt: bool
+) -> None:
+    root = tmp_path / "private"
+    runner = BookOrchestrator(root)
+    bundle, scope = "1" * 64, "2" * 64
+    chapter_host._phase(runner, 1, bundle, scope, "NOT_STARTED")
+    chapter_host._phase(
+        runner,
+        1,
+        bundle,
+        scope,
+        "HYBRID_BRIEF_IN_FLIGHT",
+        {"chapter_mode": "DIRECT_SOURCE_HYBRID", "claim_owner": "3" * 32},
+    )
+    assert chapter_host.recovery_report(root)["chapters"]["1"]["recovery_state"] == "IN_FLIGHT"
+    if corrupt:
+        chapter_host._phase_head(root, 1).unlink()
+    chapter_host.private_recovery_archive(root)
+    with tarfile.open(root / "book-candidates/private-host/chapter-recovery.tar") as archive:
+        index = archive.extractfile("private-recovery-manifest.json")
+        assert index is not None
+        listing = json.load(index)
+    first, seventh = listing["chapters"]
+    assert first["inventory_status"] == ("INCOMPLETE" if corrupt else "UNATTESTED")
+    if not corrupt:
+        assert first["final_manifest_attestation"] == "UNATTESTED"
+    assert first["files"] == []
+    assert seventh == {"chapter": 7, "inventory_status": "NOT_STARTED", "files": []}
+
+
+def test_recovery_archive_never_verifies_inventory_without_committed_manifest(
+    tmp_path: Path,
+) -> None:
+    _, _, _, _, saved = _recovery_before_ready(tmp_path)
+    assert saved.is_file()
+    chapter_host.private_recovery_archive(tmp_path)
+    inventory, status = _recovery_archive_inventory(tmp_path)
+    assert inventory["inventory_status"] == "UNATTESTED"
+    assert status["retrieval_status"] == "INVENTORY_UNATTESTED_NOT_RETRIEVED"
+
+
+def test_recovery_warns_on_historical_transitions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, bundle, scope, manifest, saved, final_id = _complete_recovery_before_ready(
+        tmp_path, monkeypatch
+    )
+    terminal = _commit_recovery_ready(runner, bundle, scope, saved, final_id)
+    chapter_host.private_recovery_archive(tmp_path)
+    assert _recovery_archive_inventory(tmp_path)[0] == {**manifest, "inventory_status": "VERIFIED"}
+
+    with pytest.raises(chapter_host.PhaseClaimContended, match="phase claim"):
+        chapter_host._phase(runner, 1, bundle, scope, "STOPPED")
+
+    extra = {
+        **terminal,
+        "sequence": terminal["sequence"] + 1,
+        "phase": "STOPPED",
+        "artifacts": {},
+    }
+    folder = saved.parent / "chapter-1-phase-events"
+    path = _install_recovery_event(folder, extra)
+    chapter_host._commit_phase_head(tmp_path, 1, extra, path.read_bytes())
+    chapter_host.private_recovery_archive(tmp_path)
+    inventory, _ = _recovery_archive_inventory(tmp_path)
+    assert inventory == {
+        **manifest,
+        "inventory_status": "VERIFIED",
+        "journal_warning": "Private chapter history contains a transition outside the current table.",
+    }
+
+
+@pytest.mark.parametrize("first_digest_matches", [False, True])
+def test_recovery_rejects_duplicate_terminal_manifest_commits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_digest_matches: bool
+) -> None:
+    runner, bundle, scope, _, saved, final_id = _complete_recovery_before_ready(
+        tmp_path, monkeypatch
+    )
+    digest = hashlib.sha256(saved.read_bytes()).hexdigest()
+    first = chapter_host._phase(
+        runner,
+        1,
+        bundle,
+        scope,
+        "PREPRODUCTION_READY",
+        {
+            "output_manifest_sha256": digest if first_digest_matches else "0" * 64,
+            "final_result_identity": final_id,
+        },
+    )
+    second = {
+        **first,
+        "sequence": first["sequence"] + 1,
+        "artifacts": {**first["artifacts"], "output_manifest_sha256": digest},
+    }
+    event = _install_recovery_event(saved.parent / "chapter-1-phase-events", second)
+    chapter_host._commit_phase_head(tmp_path, 1, second, event.read_bytes())
+    assert chapter_host._phase_records(tmp_path, 1, bundle, scope)[-2:] == [first, second]
+
+    chapter_host.private_recovery_archive(tmp_path)
+    inventory, status = _recovery_archive_inventory(tmp_path)
+    assert status["recovery_state"] == "READY"
+    assert inventory["inventory_status"] == "INCOMPLETE"
+    assert inventory["files"] == []
+
+
+@pytest.mark.parametrize(
+    ("reported_state", "matching"),
+    [("READY", False), ("INTERRUPTED", False), ("INCOMPLETE", False), ("INCOMPLETE", True)],
+)
+def test_recovery_archive_checks_committed_manifest_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reported_state: str, matching: bool
+) -> None:
+    runner, bundle, scope, manifest, saved, final_id = _complete_recovery_before_ready(
+        tmp_path, monkeypatch
+    )
+    raw = evaluation._json_bytes(manifest) + (b"" if matching else b" ")
+    saved.write_bytes(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    chapter_host._phase(
+        runner,
+        1,
+        bundle,
+        scope,
+        "PREPRODUCTION_READY",
+        {"output_manifest_sha256": digest, "final_result_identity": final_id},
+    )
+    records = chapter_host._phase_records(tmp_path, 1, bundle, scope)
+    assert records[-1]["artifacts"]["output_manifest_sha256"] == digest
+    assert saved.read_bytes() == raw
+    if reported_state != "READY":
+        chapter_status = chapter_host._recovery_chapter_status
+
+        def report_nonready(
+            head: dict[str, Any], records: list[dict[str, Any]]
+        ) -> dict[str, object]:
+            status = chapter_status(head, records)
+            if status["recovery_state"] == "READY":
+                status["recovery_state"] = reported_state
+                status["output_manifest_sha256"] = None
+            return status
+
+        monkeypatch.setattr(chapter_host, "_recovery_chapter_status", report_nonready)
+    chapter_host.private_recovery_archive(tmp_path)
+    inventory, status = _recovery_archive_inventory(tmp_path)
+    assert status["recovery_state"] == reported_state
+    if matching:
+        assert inventory == {**manifest, "inventory_status": "VERIFIED"}
+        return
+    assert inventory["inventory_status"] == "INCOMPLETE"
+    assert inventory["files"] == []
+
+
+def test_recovery_archive_requires_final_identity_on_terminal_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, bundle, scope, manifest, saved, final_id = _complete_recovery_before_ready(
+        tmp_path, monkeypatch, bind_final_early=True
+    )
+    assert any(entry["kind"] == "wav" for entry in manifest["files"])
+    assert manifest["verified_artifact_identities"]["final_result_identity"] == final_id
+    chapter_host._phase(
+        runner,
+        1,
+        bundle,
+        scope,
+        "PREPRODUCTION_READY",
+        {"output_manifest_sha256": hashlib.sha256(saved.read_bytes()).hexdigest()},
+    )
+    chapter_host.private_recovery_archive(tmp_path)
+    inventory, status = _recovery_archive_inventory(tmp_path)
+    assert inventory["inventory_status"] == status["retrieval_status"] == "INCOMPLETE"
+    assert inventory["files"] == []
+
+
+@pytest.mark.parametrize("missing", ["chapter_direction", "wav"])
+def test_recovery_archive_rejects_incomplete_committed_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    runner, bundle, scope, manifest, saved, final_id = _complete_recovery_before_ready(
+        tmp_path, monkeypatch
+    )
+    complete = manifest["files"]
+    partial = [
+        entry
+        for entry in complete
+        if entry["kind"] != missing and Path(entry["relative_path"]).parts[1] != missing
+    ]
+    assert len(partial) == len(complete) - 1
+    incomplete = {**manifest, "files": partial}
+    saved.write_bytes(evaluation._json_bytes(incomplete))
+    _commit_recovery_ready(runner, bundle, scope, saved, final_id)
+    monkeypatch.setattr(chapter_host, "_chapter_output_manifest", lambda *a, **k: incomplete)
+    chapter_host.private_recovery_archive(tmp_path)
+    inventory, status = _recovery_archive_inventory(tmp_path)
+    assert inventory["inventory_status"] == status["retrieval_status"] == "INCOMPLETE"
+    assert inventory["files"] == []
+
+
+@pytest.mark.parametrize(
+    ("replacement", "message"),
+    [
+        ("invalid_json", "artifact invalid"),
+        ("wrong_brief", "differs from reviewed brief"),
+        ("wrong_approval_id", "approval envelope changed"),
+        ("same_id_replaced_review", "differs from reviewed input"),
+    ],
+)
+def test_legacy_manifest_rejects_replaced_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replacement: str, message: str
+) -> None:
+    _, bundle, scope, manifest, _, final_id = _complete_recovery_before_ready(tmp_path, monkeypatch)
+    (entry,) = [entry for entry in manifest["files"] if entry["kind"] == "human_review"]
+    path = tmp_path / entry["relative_path"]
+    envelope = json.loads(path.read_bytes())
+    approval_source = tmp_path / "approval.json"
+    approval_source.write_bytes(evaluation._json_bytes(envelope["review"]))
+    if replacement == "invalid_json":
+        path.write_bytes(b"replaced approval")
+    else:
+        if replacement == "wrong_brief":
+            envelope["review"]["brief_sha256"] = "0" * 64
+        elif replacement == "wrong_approval_id":
+            envelope["review_sha256"] = "0" * 64
+        else:
+            envelope["review"]["reviewer"] = "Replaced reviewer"
+        path.write_bytes(evaluation._json_bytes(envelope))
+    with pytest.raises(chapter_host.PrivateHostStop, match=message):
+        chapter_host._chapter_output_manifest(
+            tmp_path,
+            1,
+            bundle,
+            scope,
+            final_result_identity=final_id,
+            approval_source=approval_source,
+        )
+
+
+@pytest.mark.parametrize("journal_digest_correct", [False, True])
+def test_recovery_archive_uses_committed_digest_not_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal_digest_correct: bool
+) -> None:
+    runner, bundle, scope, _, saved, final_id = _complete_recovery_before_ready(
+        tmp_path, monkeypatch
+    )
+    correct = hashlib.sha256(saved.read_bytes()).hexdigest()
+    wrong = "0" * 64
+    journal_digest, status_digest = (correct, wrong) if journal_digest_correct else (wrong, correct)
+    chapter_host._phase(
+        runner,
+        1,
+        bundle,
+        scope,
+        "PREPRODUCTION_READY",
+        {"output_manifest_sha256": journal_digest, "final_result_identity": final_id},
+    )
+    report = chapter_host._recovery_chapter_status
+
+    def report_with_other_digest(
+        head: dict[str, Any], records: list[dict[str, Any]]
+    ) -> dict[str, object]:
+        status = report(head, records)
+        identities = cast(dict[str, str], status["last_verified_artifact_identities"])
+        identities["output_manifest_sha256"] = status_digest
+        return {**status, "output_manifest_sha256": status_digest}
+
+    monkeypatch.setattr(chapter_host, "_recovery_chapter_status", report_with_other_digest)
+    chapter_host.private_recovery_archive(tmp_path)
+    inventory, status = _recovery_archive_inventory(tmp_path)
+    assert status["output_manifest_sha256"] == status_digest
+    assert inventory["inventory_status"] == ("VERIFIED" if journal_digest_correct else "INCOMPLETE")
+
+
+def test_recovery_archive_holds_phase_lock_during_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("fcntl")
+    _recovery_before_ready(tmp_path)
+    read_records = chapter_host._phase_records
+
+    def read_while_writer_is_excluded(root: Path, number: int, *args: Any, **kwargs: Any) -> Any:
+        if number == 1:
+            assert not _try_recovery_lock(root, number)
+        return read_records(root, number, *args, **kwargs)
+
+    monkeypatch.setattr(chapter_host, "_phase_records", read_while_writer_is_excluded)
+    chapter_host.private_recovery_archive(tmp_path)
+    assert _recovery_archive_inventory(tmp_path)[0]["inventory_status"] == "UNATTESTED"
+
+
+def test_recovery_archive_reconstructs_outside_phase_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("fcntl")
+    runner, bundle, scope, _, _, final_id = _complete_recovery_before_ready(tmp_path, monkeypatch)
+    reconstruct = chapter_host._chapter_output_manifest
+
+    def reconstruct_while_writer_advances(*args: Any, **kwargs: Any) -> dict[str, object]:
+        assert _try_recovery_lock(tmp_path, 1)
+        chapter_host._phase(
+            runner, 1, bundle, scope, "STOPPED", {"final_result_identity": final_id}
+        )
+        return reconstruct(*args, **kwargs)
+
+    monkeypatch.setattr(chapter_host, "_chapter_output_manifest", reconstruct_while_writer_advances)
+    chapter_host.private_recovery_archive(tmp_path)
+    inventory, status = _recovery_archive_inventory(tmp_path)
+    assert inventory["inventory_status"] == "UNATTESTED"
+    assert status["runtime_journal_status"] == "DIRECTION_VERIFIED"
+    kinds = {entry["kind"] for entry in inventory["files"]}
+    assert "wav" in kinds
+    assert "final_result" not in kinds
+    assert chapter_host.recovery_report(tmp_path)["chapters"]["1"]["runtime_journal_status"] == (
+        "STOPPED"
+    )
+
+
+@pytest.mark.parametrize("acquired_after_deadline", [False, True])
+def test_recovery_archive_retries_until_pending_event_is_committed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, acquired_after_deadline: bool
+) -> None:
+    fcntl = pytest.importorskip("fcntl")
+    runner, bundle, scope, manifest, output, final_id = _complete_recovery_before_ready(
+        tmp_path, monkeypatch
+    )
+    raw = output.read_bytes()
+    commit = chapter_host._commit_phase_head
+    staged = Event()
+    contended = Event()
+    writer_done = Event()
+    flock = fcntl.flock
+    clock = 10.0
+
+    def observe_contention(fd: int, operation: int) -> None:
+        nonlocal clock
+        try:
+            flock(fd, operation)
+        except BlockingIOError:
+            contended.set()
+            assert writer_done.wait(timeout=10)
+            raise
+        if acquired_after_deadline and contended.is_set() and operation & fcntl.LOCK_NB:
+            clock += 3.0
+            contended.clear()
+
+    def write_pending_event() -> None:
+        try:
+            with chapter_host._phase_lock(tmp_path, 1):
+                pending_commit = Mock()
+                with monkeypatch.context() as pending:
+                    pending.setattr(chapter_host, "_commit_phase_head", pending_commit)
+                    chapter_host._append_phase_locked(
+                        runner,
+                        1,
+                        bundle,
+                        scope,
+                        "PREPRODUCTION_READY",
+                        {
+                            "output_manifest_sha256": hashlib.sha256(raw).hexdigest(),
+                            "final_result_identity": final_id,
+                        },
+                    )
+                pending_commit.assert_called_once()
+                staged.set()
+                assert contended.wait(timeout=10)
+                commit(*pending_commit.call_args.args)
+        finally:
+            writer_done.set()
+
+    monkeypatch.setattr(fcntl, "flock", observe_contention)
+    monkeypatch.setattr(chapter_host, "monotonic", lambda: clock)
+    monkeypatch.setattr(chapter_host, "RECOVERY_PHASE_LOCK_TIMEOUT_SECONDS", 2.0)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        writer = executor.submit(write_pending_event)
+        assert staged.wait(timeout=10)
+        status = chapter_host.recovery_report(tmp_path, tolerate_corrupt=True)
+        assert status["chapters"]["1"]["recovery_state"] == "INCOMPLETE"
+        chapter_host.private_recovery_archive(tmp_path)
+        writer.result(timeout=10)
+    inventory, status = _recovery_archive_inventory(tmp_path)
+    with tarfile.open(tmp_path / "book-candidates/private-host/chapter-recovery.tar") as archive:
+        index = archive.extractfile("private-recovery-manifest.json")
+        assert index is not None
+        assert json.load(index)["chapters"][1] == {
+            "chapter": 7,
+            "inventory_status": "NOT_STARTED",
+            "files": [],
+        }
+    if acquired_after_deadline:
+        assert inventory["inventory_status"] == "INCOMPLETE"
+        assert inventory["reason"] == chapter_host.RECOVERY_PHASE_LOCK_BUSY
+        assert inventory["files"] == []
+    else:
+        assert inventory == {**manifest, "inventory_status": "VERIFIED"}
+        assert status["recovery_state"] == "READY"

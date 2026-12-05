@@ -49,7 +49,8 @@ MAX_SOURCE_UNITS = 64
 ENTITY_ID = re.compile(r"[a-z][a-z0-9-]{1,60}\Z")
 TEXT_STAGES = ("brief", "adaptation", "chapter_script", "chapter_direction")
 TEXT_ARTIFACT_CONTRACT = "clipper-chapter-validated-text-artifact-v4"
-REJECTION_EVIDENCE_CONTRACT = "clipper-chapter-original-validator-rejection-v1"
+LEGACY_REJECTION_EVIDENCE_CONTRACT = "clipper-chapter-original-validator-rejection-v1"
+REJECTION_EVIDENCE_CONTRACT = "clipper-chapter-original-validator-rejection-v2"
 
 
 class ChapterStop(ValueError):
@@ -1044,13 +1045,14 @@ def _verified_owner(root: Path, marker: Path, key: str, attempt: int, owner: str
         raise ChapterStop("chapter cached attempt owner mismatch")
 
 
-def _validator_rejection_digest(error: BaseException) -> str:
+def _validator_rejection_digest(error: BaseException, *, legacy: bool = False) -> str:
     """Commit only a digest of the original source-bound validation failure."""
-    return hashlib.sha256(
-        (f"{type(error).__module__}.{type(error).__qualname__}:" + str(error)[:4096]).encode(
-            "utf-8"
-        )
-    ).hexdigest()
+    error_type = f"{type(error).__module__}.{type(error).__qualname__}"
+    message = str(error)[:4096]
+    if legacy:
+        return hashlib.sha256(f"{error_type}:{message}".encode()).hexdigest()
+    material = {"contract_version": 2, "error_type": error_type, "message": message}
+    return hashlib.sha256(json.dumps(material, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def _rejection_evidence(
@@ -1168,7 +1170,8 @@ def _verified_rejected_attempt(
                 "chapter original-validator rejection receipt invalid",
             )
             if (
-                evidence["contract"] != REJECTION_EVIDENCE_CONTRACT
+                evidence["contract"]
+                not in (REJECTION_EVIDENCE_CONTRACT, LEGACY_REJECTION_EVIDENCE_CONTRACT)
                 or evidence["request_key"] != key
                 or type(evidence["attempt"]) is not int
                 or evidence["attempt"] != attempt
@@ -1207,7 +1210,10 @@ def _verified_rejected_attempt(
             except (ValueError, TypeError, KeyError, RecursionError) as error:
                 if has_evidence and (
                     evidence["failure_type"] != type(error).__name__
-                    or evidence["failure_sha256"] != _validator_rejection_digest(error)
+                    or evidence["failure_sha256"]
+                    != _validator_rejection_digest(
+                        error, legacy=evidence["contract"] == LEGACY_REJECTION_EVIDENCE_CONTRACT
+                    )
                 ):
                     raise ChapterStop("chapter rejection differs from original validator") from None
             else:

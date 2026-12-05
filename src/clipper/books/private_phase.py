@@ -139,6 +139,7 @@ def unpack(packet: bytes) -> dict[str, bytes]:
 RESOURCE_APPROVALS = (
     ("none", "EXPLICIT_PRIVATE_CPU_PHASE"),
     ("L4", "EXPLICIT_PRIVATE_L4_PHASE"),
+    ("L4:2", "EXPLICIT_PRIVATE_L4_PHASE"),
 )
 
 
@@ -230,6 +231,11 @@ def _preflight(
     manifest: object, packet: bytes, checkpoint: bytes | None = None
 ) -> tuple[dict[str, Any], dict[str, bytes], dict[str, bytes]]:
     run = validate_manifest(manifest)
+    profile = model_profile.active()
+    allowed_accelerators = {profile.modal_accelerator}
+    if profile.gpu_count == 1:
+        allowed_accelerators.add("none")
+    require(run["accelerator"] in allowed_accelerators, "accelerator does not match model profile")
     inputs = unpack(packet)
     expected = {"config.json", "selected.json", "section.json"}
     if run["phase"] == "script":

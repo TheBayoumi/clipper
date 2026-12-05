@@ -987,7 +987,7 @@ def _resolve_reference(item: dict[str, Any], original: dict[str, Any]) -> dict[s
     else:
         quote = item["quote"]
         if not isinstance(quote, str) or not quote.strip():
-            raise HybridStop(_QUOTE_MESSAGE, diagnostics=[{"code": "QUOTE_INVALID"}])
+            raise HybridStop(_QUOTE_INVALID_MESSAGE, diagnostics=[{"code": "QUOTE_INVALID"}])
         start = text.find(quote)
         if start == -1:
             # A model often retypes a curly quote as its ASCII form. The fold is one character
@@ -996,15 +996,26 @@ def _resolve_reference(item: dict[str, Any], original: dict[str, Any]) -> dict[s
             text, quote = text.translate(_TYPOGRAPHY_FOLD), quote.translate(_TYPOGRAPHY_FOLD)
             start = text.find(quote)
         if start == -1:
-            raise HybridStop(_QUOTE_MESSAGE, diagnostics=[{"code": "QUOTE_ABSENT"}])
-        # find() from start + 1 also sees overlapping matches that count() misses.
-        if text.find(quote, start + 1) != -1:
-            raise HybridStop(_QUOTE_MESSAGE, diagnostics=[{"code": "QUOTE_AMBIGUOUS"}])
+            # A capitalisation difference is not an invented quote. The span still comes
+            # from the ledger text, so offsets stay exact and the stored quote keeps the
+            # source's own wording; only the comparison is case-insensitive.
+            pattern = re.compile(re.escape(quote), re.IGNORECASE)
+            match = pattern.search(text)
+            if match is None:
+                raise HybridStop(_QUOTE_ABSENT_MESSAGE, diagnostics=[{"code": "QUOTE_ABSENT"}])
+            start = match.start()
+            duplicate = pattern.search(text, start + 1) is not None
+        else:
+            duplicate = text.find(quote, start + 1) != -1
+        if duplicate:
+            raise HybridStop(_QUOTE_AMBIGUOUS_MESSAGE, diagnostics=[{"code": "QUOTE_AMBIGUOUS"}])
         end = start + len(quote)
     return {"id": item["id"], "start": start, "end": end, "role": item["role"]}
 
 
-_QUOTE_MESSAGE = "hybrid source quote is absent, empty or ambiguous in its unit"
+_QUOTE_INVALID_MESSAGE = "hybrid source quote is empty or not a string"
+_QUOTE_ABSENT_MESSAGE = "hybrid source quote is absent from its unit"
+_QUOTE_AMBIGUOUS_MESSAGE = "hybrid source quote occurs more than once in its unit"
 
 
 def _stop(message: str, code: str) -> HybridStop:

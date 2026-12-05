@@ -41,6 +41,7 @@ def test_supervisor_status_fallback_validates_diagnostic_shape(
     row = {"recovery_state": "AWAITING_REVIEW", "last_subphase": "AWAITING_HUMAN_REVIEW"}
     status = {
         "schema": "clipper-private-chapter-safe-recovery-v1",
+        "artifact_root": str(tmp_path),
         "status": "PRIVATE_CHAPTER_RECOVERY_CHECKPOINT_ONLY",
         "chapters": {"1": {**row, **diagnostics}, "7": row},
         "files_retrieved": False,
@@ -50,7 +51,9 @@ def test_supervisor_status_fallback_validates_diagnostic_shape(
     target = tmp_path / "safe-status.json"
     source.write_text(json.dumps(status), encoding="utf-8")
     result = subprocess.run(
-        [sys.executable, "-c", validator, str(source), str(target)], check=False
+        [sys.executable, "-c", validator, str(source), str(target)],
+        env={**os.environ, "PRIVATE_CHAPTER_ROOT": str(tmp_path)},
+        check=False,
     )
     assert result.returncode == exit_code
     if exit_code == 0:
@@ -77,7 +80,7 @@ def test_supervisor_status_fallback_validates_diagnostic_shape(
         "heartbeat_publish_fail",
     ],
 )
-def test_external_owner_watchdog_bounds_hung_remote_calls_and_still_deletes(
+def test_external_owner_watchdog_bounds_hung_remote_calls_and_preserves_unrecovered_host(
     tmp_path: Path, hang: str
 ) -> None:
     fake_bin = tmp_path / "fake-commands"
@@ -197,39 +200,17 @@ def test_external_owner_watchdog_bounds_hung_remote_calls_and_still_deletes(
         timeout=35,
     )
     elapsed = time.monotonic() - started
-    expected_status = (
-        0
-        if hang in {"cleanup_116", "near_deadline_hung_stop"}
-        else 124
-        if hang in {"ssh", "copy"}
-        else 3
-        if hang in {"heartbeat_stream_fail", "heartbeat_publish_fail"}
-        else 2
-    )
-    assert result.returncode == expected_status
+    assert result.returncode == 2
     assert elapsed < 30
     actions = log.read_text(encoding="utf-8")
-    if hang == "near_deadline_hung_stop":
-        records = [
-            (float(line.split(" ", 1)[0]), line.split(" ", 1)[1]) for line in actions.splitlines()
-        ]
-        approved_hard_deadline = datetime.fromisoformat(env["MOCK_CREATED"]).timestamp() + 7200
-        deletes = [stamp for stamp, call in records if "api -X DELETE" in call]
-        assert len(deletes) == 1
-        assert deletes[0] < approved_hard_deadline
-        assert not any("api -X POST" in call for _, call in records)
-        assert "EXTERNAL_SUPERVISOR_HOST_DELETION_REST_VERIFIED" in result.stdout
-    if hang in {"wrong_identity", "swap_before_stop", "expired_121"}:
+    assert "api -X DELETE" not in actions
+    assert "api -i" not in actions
+    if hang in {"near_deadline_hung_stop", "wrong_identity", "swap_before_stop", "expired_121"}:
         assert "api -X POST" not in actions
-        assert "api -X DELETE" not in actions
-    elif hang == "swap_after_stop":
-        assert "api -X POST" in actions
-        assert "api -X DELETE" not in actions
     else:
-        if hang != "near_deadline_hung_stop":
-            assert "api -X POST" in actions
-        assert "api -X DELETE" in actions
-        assert "api -i" in actions
+        assert "api -X POST" in actions
+    if hang not in {"wrong_identity", "swap_before_stop", "swap_after_stop", "expired_121"}:
+        assert "HOST_PRESERVED_RECOVERY_UNAVAILABLE" in result.stderr
     if hang in {
         "cleanup_116",
         "near_deadline_hung_stop",
@@ -259,47 +240,23 @@ def test_external_owner_watchdog_bounds_hung_remote_calls_and_still_deletes(
         assert failure["created_at"] == env["MOCK_CREATED"]
         assert failure["exit_class"] == ("TIMEOUT" if hang in {"ssh", "copy"} else "FAILURE")
         reason = json.loads((journal / "owner-exit-reason.json").read_text())
-        assert reason["original_exit_code"] == result.returncode
+        assert reason["original_exit_code"] == failure["exit_code"]
         assert reason["most_recent_recorded_failed_operation"] == failure["operation"]
         assert "TEST_ONLY" not in json.dumps(failure) + json.dumps(reason)
     # Stop returning or stalling never licenses running another host.
     assert "PRIVATE_CHAPTER" not in actions
 
 
-@pytest.mark.parametrize(
-    ("scenario", "tamper_archive", "stream_fault"),
-    [
-        ("brief_only", False, "none"),
-        ("brief_only", False, "boundary_padding"),
-        ("brief_only", True, "none"),
-        ("inflight_empty", False, "none"),
-        ("one_complete_one_failed", False, "none"),
-        ("all_ready", False, "none"),
-        ("all_ready", False, "truncated"),
-        ("all_ready", False, "partial_exit"),
-        ("all_ready", False, "disconnect"),
-        ("all_ready", False, "wrong_receipt"),
-        ("all_ready", False, "wrong_size"),
-        ("all_ready", False, "extra"),
-        ("all_ready", False, "matched_junk"),
-        ("all_ready", False, "padding_flip"),
-        ("all_ready", False, "oversize"),
-        ("all_ready", False, "hung"),
-        ("all_ready", False, "fork_ignores_term"),
-        ("all_ready", False, "fork_signal"),
-        ("all_ready", False, "startup_soft"),
-        ("all_ready", False, "startup_hard"),
-        ("all_ready", False, "signal"),
-        ("all_ready", False, "foreign_identity"),
-    ],
-)
-def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
-    tmp_path: Path, scenario: str, tamper_archive: bool, stream_fault: str
-) -> None:
-    """No host: transfer TARs with incomplete and genuinely READY chapter checkpoints."""
+def _write_recovery_archive(
+    source: Path,
+    *,
+    artifact_root: Path,
+    scenario: str = "all_ready",
+    boundary_padding: bool = False,
+) -> tuple[dict[str, object], bytes, dict[str, object], int]:
+    """Create a terminally attested archive unless a partial scenario is requested."""
     from clipper.stage_contracts import content_fingerprint
 
-    source = tmp_path / "synthetic-private-outputs.tar"
     payloads: dict[str, bytes] = {}
     scoped: dict[int, list[dict[str, object]]] = {1: [], 7: []}
     safe_chapters: dict[str, dict[str, object]] = {}
@@ -330,7 +287,9 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
             }
             manifests.append({"chapter": number, "inventory_status": "VERIFIED", "files": []})
             continue
-        if scenario == "brief_only" and number == 7:
+        if scenario == "never_started" or (
+            scenario in {"brief_only", "one_ready_one_never_started"} and number == 7
+        ):
             safe_chapters[str(number)] = {
                 "recovery_state": "NEVER_STARTED",
                 "last_subphase": "NOT_STARTED",
@@ -350,7 +309,7 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
             }
             manifests.append({"chapter": number, "inventory_status": "INCOMPLETE", "files": []})
             continue
-        if scenario == "brief_only":
+        if scenario in {"brief_only", "unattested"}:
             add(
                 number,
                 "text",
@@ -365,12 +324,20 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
                 "last_verified_artifact_identities": {"brief_identity": "a" * 64},
                 "reason": "The review needs a fresh audit.",
             }
+            if scenario == "unattested":
+                safe_chapters[str(number)]["retrieval_status"] = (
+                    "INVENTORY_UNATTESTED_NOT_RETRIEVED"
+                )
             manifests.append(
-                {"chapter": number, "inventory_status": "VERIFIED", "files": scoped[number]}
+                {
+                    "chapter": number,
+                    "inventory_status": "UNATTESTED" if scenario == "unattested" else "VERIFIED",
+                    "files": scoped[number],
+                }
             )
             continue
 
-        assert scenario in {"one_complete_one_failed", "all_ready"}
+        assert scenario in {"one_complete_one_failed", "all_ready", "one_ready_one_never_started"}
         ids = {
             stage: hashlib.sha256(f"{number}-{stage}".encode()).hexdigest()
             for stage in (
@@ -470,6 +437,7 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
 
     safe = {
         "schema": "clipper-private-chapter-safe-recovery-v1",
+        "artifact_root": str(artifact_root),
         "status": "PRIVATE_CHAPTER_RECOVERY_CHECKPOINT_ONLY",
         "chapters": safe_chapters,
         "files_retrieved": False,
@@ -497,30 +465,91 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
                 archive.addfile(member, io.BytesIO(data))
 
     write_fixture_tar()
-    if stream_fault == "boundary_padding":
-        # Force the last member to end at offset 9728 modulo 10240.
-        # Python tarfile writes two EOF blocks plus record padding: 10752 bytes.
-        with tarfile.open(source, "r:") as archive:
+    if boundary_padding:
+        # Pad JSON with whitespace without changing the committed output manifests.
+        with tarfile.open(source, "r") as archive:
+            archive.getmembers()
             delta = (9728 - archive.offset % 10240) % 10240
-        relative = "book-candidates/brief/synthetic/validated.json"
-        payloads[relative] += b"Z" * delta
-        new_hash = hashlib.sha256(payloads[relative]).hexdigest()
-        for row in (scoped[1][0], aggregate[relative]):
-            row["bytes"] = len(payloads[relative])
-            row["sha256"] = new_hash
+        safe_bytes += b" " * delta
+        listing["runtime_status_sha256"] = hashlib.sha256(safe_bytes).hexdigest()
         listing_bytes = json.dumps(listing, sort_keys=True).encode()
         write_fixture_tar()
-        with tarfile.open(source, "r:") as archive:
-            assert source.stat().st_size - archive.offset == 10752
+        with tarfile.open(source, "r") as archive:
+            archive.getmembers()
+            end_of_members = archive.offset
+        expected_total = ((end_of_members + 1024 + 10239) // 10240) * 10240
+        assert end_of_members % 10240 == 9728
+        assert source.stat().st_size == expected_total
+        with source.open("rb") as stream:
+            stream.seek(end_of_members)
+            assert stream.read() == bytes(expected_total - end_of_members)
     receipt = {
         "schema": "clipper-private-chapter-recovery-created-v1",
         "archive_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
         "archive_bytes": source.stat().st_size,
         "manifest_sha256": hashlib.sha256(listing_bytes).hexdigest(),
     }
+    return safe, safe_bytes, receipt, len(aggregate)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "tamper_archive", "stream_fault"),
+    [
+        ("brief_only", False, "none"),
+        ("all_ready", False, "boundary_padding"),
+        ("brief_only", True, "none"),
+        ("inflight_empty", False, "none"),
+        ("never_started", False, "none"),
+        ("never_started", False, "wrong_root"),
+        ("all_ready", False, "wrong_root"),
+        ("unattested", False, "none"),
+        ("one_ready_one_never_started", False, "none"),
+        ("one_ready_one_never_started", False, "history_corroborated"),
+        ("one_ready_one_never_started", False, "history_contradicted"),
+        ("one_ready_one_never_started", False, "history_mismatched"),
+        ("one_ready_one_never_started", False, "history_malformed"),
+        ("one_complete_one_failed", False, "none"),
+        ("all_ready", False, "none"),
+        ("all_ready", False, "sync_failure"),
+        ("all_ready", False, "truncated"),
+        ("all_ready", False, "partial_exit"),
+        ("all_ready", False, "disconnect"),
+        ("all_ready", False, "wrong_receipt"),
+        ("all_ready", False, "wrong_size"),
+        ("all_ready", False, "extra"),
+        ("all_ready", False, "matched_junk"),
+        ("all_ready", False, "padding_flip"),
+        ("all_ready", False, "oversize"),
+        ("all_ready", False, "hung"),
+        ("all_ready", False, "fork_ignores_term"),
+        ("all_ready", False, "fork_signal"),
+        ("all_ready", False, "startup_soft"),
+        ("all_ready", False, "startup_hard"),
+        ("all_ready", False, "signal"),
+        ("all_ready", False, "foreign_identity"),
+    ],
+)
+def test_owner_deletion_requires_attested_chapter_recovery(
+    tmp_path: Path, scenario: str, tamper_archive: bool, stream_fault: str
+) -> None:
+    """No host: transfer TARs with incomplete and genuinely READY chapter checkpoints."""
+    source = tmp_path / "synthetic-private-outputs.tar"
+    artifact_root = tmp_path / "synthetic-host-root"
+    archive_root = tmp_path / "wrong-root" if stream_fault == "wrong_root" else artifact_root
+    created_at = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
+    safe, safe_bytes, receipt, recovered_count = _write_recovery_archive(
+        source,
+        artifact_root=archive_root,
+        scenario=scenario,
+        boundary_padding=stream_fault == "boundary_padding",
+    )
     response = tmp_path / "synthetic-remote-recovery-result.json"
     response.write_text(json.dumps(receipt), encoding="utf-8")
-    if scenario in {"brief_only", "one_complete_one_failed", "all_ready"}:
+    if stream_fault not in {"wrong_root", "sync_failure"} and scenario in {
+        "brief_only",
+        "one_complete_one_failed",
+        "all_ready",
+    }:
         # Exercise the owner's EXACT bounded Python TAR verifier in isolation;
         # the shell's fallback intentionally hides its private error details.
         content = _SCRIPT.read_text(encoding="utf-8")
@@ -536,7 +565,14 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
                 str(source),
                 str(tmp_path / "direct-retrieval-report.json"),
                 str(tmp_path / "direct-safe-status.json"),
+                str(tmp_path),
             ],
+            env={
+                **os.environ,
+                "PRIVATE_CHAPTER_ROOT": str(artifact_root),
+                "SUPERVISED_CODESPACE_ID": "12",
+                "SUPERVISED_CREATED_AT": created_at,
+            },
             capture_output=True,
             text=True,
             timeout=8,
@@ -650,12 +686,12 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
             "PRIVATE_CHAPTER_APPROVED_SHA": "f" * 40,
             "PRIVATE_CHAPTER_SUPERVISOR_PRIVATE_KEY": str(key),
             "PRIVATE_CHAPTER_SUPERVISOR_PUBLIC_KEY": str(public),
-            "PRIVATE_CHAPTER_ROOT": str(tmp_path / "synthetic-host-root"),
+            "PRIVATE_CHAPTER_ROOT": str(artifact_root),
             "PRIVATE_CHAPTER_RECOVERY_DIR": str(tmp_path / "owner-private-recovery"),
             "MOCK_ARCHIVE": str(source),
             "MOCK_RECEIPT": str(response),
             "MOCK_LOG": str(log),
-            "MOCK_CREATED": (datetime.now(UTC) - timedelta(minutes=5)).isoformat(),
+            "MOCK_CREATED": created_at,
             "MOCK_STOP": str(tmp_path / "synthetic-stopped"),
             "MOCK_TAMPER": "true" if tamper_archive else "false",
             "MOCK_TAMPERED_STREAM_SHA": str(tmp_path / "tampered-stream-sha"),
@@ -669,6 +705,61 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
         }
     )
     env.pop("CODESPACES", None)
+    folder = tmp_path / "owner-private-recovery/synthetic-private-host"
+    history_bytes = None
+    if scenario == "brief_only" or stream_fault.startswith("history_"):
+        folder.mkdir(mode=0o700, parents=True)
+        run_key = hashlib.sha256(created_at.encode()).hexdigest()
+        history_path = folder / f"owner-chapter-history-12-{run_key}.json"
+        started = {"1": "AWAITING_HUMAN_REVIEW"}
+        if stream_fault == "history_contradicted":
+            started["7"] = "MINING_IN_FLIGHT"
+        history_bytes = json.dumps(
+            {
+                "schema": "clipper-owner-private-chapter-history-v1",
+                "codespace_id": 12,
+                "created_at": created_at,
+                "artifact_root": str(
+                    tmp_path / "other-root"
+                    if stream_fault == "history_mismatched"
+                    else artifact_root
+                ),
+                "started_chapters": started,
+            }
+        ).encode()
+        if stream_fault == "history_malformed":
+            history_bytes = b"{"
+        history_path.write_bytes(history_bytes)
+    if stream_fault == "sync_failure":
+        # Pass all Python calls through unchanged except the real publication
+        # process. Capture its raw stdout before the shell can discard it.
+        python_wrapper = fake_bin / "python3"
+        python_wrapper.write_text(
+            f"#!{sys.executable}\n"
+            "import os,pathlib,subprocess,sys\n"
+            "args=sys.argv[1:]\n"
+            'if args[:1] != ["-c"] or \'print(report["attestation_status"])\' not in args[1]:\n'
+            "    os.execv(sys.executable, [sys.executable, *args])\n"
+            "inject = '''import errno, os, pathlib\n"
+            "real_fsync = os.fsync\n"
+            "def fail_root_sync(fd):\n"
+            "    path = pathlib.Path(os.readlink(f'/proc/self/fd/{fd}'))\n"
+            "    if path == pathlib.Path(os.environ['MOCK_SYNC_ROOT']):\n"
+            "        assert (path / 'recovery-current').is_symlink()\n"
+            "        (path / 'sync-failed').touch()\n"
+            "        raise OSError(errno.EIO, 'synthetic destination fsync failure')\n"
+            "    real_fsync(fd)\n"
+            "os.fsync = fail_root_sync\n"
+            "'''\n"
+            "args[1] = inject + args[1]\n"
+            "result = subprocess.run([sys.executable, *args], stdout=subprocess.PIPE)\n"
+            "pathlib.Path(os.environ['MOCK_SYNC_ROOT'], 'publication-stdout').write_bytes(result.stdout)\n"
+            "sys.stdout.buffer.write(result.stdout)\n"
+            "sys.exit(result.returncode)\n",
+            encoding="utf-8",
+        )
+        python_wrapper.chmod(0o700)
+        env["MOCK_SYNC_ROOT"] = str(folder)
     script = _SCRIPT
     if stream_fault == "oversize":
         # Smaller test-only cap and 1KiB blocks exercise *midstream* writes
@@ -776,32 +867,70 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
             time.sleep(0.02)
         assert not running(), f"SSH descendant {pid} survived owner timeout/signal"
     actions = log.read_text(encoding="utf-8")
+    if stream_fault == "sync_failure":
+        assert (folder / "publication-stdout").read_bytes() == b""
+        assert (folder / "sync-failed").is_file()
+        assert result.returncode == 2
+        assert "api -X POST" in actions and "api -X DELETE" not in actions
+        assert "EXTERNAL_SUPERVISOR_HOST_PRESERVED_RECOVERY_UNAVAILABLE" in result.stderr
+        assert list(folder.glob("preserved-*/host-preserved.json"))
+        return
     if stream_fault == "foreign_identity":
         assert "exec cat -- " not in actions
-        assert "api -X DELETE" not in actions and "api -X POST" not in actions
+        assert "api -X DELETE" not in actions and "api -X POST" in actions
         assert not list((tmp_path / "owner-private-recovery").rglob("chapter-recovery.tar"))
         return
-    assert "api -X POST" in actions and "api -X DELETE" in actions
+    archive_verified = (
+        not tamper_archive
+        and (stream_fault in {"none", "boundary_padding"} or stream_fault.startswith("history_"))
+        and scenario != "unattested"
+    )
+    deletion_allowed = archive_verified and (
+        scenario == "all_ready" or stream_fault == "history_corroborated"
+    )
+    assert "api -X POST" in actions
+    assert ("api -X DELETE" in actions) is deletion_allowed, result.stderr
     assert "codespace cp" not in "\n".join(
         call for call in actions.splitlines() if "chapter-recovery.tar" in call
     )
     if stream_fault not in {"startup_soft", "startup_hard"}:
         assert " -T " in actions and "exec cat -- " in actions
-    folder = tmp_path / "owner-private-recovery/synthetic-private-host"
+    if history_bytes is not None:
+        assert history_path.read_bytes() == history_bytes
     verification = json.loads((folder / "retrieval-verification.json").read_bytes())
-    cleanup = json.loads((folder / "host-cleanup-verification.json").read_bytes())
-    assert cleanup["host_stop_verified"] is True
-    assert cleanup["host_deletion_verified"] is True
+    if scenario == "unattested":
+        assert verification["attestation_status"] == "UNATTESTED_INVENTORY_REJECTED"
+        assert (
+            "EXTERNAL_SUPERVISOR_RECOVERY_ATTESTATION=UNATTESTED_INVENTORY_REJECTED"
+            in result.stderr
+        )
+    if deletion_allowed:
+        cleanup = json.loads((folder / "host-cleanup-verification.json").read_bytes())
+        assert cleanup["host_stop_verified"] is True
+        assert cleanup["host_deletion_verified"] is True
+    else:
+        (preserved,) = folder.glob("preserved-*/host-preserved.json")
+        evidence = json.loads(preserved.read_bytes())
+        assert evidence["created_at"] == env["MOCK_CREATED"]
+        assert evidence["reason_code"] == "RECOVERY_UNAVAILABLE_HOST_PRESERVED"
     assert verification["retrieval_status"] == (
         "INCOMPLETE"
-        if tamper_archive or stream_fault not in {"none", "boundary_padding"}
+        if not archive_verified
         else "VERIFIED_PRIVATE_ARCHIVE"
-        if scenario == "all_ready"
+        if deletion_allowed
         else "VERIFIED_PRIVATE_ARCHIVE_PARTIAL"
     ), (result.stderr, verification)
-    if not tamper_archive and stream_fault in {"none", "boundary_padding"}:
+    if archive_verified:
         expected = {
             "brief_only": ({"1": "PARTIAL_OUTPUTS", "7": "NOT_STARTED"}, "PARTIAL"),
+            "never_started": ({"1": "INCOMPLETE", "7": "INCOMPLETE"}, "NONE"),
+            "one_ready_one_never_started": (
+                {
+                    "1": "READY_OUTPUTS_VERIFIED",
+                    "7": "NOT_STARTED" if deletion_allowed else "INCOMPLETE",
+                },
+                "COMPLETE" if deletion_allowed else "PARTIAL",
+            ),
             "inflight_empty": ({"1": "CHECKPOINT_ONLY", "7": "CHECKPOINT_ONLY"}, "NONE"),
             "one_complete_one_failed": (
                 {"1": "READY_OUTPUTS_VERIFIED", "7": "INCOMPLETE"},
@@ -814,13 +943,34 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
         }
         assert verification["archive_integrity_status"] == "VERIFIED"
         assert verification["chapters"] == expected[scenario][0]
+        if scenario == "one_ready_one_never_started":
+            assert verification["not_started_claims"] == {
+                "7": {
+                    "none": "REJECTED_HISTORY_MISSING",
+                    "history_corroborated": "CORROBORATED_BY_OWNER_HISTORY",
+                    "history_contradicted": "REJECTED_OWNER_RECORDED_START",
+                    "history_mismatched": "REJECTED_HISTORY_IDENTITY_MISMATCH",
+                    "history_malformed": "REJECTED_HISTORY_MALFORMED",
+                }[stream_fault]
+            }
+            if not deletion_allowed:
+                assert result.returncode == 2
+        assert verification["codespace_id"] == 12
+        assert verification["created_at"] == created_at
+        assert verification["artifact_root"] == str(artifact_root)
+        assert verification["uncovered_chapters"] == [
+            label
+            for label, state in expected[scenario][0].items()
+            if state not in {"READY_OUTPUTS_VERIFIED", "NOT_STARTED"}
+        ]
+        assert verification["attestation_status"] == (
+            "OUTPUTS_ATTESTED" if deletion_allowed else "CHAPTER_COVERAGE_INCOMPLETE"
+        )
         assert verification["output_scope"] == expected[scenario][1]
         assert verification["host_cleanup_status"] == "NOT_YET_REST_VERIFIED"
-        assert verification["recovered_file_count"] == len(aggregate)
+        assert verification["recovered_file_count"] == recovered_count
         assert verification["retrieval_status"] == (
-            "VERIFIED_PRIVATE_ARCHIVE"
-            if scenario == "all_ready"
-            else "VERIFIED_PRIVATE_ARCHIVE_PARTIAL"
+            "VERIFIED_PRIVATE_ARCHIVE" if deletion_allowed else "VERIFIED_PRIVATE_ARCHIVE_PARTIAL"
         )
         if scenario == "inflight_empty":
             assert verification["recovered_file_count"] == 0
@@ -832,10 +982,15 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
                     )
                     == 1
                 )
-    assert (folder / "chapter-recovery.tar").exists() is (
-        not tamper_archive and stream_fault in {"none", "boundary_padding"}
-    )
-    assert not list(folder.glob(".recovery-stage.*"))
+    assert (folder / "chapter-recovery.tar").exists() is archive_verified
+    stages = list(folder.glob(".recovery-stage.*"))
+    if tamper_archive or stream_fault in {"padding_flip", "wrong_receipt", "wrong_size"}:
+        assert len(stages) == 1
+        assert (stages[0] / "chapter-recovery.tar").is_file()
+        if stream_fault == "padding_flip":
+            assert (stages[0] / "chapter-recovery.tar").stat().st_size == source.stat().st_size
+    if archive_verified:
+        assert not stages
     if stream_fault == "oversize":
         assert int((tmp_path / "max-staged-size").read_text()) == 4096
     if stream_fault in {"hung", "signal", "oversize", "partial_exit"}:
@@ -850,7 +1005,7 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
     if stream_fault in {"truncated", "partial_exit", "wrong_receipt", "disconnect"}:
         assert "clipper.books.chapter_host status" in actions
         assert json.loads((folder / "safe-recovery-status.json").read_bytes()) == safe
-        assert "api -X DELETE" in actions
+        assert "api -X DELETE" not in actions
     assert "fabricated fixture text" not in result.stdout + result.stderr
     assert "PRIVATE_SYNTHETIC_CANARY" not in result.stdout + result.stderr
     assert (folder.stat().st_mode & 0o077) == 0
@@ -871,12 +1026,12 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
         previous_pointer = os.readlink(folder / "recovery-current")
         injected = tmp_path / "promotion-fails-supervisor.sh"
         original_supervisor = _SCRIPT.read_text(encoding="utf-8")
-        injection_point = "os.replace(stage, root / bundle)\n# This is the sole commit point"
+        injection_point = "os.replace(stage, root / bundle)\n"
         assert injection_point in original_supervisor
         injected.write_text(
             original_supervisor.replace(
                 injection_point,
-                "os.replace(stage, root / bundle)\nraise SystemExit(91)\n# This is the sole commit point",
+                injection_point + "raise SystemExit(91)\n",
                 1,
             ),
             encoding="utf-8",
@@ -892,7 +1047,7 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
             check=False,
         )
         assert failed_promotion.returncode != 0
-        assert "api -X DELETE" in log.read_text()
+        assert "api -X DELETE" not in log.read_text()
         assert os.readlink(folder / "recovery-current") == previous_pointer
         assert all((folder / name).read_bytes() == body for name, body in baseline.items())
         assert "PRIVATE_SYNTHETIC_CANARY" not in (failed_promotion.stdout + failed_promotion.stderr)
@@ -904,10 +1059,8 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
         promotion_signal.write_text(
             original_supervisor.replace(
                 injection_point,
-                "os.replace(stage, root / bundle)\n"
-                'pathlib.Path(os.environ["MOCK_PROMOTION_MARK"]).touch()\n'
-                "import time\ntime.sleep(120)\n"
-                "# This is the sole commit point",
+                injection_point + 'pathlib.Path(os.environ["MOCK_PROMOTION_MARK"]).touch()\n'
+                "import time\ntime.sleep(120)\n",
                 1,
             ),
             encoding="utf-8",
@@ -936,7 +1089,7 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
                 interrupted.communicate(timeout=5)
         assert os.readlink(folder / "recovery-current") == previous_pointer
         assert all((folder / name).read_bytes() == body for name, body in baseline.items())
-        assert "api -X DELETE" in log.read_text()
+        assert "api -X DELETE" not in log.read_text()
         assert "PRIVATE_SYNTHETIC_CANARY" not in signal_out + signal_err
         # Drive the REAL supervisor loop through one successful heartbeat,
         # a verified owner-private partial archive, then a later failed
@@ -1004,7 +1157,7 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
         safe_phase = json.loads((folder / "owner-safe-phase.json").read_text())
         assert safe_phase["chapters"] == {
             "1": "AWAITING_HUMAN_REVIEW",
-            "7": "NOT_STARTED",
+            "7": "UNOBSERVED",
         }
         assert safe_phase["codespace_id"] == 12
         exit_reason = json.loads((folder / "owner-exit-reason.json").read_text())
@@ -1015,7 +1168,7 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
         # below rather than attributing the previous failure to this run.
         assert "fabricated fixture text" not in first.stdout + first.stderr
         # A failed *next* checkpoint must not replace or damage the verified
-        # owner-private first snapshot. REST DELETE remains independent.
+        # owner-private first snapshot. The unconfirmed recovery must withhold DELETE.
         stopped.unlink(missing_ok=True)
         counter.unlink(missing_ok=True)
         env["MOCK_TAMPER"] = "true"
@@ -1033,7 +1186,7 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
         assert tampered_hash != hashlib.sha256(source.read_bytes()).hexdigest()
         assert json.loads(pointer_path.read_text()) == pointer
         assert (verified / "chapter-recovery.tar").read_bytes() == source.read_bytes()
-        assert "api -X DELETE" in log.read_text()
+        assert "api -X DELETE" not in log.read_text()
         assert "fabricated fixture text" not in second.stdout + second.stderr
 
         # Distinguishing transport failure: start the GH heartbeat counter at
@@ -1068,16 +1221,18 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
         assert latest_failure["exit_code"] == 3
         copy_exit = json.loads((folder / "owner-exit-reason.json").read_text())
         assert copy_exit["most_recent_recorded_failed_operation"] == "heartbeat_publish"
-        assert copy_exit["original_exit_code"] == transport_failed.returncode
+        assert transport_failed.returncode == 2
+        assert copy_exit["original_exit_code"] == 3
         assert json.loads(pointer_path.read_text()) == pointer
         assert (verified / "chapter-recovery.tar").read_bytes() == source.read_bytes()
-        assert "api -X DELETE" in log.read_text()
+        assert "api -X DELETE" not in log.read_text()
         assert "fabricated fixture text" not in transport_failed.stdout + transport_failed.stderr
 
         # A legitimate, integrity-verified status-only EMPTY TAR is not an
         # output checkpoint. It must not supersede the earlier real brief.
         empty_safe = {
             "schema": "clipper-private-chapter-safe-recovery-v1",
+            "artifact_root": str(artifact_root),
             "status": "PRIVATE_CHAPTER_RECOVERY_CHECKPOINT_ONLY",
             "chapters": {
                 str(n): {
@@ -1152,7 +1307,7 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
         assert all(
             (folder / name).read_bytes() == body for name, body in direct_before_empty.items()
         )
-        assert "api -X DELETE" in log.read_text()
+        assert "api -X DELETE" not in log.read_text()
         assert "fabricated fixture text" not in empty_run.stdout + empty_run.stderr
 
         # Two individually successful 7-second optional I/O calls previously
@@ -1197,7 +1352,7 @@ def test_owner_recovery_hash_verification_is_independent_of_rest_deletion(
         assert len(heartbeat_times) >= 2
         assert 0 < heartbeat_times[1] - heartbeat_times[0] < 20
         assert json.loads(pointer_path.read_text()) == pointer
-        assert "api -X DELETE" in log.read_text()
+        assert "api -X DELETE" not in log.read_text()
         assert "fabricated fixture text" not in slow_run.stdout + slow_run.stderr
 
 
@@ -1432,6 +1587,7 @@ def test_external_supervisor_bootstrap_real_shell_consumer(tmp_path: Path, scena
         "      if mode=='foreign_available_repo': repo='foreign/repo'\n"
         "      if mode=='foreign_available_shape': cpus=8\n"
         "      if mode=='foreign_available_created': created='2020-01-01T00:00:00Z'\n"
+        "  if pathlib.Path(os.environ['MOCK_STOP']).exists(): state='Stopped'\n"
         "  print(json.dumps({'id':host_id,'name':name,"
         "'created_at':created,'state':state,"
         "'repository':{'full_name':repo},"
@@ -1537,7 +1693,7 @@ def test_external_supervisor_bootstrap_real_shell_consumer(tmp_path: Path, scena
         assert elapsed < 25, (scenario, elapsed, result.stderr)
     actions = log.read_text(encoding="utf-8")
     if scenario == "free_grant_reserve_cleanup":
-        assert result.returncode == 0
+        assert result.returncode == 2
         assert "CLEANUP_RESERVE" in result.stderr
     else:
         assert result.returncode != 0
@@ -1559,7 +1715,7 @@ def test_external_supervisor_bootstrap_real_shell_consumer(tmp_path: Path, scena
         "rest_initial_unavailable",
         "rest_initial_malformed",
     }
-    assert "api -X DELETE" in actions or never_verified or expired_invalid_grant, result.stderr
+    assert "api -X DELETE" not in actions, result.stderr
     if never_verified:
         assert "api -X POST" not in actions
         assert "api -X DELETE" not in actions
@@ -1577,7 +1733,7 @@ def test_external_supervisor_bootstrap_real_shell_consumer(tmp_path: Path, scena
             # No invalid-grant extension beyond the independently safe clock.
             assert "api -X DELETE" not in actions
         else:
-            assert "api -X DELETE" in actions
+            assert "api -X DELETE" not in actions
             assert "api -X POST" in actions
     if scenario == "identity_swap":
         assert "api -X DELETE" not in actions
@@ -1607,7 +1763,7 @@ def test_external_supervisor_bootstrap_real_shell_consumer(tmp_path: Path, scena
         assert "BOOTSTRAP_STATE_REST_DISALLOWED_STATE" in result.stderr
         assert "CONFIRMED_MISMATCH" not in result.stderr
         assert "api -X POST" in actions
-        assert "api -X DELETE" in actions
+        assert "api -X DELETE" not in actions
         assert "codespace ssh" not in actions
         assert "codespace cp" not in actions
     if scenario == "hung_ssh":
@@ -1735,7 +1891,7 @@ except (ValueError, TypeError, KeyError):
         assert "codespace ssh" in old_calls, (scenario, vulnerable.stderr, old_calls)
         assert "mkdir -p" in old_calls
         assert "codespace cp" not in old_calls
-        assert "api -X DELETE" in old_calls
+        assert "api -X DELETE" not in old_calls
     for forbidden in (
         "pip install",
         "chapter_host brief",
@@ -1882,7 +2038,7 @@ def test_signal_during_local_preflight_retains_exact_id_cleanup_clock(
     # The parent was signaled while the subprocess was held; Bash may defer
     # the TERM trap until its bounded local command returns. A subsequently
     # replaced REST identity must keep the existing fail-closed exit code 2.
-    assert child.returncode == (2 if identity_swapped else 143), (stdout, stderr)
+    assert child.returncode == 2, (stdout, stderr)
     assert "EXTERNAL_SUPERVISOR_SIGNAL_TERM_CLEANUP_REQUIRED" in stderr
     calls = gh_log.read_text(encoding="utf-8")
     assert "codespace ssh" not in calls and "codespace cp" not in calls
@@ -1892,8 +2048,8 @@ def test_signal_during_local_preflight_retains_exact_id_cleanup_clock(
         assert "REJECTED_HOST_IDENTITY_NO_DESTRUCTIVE_CALL" in stderr
     else:
         assert "api -X POST" in calls
-        assert "api -X DELETE" in calls
-        assert "EXTERNAL_SUPERVISOR_HOST_" in stdout
+        assert "api -X DELETE" not in calls
+        assert "HOST_PRESERVED_RECOVERY_UNAVAILABLE" in stderr
         assert "TOTAL_DEADLINE_EXPIRED" not in stderr
     journal = private / "synthetic-approved"
     first = json.loads((journal / "owner-first-failure.json").read_text())
@@ -2082,7 +2238,8 @@ def test_heartbeat_stream_shell_transport_atomic_ack_and_cleanup(tmp_path: Path,
     elapsed = time.monotonic() - started
     assert elapsed < 30, (mode, elapsed, stderr)
     actions = log.read_text(encoding="utf-8")
-    assert "api -X DELETE" not in actions if mode == "foreign_host" else "api -X DELETE" in actions
+    assert "HOST_DELETION_REST_VERIFIED" not in stdout
+    assert "api -X DELETE" not in actions
     if mode == "foreign_host":
         assert "api -X POST" not in actions
         assert not entered.exists()
@@ -2091,7 +2248,7 @@ def test_heartbeat_stream_shell_transport_atomic_ack_and_cleanup(tmp_path: Path,
         return
     if mode == "near_deadline":
         assert "codespace ssh" not in actions and not entered.exists()
-        assert rc == 0
+        assert rc == 2
         assert "CLEANUP_RESERVE" in stderr
         return
     assert "api -X POST" in actions
@@ -2104,8 +2261,8 @@ def test_heartbeat_stream_shell_transport_atomic_ack_and_cleanup(tmp_path: Path,
     )
     assert "SYNTHETIC_PRIVATE_ONLY" not in actions
     if mode in {"hung", "signal"}:
-        assert rc == (143 if mode == "signal" else 124), (rc, stderr)
-        assert "EXTERNAL_SUPERVISOR_HOST_" in stdout
+        assert rc == 2, (rc, stderr)
+        assert "HOST_PRESERVED_RECOVERY_UNAVAILABLE" in stderr
         assert "heartbeat-envelope.json" not in [
             p.name for p in remote_root.rglob("*") if p.is_file()
         ]
@@ -2118,7 +2275,7 @@ def test_heartbeat_stream_shell_transport_atomic_ack_and_cleanup(tmp_path: Path,
         published = list(remote_root.rglob("external-supervisor-heartbeat-envelope.json"))
         assert not published, published
     elif mode in {"disconnect", "healthy_then_disconnect", "slow_then_disconnect"}:
-        assert rc == 3, (rc, stderr)
+        assert rc == 2, (rc, stderr)
     if mode in {"healthy_then_disconnect", "slow_then_disconnect", "out_of_order_ack"}:
         assert int(publish_counter.read_text()) == 2
         assert len(first_ack.read_text().strip()) == 68  # ACK: plus 64 hex.
@@ -2486,3 +2643,259 @@ def test_exact_recovery_receiver_normal_eof_retires_non_stdout_descendants(
         if group.exists():
             with suppress(ProcessLookupError):
                 os.killpg(int(group.read_text()), signal.SIGKILL)
+
+
+def test_owner_phase_poll_preserves_started_history_across_restart(tmp_path: Path) -> None:
+    shell = _SCRIPT.read_text(encoding="utf-8")
+    poll = shell.split("poll_safe_phase() (", 1)[1].split("\n)\n", 1)[0]
+    target = tmp_path / "owner-safe-phase.json"
+    source = tmp_path / "mock-status.json"
+    artifact_root = str(tmp_path / "artifacts")
+    never_started = {
+        "recovery_state": "NEVER_STARTED",
+        "last_subphase": "NOT_STARTED",
+        "runtime_journal_status": "NOT_STARTED",
+        "retrieval_status": "NOT_ATTEMPTED",
+        "last_verified_artifact_identities": {},
+    }
+
+    def observe(chapter_one: dict[str, object], root: str = artifact_root) -> int:
+        source.write_text(
+            json.dumps(
+                {
+                    "schema": "clipper-private-chapter-safe-recovery-v1",
+                    "artifact_root": root,
+                    "status": "PRIVATE_CHAPTER_RECOVERY_CHECKPOINT_ONLY",
+                    "files_retrieved": False,
+                    "publish_eligible": False,
+                    "chapters": {"1": chapter_one, "7": never_started},
+                }
+            ),
+            encoding="utf-8",
+        )
+        return subprocess.run(
+            [
+                "bash",
+                "-c",
+                "set -eu\n"
+                "journal_ready=1; recovery_allowed=1; CODESPACE_NAME=mock\n"
+                'session="$1"; journal_dir="$1"\n'
+                'critical() { cat "$session/mock-status.json"; }\n'
+                'bounded() { "$@"; }\n'
+                "identity_matches() { return 0; }\n"
+                f"poll_safe_phase() ({poll}\n)\npoll_safe_phase",
+                "poll-test",
+                str(tmp_path),
+            ],
+            env={
+                **os.environ,
+                "SUPERVISED_CODESPACE_ID": "12",
+                "SUPERVISED_CREATED_AT": "2026-01-01T00:00:00Z",
+                "PRIVATE_CHAPTER_ROOT": artifact_root,
+            },
+            capture_output=True,
+            check=False,
+            timeout=5,
+        ).returncode
+
+    started = {
+        **never_started,
+        "recovery_state": "IN_FLIGHT",
+        "last_subphase": "MINING_IN_FLIGHT",
+        "runtime_journal_status": "MINING_IN_FLIGHT",
+    }
+    assert observe(started) == 0
+    target.unlink()  # Restart can reconstruct the phase record from durable history.
+    assert observe(never_started) == 0
+    assert observe(never_started, "/different-root") == 2
+    (history,) = tmp_path.glob("owner-chapter-history-12-*.json")
+    saved = json.loads(history.read_text())
+    assert saved["artifact_root"] == artifact_root
+    assert saved["created_at"] == "2026-01-01T00:00:00Z"
+    assert saved["started_chapters"] == {"1": "MINING_IN_FLIGHT"}
+    assert json.loads(target.read_text())["chapters"] == {
+        "1": "MINING_IN_FLIGHT",
+        "7": "UNOBSERVED",
+    }
+
+
+_GUARD_START = "# Never destroy the last copy of a chapter."
+_GUARD_END = "  # Even a hung STOP cannot consume the last DELETE slot"
+
+
+def _guard_script() -> str:
+    shell = _SCRIPT.read_text(encoding="utf-8")
+    block = shell.split(_GUARD_START, 1)[1].split(_GUARD_END, 1)[0]
+    return (
+        "set -u\n"
+        'deadline_epoch="$1"\n'
+        'recovery_allowed="$2"\n'
+        'cleanup_only="$3"\n'
+        'phase_status="$4"\n'
+        'recovery_result="$5"\n'
+        "stop_verified=1\n"
+        'recovery_attestation=""\n'
+        'chapter_outputs_in_flight() { return "$phase_status"; }\n'
+        'recover_private() { printf "%s" "$recovery_result"; }\n'
+        "preserve_session_record() { :; }\n"
+        "identity_matches() { return 0; }\n"
+        "# GUARD " + block + "\n"
+        "echo TEARDOWN_CONTINUED\n"
+        "exit 0\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("phase_status", "recovery_result", "recovery_allowed", "cleanup_only", "slack", "exit_code"),
+    [
+        (0, "", 1, 0, 100, 2),
+        (0, "OUTPUTS_ATTESTED", 1, 0, 100, 0),
+        (1, "", 1, 0, 100, 2),
+        (1, "NEVER_STARTED", 1, 0, 100, 2),
+        (2, "", 1, 0, 100, 2),
+        (0, "OUTPUTS_ATTESTED", 0, 0, 100, 2),
+        (0, "OUTPUTS_ATTESTED", 1, 1, 100, 2),
+        (0, "OUTPUTS_ATTESTED", 1, 0, 61, 2),
+        (0, "OUTPUTS_ATTESTED", 1, 0, 45, 2),
+    ],
+)
+def test_unconfirmed_recovery_with_outputs_in_flight_withholds_the_delete(
+    tmp_path: Path,
+    phase_status: int,
+    recovery_result: str,
+    recovery_allowed: int,
+    cleanup_only: int,
+    slack: int,
+    exit_code: int,
+) -> None:
+    """Unknown or possible outputs require complete recovery and enough time."""
+    script = tmp_path / "guard.sh"
+    script.write_text(_guard_script(), encoding="utf-8")
+    deadline = int(time.time()) + slack
+    result = subprocess.run(
+        [
+            "bash",
+            str(script),
+            str(deadline),
+            str(recovery_allowed),
+            str(cleanup_only),
+            str(phase_status),
+            recovery_result,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == exit_code, result.stderr
+    if exit_code == 2:
+        assert "EXTERNAL_SUPERVISOR_HOST_PRESERVED_RECOVERY_UNAVAILABLE" in result.stderr
+        assert "TEARDOWN_CONTINUED" not in result.stdout
+    else:
+        assert "TEARDOWN_CONTINUED" in result.stdout
+
+
+def test_preservation_keeps_each_attempt_and_copies_only_matching_phase(tmp_path: Path) -> None:
+    shell = _SCRIPT.read_text(encoding="utf-8")
+    helper = shell.split("preserve_session_record() {", 1)[1].split("\n}\n", 1)[0]
+    journal = tmp_path / "journal"
+    scratch = tmp_path / "scratch"
+    journal.mkdir()
+    scratch.mkdir()
+    created = "2026-01-01T00:00:00Z"
+    phase = {
+        "schema": "clipper-owner-private-safe-phase-v1",
+        "codespace_id": 12,
+        "created_at": created,
+        "chapters": {"1": "READY", "7": "NOT_STARTED"},
+    }
+    (journal / "owner-safe-phase.json").write_text(json.dumps(phase), encoding="utf-8")
+    for reason, host_id, created_at in (
+        ("FIRST", 12, created),
+        ("SECOND", 12, created),
+        ("NEW_HOST", 13, "2026-01-02T00:00:00Z"),
+    ):
+        (scratch / "rest-failure-category").write_text(reason, encoding="utf-8")
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'bounded() { "$@"; }\n'
+                "preserve_session_record() {" + helper + "\n}\n"
+                'owner_recovery_safe=1; journal_dir="$1"; session="$2"\n'
+                'preserve_session_record "$3"',
+                "preservation-test",
+                str(journal),
+                str(scratch),
+                reason,
+            ],
+            env={
+                **os.environ,
+                "CODESPACE_NAME": "synthetic-host",
+                "SUPERVISED_CODESPACE_ID": str(host_id),
+                "SUPERVISED_CREATED_AT": created_at,
+            },
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert f"PRESERVED_SESSION_DIR={scratch}" in result.stderr
+    records = list(journal.glob("preserved-*/host-preserved.json"))
+    assert len(records) == 3
+    seen = set()
+    for record in records:
+        data = json.loads(record.read_bytes())
+        reason = data["reason_code"]
+        seen.add(reason)
+        identity = hashlib.sha256(data["created_at"].encode()).hexdigest()
+        assert record.parent.name.startswith(f"preserved-{data['codespace_id']}-{identity}-")
+        assert (record.parent / "rest-failure-category").read_text(encoding="utf-8") == reason
+        copied_phase = record.parent / "owner-safe-phase.json"
+        if reason == "NEW_HOST":
+            assert not copied_phase.exists()
+        else:
+            assert json.loads(copied_phase.read_bytes()) == phase
+    assert seen == {"FIRST", "SECOND", "NEW_HOST"}
+
+
+@pytest.mark.parametrize("failure", ["transfer", "identity", "verification", "promotion"])
+def test_failed_checkpoint_keeps_nested_transfer_stage(tmp_path: Path, failure: str) -> None:
+    shell = _SCRIPT.read_text(encoding="utf-8")
+    checkpoint = shell.split("checkpoint_private() (", 1)[1].split(
+        "\n)\n\nwrite_owner_cleanup_status()", 1
+    )[0]
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            """
+set -eu
+journal_dir="$1"
+failure="$2"
+journal_ready=1
+recovery_allowed=1
+deadline_epoch="$(( $(date -u +%s) + 300 ))"
+identity_matches() { [[ "$failure" != identity || ! -f "$journal_dir/transferred" ]]; }
+recover_private() {
+  mkdir "$SNAPSHOT_STAGE_DIR/.recovery-stage.synthetic"
+  printf 'received bytes' >"$SNAPSHOT_STAGE_DIR/.recovery-stage.synthetic/chapter-recovery.tar"
+  touch "$journal_dir/transferred"
+  [[ "$failure" != transfer ]]
+}
+critical() { [[ "$failure" != verification ]]; }
+mv() { return 1; }
+checkpoint_private() ("""
+            + checkpoint
+            + "\n)\ncheckpoint_private",
+            "checkpoint-cleanup-test",
+            str(tmp_path),
+            failure,
+        ],
+        capture_output=True,
+        check=False,
+        timeout=5,
+    )
+    assert result.returncode == 2, result.stderr
+    (archive,) = tmp_path.glob(".snapshot-stage.*/.recovery-stage.*/chapter-recovery.tar")
+    assert archive.read_bytes() == b"received bytes"

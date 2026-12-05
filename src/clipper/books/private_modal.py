@@ -112,6 +112,23 @@ def close_client(client: Any) -> bool:
     return True
 
 
+FP8_KERNEL_REPO = "kernels-community/finegrained-fp8"
+FP8_KERNEL_V4_COMMIT = "d46ff509c2cad46f4390ca41fe9d7dcbb1559d92"
+
+
+def _kernel_prefetch_commands(profile_name: str) -> tuple[str, ...]:
+    """Build-time (network allowed) download of the one pinned Hub kernel an FP8 profile
+    needs, so the network-blocked run loads it from the image cache. No-op otherwise."""
+    if "fp8" not in profile_name:
+        return ()
+    program = (
+        "from huggingface_hub import snapshot_download; "
+        f"p = snapshot_download({FP8_KERNEL_REPO!r}, repo_type='kernel', revision='v4'); "
+        f"assert p.rstrip('/').endswith({FP8_KERNEL_V4_COMMIT!r}), p"
+    )
+    return (f"python -c {shlex.quote(program)}",)
+
+
 def _snapshot_command(profile_name: str) -> str:
     """Shell command that pre-downloads the pinned snapshot for one profile.
 
@@ -155,7 +172,9 @@ def _execute_in_container(
         raise RuntimeError("remote source commit mismatch")
     import os
 
-    os.environ["CLIPPER_QWEN_DEVICE"] = "cuda" if manifest["accelerator"] == "L4" else "cpu"
+    os.environ["CLIPPER_QWEN_DEVICE"] = (
+        "cuda" if manifest["accelerator"] in ("L4", "L4:2") else "cpu"
+    )
     report, raw = execute_private_phase(
         manifest,
         packet,
@@ -255,10 +274,13 @@ def factory(
         'test -z "$(git -C /opt/clipper status --porcelain=v1 --untracked-files=all)"'
     )
     profile = profile or model_profile.get(model_profile.DEFAULT_PROFILE)
-    gpu = manifest["accelerator"] == "L4"
+    gpu = manifest["accelerator"] in ("L4", "L4:2")
+    # The FP8 profile needs torch.float8_e8m0fnu (torch >= 2.7) and the Hub kernel needs
+    # triton >= 3.5 (JITFunction exported from triton.runtime.autotuner), shipped with torch 2.9.
+    torch_version = "2.9.0" if "fp8" in profile.name else "2.6.0"
     torch_install = (
-        # PyPI's torch 2.6.0 wheel carries its own CUDA 12.4 runtime libraries.
-        "python -m pip install --no-cache-dir torch==2.6.0"
+        # PyPI torch wheels carry their own CUDA runtime libraries.
+        f"python -m pip install --no-cache-dir torch=={torch_version}"
         if gpu
         else "python -m pip install --no-cache-dir "
         "--index-url https://download.pytorch.org/whl/cpu torch==2.6.0+cpu"
@@ -276,10 +298,12 @@ def factory(
             f"transformers=={profile.transformers_requirement}",
             f"huggingface_hub=={profile.huggingface_hub_requirement}",
             "lm-format-enforcer==0.11.3",
+            *(("kernels==0.18.3",) if "fp8" in profile.name else ()),
         )
         .run_commands(torch_install)
         .env({"PYTHONPATH": "/opt/clipper/src", "HF_HOME": "/opt/hf"})
         .run_commands(_snapshot_command(profile.name))
+        .run_commands(*_kernel_prefetch_commands(profile.name))
         .env({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"})
     )
     app = modal.App(include_source=False)
@@ -291,7 +315,7 @@ def factory(
         include_source=False,
         cpu=(4, 4),
         memory=(16384, 16384),
-        gpu="L4" if gpu else None,
+        gpu=manifest["accelerator"] if gpu else None,
         block_network=True,
         restrict_modal_access=restrict_access,
         single_use_containers=True,

@@ -22,6 +22,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from io import BytesIO
 from pathlib import Path
+from time import monotonic, sleep
 from typing import Any, cast
 from uuid import uuid4
 
@@ -45,6 +46,10 @@ from .orchestrator import BookOrchestrator
 BATCH_SCHEMA = "clipper-two-private-chapter-codespace-v2"
 DEADLINE_SECONDS = 7200
 CLEANUP_RESERVE_SECONDS = 300
+# Give journal writers time to finish without letting a live run stall recovery.
+# Two chapter waits consume at most 2 seconds of the 8-second supervisor operation cap.
+RECOVERY_PHASE_LOCK_TIMEOUT_SECONDS = 1.0
+RECOVERY_PHASE_LOCK_BUSY = "Could not attest chapter inventory because the phase lock is busy."
 # Set only after a fresh REST + signature check. A caller's environment is not
 # a source of authority for longer runtimes.
 _VERIFIED_CLOCK: ContextVar[tuple[datetime, datetime] | None] = ContextVar(
@@ -68,6 +73,10 @@ class PrivateHostStop(ValueError):
 
 class RecoveryAuditContractMismatch(PrivateHostStop):
     """The journal cannot attest an audit under the active contract."""
+
+
+class RecoveryPhaseLockBusy(PrivateHostStop):
+    """The archive could not acquire the phase lock within its recovery timeout."""
 
 
 def _current_audit_contract() -> str:
@@ -392,9 +401,7 @@ def _phase_head(root: Path, number: int) -> Path:
 
 
 @contextmanager
-def _phase_lock(root: Path, number: int) -> Iterator[None]:
-    """Exclusive process-level claim around read/append/committed-head updates."""
-    import fcntl
+def _phase_lock_fd(root: Path, number: int) -> Iterator[int]:
     import stat
 
     folder = root / "book-candidates/private-host"
@@ -404,10 +411,41 @@ def _phase_lock(root: Path, number: int) -> Iterator[None]:
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise PrivateHostStop("private phase lock is not a regular file")
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        yield fd
     finally:
         os.close(fd)
+
+
+@contextmanager
+def _phase_lock(root: Path, number: int) -> Iterator[None]:
+    """Exclusive process-level claim around read/append/committed-head updates."""
+    import fcntl
+
+    with _phase_lock_fd(root, number) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+
+
+@contextmanager
+def _recovery_phase_lock(root: Path, number: int) -> Iterator[None]:
+    import fcntl
+
+    with _phase_lock_fd(root, number) as fd:
+        deadline = monotonic() + RECOVERY_PHASE_LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise RecoveryPhaseLockBusy(RECOVERY_PHASE_LOCK_BUSY) from None
+                sleep(min(remaining, 0.05))
+                if monotonic() >= deadline:
+                    raise RecoveryPhaseLockBusy(RECOVERY_PHASE_LOCK_BUSY) from None
+        if monotonic() >= deadline:
+            raise RecoveryPhaseLockBusy(RECOVERY_PHASE_LOCK_BUSY)
+        yield
 
 
 def _commit_phase_head(root: Path, number: int, record: dict[str, Any], raw: bytes) -> None:
@@ -648,7 +686,7 @@ def _record_verified_stage(
 
 def _outcome_from_phase(record: dict[str, Any]) -> dict[str, object]:
     state = str(record["phase"])
-    artifacts = record["artifacts"]
+    artifacts = {key: value for key, value in record["artifacts"].items() if key != "attempt_id"}
     status = {
         "NOT_STARTED": "NOT_STARTED",
         "MINING_IN_FLIGHT": "INTERRUPTED_DURING_MINING",
@@ -926,9 +964,15 @@ def execute(
             else:
                 if output["status"] != "CHAPTER_PREPRODUCTION_READY_UNREVIEWED":
                     raise PrivateHostStop("chapter resume did not produce real complete audio")
-                output_manifest_sha = _save_final_manifest(
-                    root, number, digest, scope_sha, str(output["final_result_identity"])
+                manifest = _chapter_output_manifest(
+                    root,
+                    number,
+                    digest,
+                    scope_sha,
+                    final_result_identity=str(output["final_result_identity"]),
+                    approval_source=review_path,
                 )
+                output_manifest_sha = _save_final_manifest(root, number, manifest)
                 last = _phase(
                     runner,
                     number,
@@ -1088,6 +1132,17 @@ def _hybrid_review_packet(
     evaluation._store(base, base / "private-host" / f"chapter-{number}-review-packet.json", packet)
 
 
+def _matches_hybrid_attempt(reference: dict[str, Any], record: dict[str, Any]) -> bool:
+    if "attempt_id" not in reference:
+        return "attempt_id" not in record
+    attempt_id = reference["attempt_id"]
+    return (
+        isinstance(attempt_id, str)
+        and re.fullmatch(r"[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}", attempt_id) is not None
+        and record.get("attempt_id") == attempt_id
+    )
+
+
 @pipeline_plan.profile_scope(None)
 def _execute_hybrid(
     runner: BookOrchestrator,
@@ -1151,7 +1206,8 @@ def _execute_hybrid(
                 record: object = whole_book.load_strict_reply(evaluation._read(saved, 16384))
                 if (
                     not isinstance(record, dict)
-                    or set(record) - {"reconciliation_proposal_identity", "audit_contract"}
+                    or set(record)
+                    - {"reconciliation_proposal_identity", "audit_contract", "attempt_id"}
                     != {
                         "chapter_mode",
                         "chapter",
@@ -1186,6 +1242,7 @@ def _execute_hybrid(
                     != prior["artifacts"].get("reconciliation_proposal_identity")
                     or record["producer_identity_sha256"]
                     != prior["artifacts"].get("producer_identity_sha256")
+                    or ("attempt_id" in record and "attempt_id" not in prior["artifacts"])
                     or not isinstance(record["producer_identity_sha256"], str)
                     or DIGEST.fullmatch(record["producer_identity_sha256"]) is None
                     or not isinstance(record["brief_identity"], str)
@@ -1198,6 +1255,8 @@ def _execute_hybrid(
                     )
                 ):
                     raise PrivateHostStop("hybrid resume requires exact immutable brief journal")
+                if not _matches_hybrid_attempt(prior["artifacts"], record):
+                    raise PrivateHostStop("hybrid resume source brief attempt changed")
                 if (
                     record.get("audit_contract") != _current_audit_contract()
                     or prior["artifacts"].get("audit_contract") != _current_audit_contract()
@@ -1269,9 +1328,11 @@ def _execute_hybrid(
             if mode == "hybrid-brief":
                 if output["status"] != "AWAITING_HUMAN_CHAPTER_BEAT_REVIEW":
                     raise PrivateHostStop("hybrid brief skipped mandatory semantic human gate")
+                attempt_id = uuid4().hex
                 evidence = {
                     "chapter_mode": "DIRECT_SOURCE_HYBRID",
                     "chapter": number,
+                    "attempt_id": attempt_id,
                     "phase": "AWAITING_HUMAN_REVIEW",
                     "chapter_scope_identity": output["chapter_scope_identity"],
                     "scope_sha256": scope,
@@ -1291,6 +1352,10 @@ def _execute_hybrid(
                 proposal_key = output.get("reconciliation_proposal_identity")
                 if proposal_key is not None:
                     evidence["reconciliation_proposal_identity"] = proposal_key
+                attempt_record = saved.with_name(
+                    f"chapter-{number}-attempt-{attempt_id}-brief-record.json"
+                )
+                evaluation._store(private, attempt_record, evidence)
                 evaluation._store(private, saved, evidence)
                 _hybrid_review_packet(runner, number, output)
                 final = _phase(
@@ -1303,6 +1368,7 @@ def _execute_hybrid(
                         **{
                             name: evidence[name]
                             for name in (
+                                "attempt_id",
                                 "brief_identity",
                                 "source_ledger_sha256",
                                 "argument_identity",
@@ -1398,7 +1464,13 @@ def _parse_recovery_artifact(raw: bytes) -> Any:
 
 
 def _private_output_entry(
-    root: Path, path: Path, number: int, kind: str, limit: int
+    root: Path,
+    path: Path,
+    number: int,
+    kind: str,
+    limit: int,
+    *,
+    validated_bytes: bytes | None = None,
 ) -> dict[str, object]:
     """Integrity snapshot for an allowlisted private file, never prose in status."""
     try:
@@ -1413,7 +1485,7 @@ def _private_output_entry(
         or not path.is_file()
     ):
         raise PrivateHostStop("recovery artifact is missing or redirected")
-    raw = _read_recovery_artifact(path, limit)
+    raw = _read_recovery_artifact(path, limit) if validated_bytes is None else validated_bytes
     return {
         "chapter": number,
         "kind": kind,
@@ -1614,12 +1686,22 @@ def _chapter_output_manifest(
     scope: str,
     *,
     final_result_identity: str | None = None,
+    approval_source: Path | None = None,
+    records: list[dict[str, Any]] | None = None,
+    snapshots: dict[Path, bytes] | None = None,
 ) -> dict[str, object]:
     """Scoped, private, bounded inventory from committed stage identities."""
-    records = _phase_records(root, number, bundle, scope)
+    if records is None:
+        records = _phase_records(root, number, bundle, scope)
     if any(record["artifacts"].get("chapter_mode") == "DIRECT_SOURCE_HYBRID" for record in records):
         return _hybrid_output_manifest(
-            root, number, bundle, scope, final_result_identity=final_result_identity
+            root,
+            number,
+            bundle,
+            scope,
+            final_result_identity=final_result_identity,
+            records=records,
+            snapshots=snapshots,
         )
     identities: dict[str, str] = {}
     for item in records:
@@ -1658,13 +1740,20 @@ def _chapter_output_manifest(
         for name in (f"chapter-{number}-brief-record.json", f"chapter-{number}-review-packet.json"):
             path = folder / name
             if path.is_file():
-                obj = _parse_recovery_artifact(_read_recovery_artifact(path, 250_000))
+                raw = _read_recovery_artifact(path, 250_000)
+                obj = _parse_recovery_artifact(raw)
                 if (
                     not isinstance(obj, dict)
                     or obj.get("brief_identity") != identities["brief_identity"]
                 ):
                     raise PrivateHostStop("private chapter review record changed")
-                entries.append(_private_output_entry(root, path, number, "review", 250_000))
+                entries.append(
+                    _private_output_entry(
+                        root, path, number, "review", 250_000, validated_bytes=raw
+                    )
+                )
+                if snapshots is not None:
+                    snapshots[path] = raw
     if "final_result_identity" in identities:
         result_id = identities["final_result_identity"]
         eval_root = root / "book-candidates/chapter-evaluations"
@@ -1697,15 +1786,45 @@ def _chapter_output_manifest(
         review_id = result.get("human_review_sha256")
         if not isinstance(review_id, str) or DIGEST.fullmatch(review_id) is None:
             raise PrivateHostStop("private chapter human review identity missing")
+        review_path = result_file.parent / f"human-review-{review_id}.json"
+        review_bytes = _read_recovery_artifact(review_path, 250_000)
+        if approval_source is not None:
+            envelope = _parse_recovery_artifact(review_bytes)
+            if (
+                not isinstance(envelope, dict)
+                or envelope.get("schema") != chapter.REVIEW_SCHEMA
+                or envelope.get("review_sha256") != review_id
+                or envelope.get("publish_eligible") is not False
+                or envelope.get("semantic_intervention")
+                != "HUMAN_ATTESTED_NOT_INDEPENDENTLY_PROVEN"
+                or not isinstance(envelope.get("review"), dict)
+            ):
+                raise PrivateHostStop("private chapter human approval envelope changed")
+            review = envelope["review"]
+            if (
+                review.keys()
+                != {"schema", "brief_sha256", "reviewer", "decisions", "unit_decisions"}
+                or review.get("schema") != chapter.REVIEW_SCHEMA
+                or "brief_identity" not in identities
+                or review.get("brief_sha256") != identities["brief_identity"]
+                or not isinstance(review.get("reviewer"), str)
+                or not review["reviewer"].strip()
+                or not isinstance(review.get("decisions"), list)
+                or not isinstance(review.get("unit_decisions"), list)
+            ):
+                raise PrivateHostStop("private chapter human approval differs from reviewed brief")
+            original = _read_recovery_artifact(approval_source, evaluation.MAX_PRIVATE_JSON)
+            if hashlib.sha256(original).hexdigest() != review_id or (
+                _parse_recovery_artifact(original) != review
+            ):
+                raise PrivateHostStop("private chapter human approval differs from reviewed input")
         entries.append(
             _private_output_entry(
-                root,
-                result_file.parent / f"human-review-{review_id}.json",
-                number,
-                "human_review",
-                250_000,
+                root, review_path, number, "human_review", 250_000, validated_bytes=review_bytes
             )
         )
+        if snapshots is not None:
+            snapshots[review_path] = review_bytes
     unique: dict[str, dict[str, object]] = {}
     for item in entries:
         name = str(item["relative_path"])
@@ -1733,9 +1852,12 @@ def _hybrid_output_manifest(
     scope: str,
     *,
     final_result_identity: str | None = None,
+    records: list[dict[str, Any]] | None = None,
+    snapshots: dict[Path, bytes] | None = None,
 ) -> dict[str, object]:
     """Revalidate source-grounded raw/cache chains before private recovery."""
-    records = _phase_records(root, number, bundle, scope)
+    if records is None:
+        records = _phase_records(root, number, bundle, scope)
     reference = next(
         (
             row["artifacts"]
@@ -1778,7 +1900,8 @@ def _hybrid_output_manifest(
     ):
         raise PrivateHostStop("hybrid reviewed source-stage identities invalid")
     saved_path = base / "private-host" / f"chapter-{number}-brief-record.json"
-    saved = _parse_recovery_artifact(_read_recovery_artifact(saved_path, 16384))
+    saved_bytes = _read_recovery_artifact(saved_path, 16384)
+    saved = _parse_recovery_artifact(saved_bytes)
     if (
         not isinstance(saved, dict)
         or saved.get("chapter_mode") != "DIRECT_SOURCE_HYBRID"
@@ -1794,6 +1917,8 @@ def _hybrid_output_manifest(
         or saved.get("chapter") != number
     ):
         raise PrivateHostStop("hybrid recovery source brief journal changed")
+    if not _matches_hybrid_attempt(reference, saved):
+        raise PrivateHostStop("hybrid recovery source brief attempt changed")
     if (
         reference.get("audit_contract") != _current_audit_contract()
         or saved.get("audit_contract") != _current_audit_contract()
@@ -1822,8 +1947,12 @@ def _hybrid_output_manifest(
         _private_output_entry(
             root, ledger_path, number, "source_ledger", chapter_hybrid.MAX_SOURCE_BYTES + 1024
         ),
-        _private_output_entry(root, saved_path, number, "review_record", 16384),
+        _private_output_entry(
+            root, saved_path, number, "review_record", 16384, validated_bytes=saved_bytes
+        ),
     ]
+    if snapshots is not None:
+        snapshots[saved_path] = saved_bytes
 
     def verified_stage(
         stage: str, identity: str, validator: Callable[[object], dict[str, Any]]
@@ -2078,12 +2207,7 @@ def _save_hybrid_manifest(
     return digest
 
 
-def _save_final_manifest(
-    root: Path, number: int, bundle: str, scope: str, final_result_identity: str
-) -> str:
-    manifest = _chapter_output_manifest(
-        root, number, bundle, scope, final_result_identity=final_result_identity
-    )
+def _save_final_manifest(root: Path, number: int, manifest: dict[str, object]) -> str:
     raw = evaluation._json_bytes(manifest)
     digest = hashlib.sha256(raw).hexdigest()
     evaluation._store(
@@ -2094,44 +2218,129 @@ def _save_final_manifest(
     return digest
 
 
+def _recovery_phase_records(root: Path, number: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    head = _parse_recovery_artifact(_read_recovery_artifact(_phase_head(root, number), 16384))
+    if (
+        not isinstance(head, dict)
+        or head.get("chapter") != number
+        or not isinstance(head.get("bundle_sha256"), str)
+        or DIGEST.fullmatch(head["bundle_sha256"]) is None
+        or not isinstance(head.get("scope_sha256"), str)
+        or DIGEST.fullmatch(head["scope_sha256"]) is None
+    ):
+        raise PrivateHostStop("private recovery journal head cannot be trusted")
+    records = _phase_records(root, number, head["bundle_sha256"], head["scope_sha256"])
+    if not records:
+        raise PrivateHostStop("private recovery journal empty")
+    return head, records
+
+
+def _committed_output_manifest_sha256(records: list[dict[str, Any]]) -> str | None:
+    """Digest the journal committed for this chapter's final output manifest.
+
+    Read from the PREPRODUCTION_READY event itself, never from whichever event
+    happens to be last: a later event must not be able to hide a committed
+    digest, because skipping the comparison would let the archive verify an
+    inventory it never checked. A digest on any other event is tampering.
+    """
+    ready = [row for row in records if row["phase"] == "PREPRODUCTION_READY"]
+    if any(
+        row["artifacts"].get("output_manifest_sha256") is not None
+        for row in records
+        if row["phase"] != "PREPRODUCTION_READY"
+    ):
+        raise PrivateHostStop("chapter output inventory digest changed")
+    if not ready:
+        return None
+    if len(ready) != 1:
+        raise PrivateHostStop("chapter terminal output inventory is ambiguous")
+    terminal = ready[0]["artifacts"]
+    final_identity = terminal.get("final_result_identity")
+    if not isinstance(final_identity, str) or DIGEST.fullmatch(final_identity) is None:
+        raise PrivateHostStop("chapter terminal final result identity missing or invalid")
+    digest = terminal.get("output_manifest_sha256")
+    if isinstance(digest, str) and DIGEST.fullmatch(digest):
+        return digest
+    raise PrivateHostStop("chapter output inventory digest changed")
+
+
+def _require_terminal_inventory(
+    manifest: dict[str, object], files: list[dict[str, object]]
+) -> None:
+    kinds = {"text", "narration_report", "wav", "final_result", "source_ledger", "human_review"}
+    stages = {"adaptation", "chapter_script", "chapter_direction"}
+    if manifest.get("source_mode") == "DIRECT_SOURCE_HYBRID":
+        kinds.update(("review", "review_record"))
+        stages.update(("hybrid_argument", "hybrid_audit", "hybrid_reconcile"))
+    else:
+        stages.add("brief")
+    validated_stages = {
+        Path(str(entry["relative_path"])).parts[1]
+        for entry in files
+        if entry["kind"] == "text" and str(entry["relative_path"]).endswith("/validated.json")
+    }
+    if not kinds.issubset(entry["kind"] for entry in files) or not stages <= validated_stages:
+        raise PrivateHostStop("chapter terminal output inventory is incomplete")
+
+
 def private_recovery_archive(artifact_root: Path) -> dict[str, object]:
-    """Package only checksum-verified scoped outputs into a private owner archive."""
-    status = recovery_report(artifact_root, tolerate_corrupt=True)
-    root = artifact_root.resolve()
+    """Package checksum-verified scoped outputs into a private owner archive.
+
+    VERIFIED requires matching the reconstructed inventory against the committed
+    final manifest. Checkpoint inventories carry the UNATTESTED status.
+    """
+    root = _recovery_root(artifact_root)
     manifests: list[dict[str, object]] = []
     files: dict[str, dict[str, object]] = {}
-    chapters = cast(dict[str, dict[str, object]], status["chapters"])
+    chapters: dict[str, dict[str, object]] = {}
+    validated_snapshots: dict[Path, bytes] = {}
     for number in (1, 7):
-        info = chapters[str(number)]
-        # Archive diagnostics belong in the inventory. The owner verifies the status schema.
-        info.pop("reason", None)
-        info.pop("next_action", None)
-        state = info["recovery_state"]
-        if state in {"NEVER_STARTED", "INCOMPLETE"}:
-            manifests.append(
-                {
-                    "chapter": number,
-                    "inventory_status": "NOT_STARTED" if state == "NEVER_STARTED" else "INCOMPLETE",
-                    "files": [],
-                }
-            )
-            continue
+        snapshots: dict[Path, bytes] = {}
+        warnings: dict[str, str] = {}
+        info = _incomplete_recovery_status()
+        chapters[str(number)] = info
         try:
+            with _recovery_phase_lock(root, number):
+                head, records = _recovery_snapshot(root, number)
+            previous_phase: str | None = None
+            for record in records:
+                if record["phase"] not in PHASE_TRANSITIONS.get(previous_phase, set()):
+                    warnings["journal_warning"] = (
+                        "Private chapter history contains a transition outside the current table."
+                    )
+                previous_phase = record["phase"]
+            with pipeline_plan.profile_scope(None):
+                info.update(_recovery_chapter_status(head, records))
+            # Archive diagnostics belong in the inventory.
+            info.pop("reason", None)
+            info.pop("next_action", None)
+            if not records or (len(records) == 1 and records[0]["phase"] == "NOT_STARTED"):
+                manifests.append(
+                    {"chapter": number, "inventory_status": "NOT_STARTED", "files": []}
+                )
+                continue
             manifest = _chapter_output_manifest(
-                root, number, str(info["bundle_sha256"]), str(info["scope_sha256"])
+                root,
+                number,
+                head["bundle_sha256"],
+                head["scope_sha256"],
+                records=records,
+                snapshots=snapshots,
             )
-            if state == "READY":
+            committed_digest = _committed_output_manifest_sha256(records)
+            scoped = cast(list[dict[str, object]], manifest["files"])
+            if committed_digest is not None:
+                _require_terminal_inventory(manifest, scoped)
                 saved_path = (
                     root / "book-candidates/private-host" / f"chapter-{number}-output-manifest.json"
                 )
-                raw = _read_recovery_artifact(saved_path, 150_000)
-                if raw != evaluation._json_bytes(manifest):
+                saved_manifest_bytes = _read_recovery_artifact(saved_path, 150_000)
+                if saved_manifest_bytes != evaluation._json_bytes(manifest):
                     raise PrivateHostStop(
                         "chapter output inventory differs from final committed manifest"
                     )
-                if hashlib.sha256(raw).hexdigest() != info["output_manifest_sha256"]:
+                if hashlib.sha256(saved_manifest_bytes).hexdigest() != committed_digest:
                     raise PrivateHostStop("chapter output inventory digest changed")
-            scoped = cast(list[dict[str, object]], manifest["files"])
             # Check ALL collisions before mutating the accepted file inventory.
             for entry in scoped:
                 key = str(entry["relative_path"])
@@ -2146,6 +2355,11 @@ def private_recovery_archive(artifact_root: Path) -> dict[str, object]:
                 if isinstance(error, RecoveryAuditContractMismatch)
                 else {}
             )
+            if isinstance(error, RecoveryPhaseLockBusy):
+                diagnostic = {
+                    "reason": str(error),
+                    "next_action": "Retry recovery after the chapter phase lock is released.",
+                }
             if diagnostic:
                 info["last_verified_artifact_identities"] = {}
             info["retrieval_status"] = "INCOMPLETE"
@@ -2155,11 +2369,19 @@ def private_recovery_archive(artifact_root: Path) -> dict[str, object]:
                     "inventory_status": "INCOMPLETE",
                     "files": [],
                     **diagnostic,
+                    **warnings,
                 }
             )
             continue
-        info["retrieval_status"] = "INVENTORY_VERIFIED_NOT_RETRIEVED"
-        manifests.append({**manifest, "inventory_status": "VERIFIED"})
+        if committed_digest is None:
+            inventory_status = "UNATTESTED"
+            info["retrieval_status"] = "INVENTORY_UNATTESTED_NOT_RETRIEVED"
+            manifest["final_manifest_attestation"] = "UNATTESTED"
+        else:
+            inventory_status = "VERIFIED"
+            info["retrieval_status"] = "INVENTORY_VERIFIED_NOT_RETRIEVED"
+        manifests.append({**manifest, "inventory_status": inventory_status, **warnings})
+        validated_snapshots.update(snapshots)
         for entry in scoped:
             key = str(entry["relative_path"])
             if key in files:
@@ -2176,6 +2398,7 @@ def private_recovery_archive(artifact_root: Path) -> dict[str, object]:
                 }
     if len(files) > 512:
         raise PrivateHostStop("shared chapter private recovery file limit exceeded")
+    status = _recovery_status(root, chapters)
     listing = {
         "schema": "clipper-chapter-private-recovery-archive-manifest-v1",
         "chapters": manifests,
@@ -2191,7 +2414,9 @@ def private_recovery_archive(artifact_root: Path) -> dict[str, object]:
         with tarfile.open(temporary, mode="w", format=tarfile.PAX_FORMAT) as archive:
             for entry in cast(list[dict[str, object]], listing["files"]):
                 path = root / str(entry["relative_path"])
-                raw = _read_recovery_artifact(path, narration.MAX_WAV_BYTES)
+                raw = validated_snapshots.get(path)
+                if raw is None:
+                    raw = _read_recovery_artifact(path, narration.MAX_WAV_BYTES)
                 if hashlib.sha256(raw).hexdigest() != entry["sha256"]:
                     raise PrivateHostStop("private chapter output changed during archive creation")
                 member = tarfile.TarInfo(name=str(entry["relative_path"]))
@@ -2230,13 +2455,7 @@ def private_recovery_archive(artifact_root: Path) -> dict[str, object]:
     }
 
 
-@pipeline_plan.profile_scope(None)
-def recovery_report(artifact_root: Path, *, tolerate_corrupt: bool = False) -> dict[str, object]:
-    """Read-only, bounded, model-free owner recovery manifest with no source prose.
-
-    This is checkpoint evidence, not proof that remote files were recovered.
-    Any corrupt history fails closed instead of guessing a resumable phase.
-    """
+def _recovery_root(artifact_root: Path) -> Path:
     root = artifact_root.resolve()
     worktree = Path(__file__).resolve().parents[3]
     if (
@@ -2246,108 +2465,121 @@ def recovery_report(artifact_root: Path, *, tolerate_corrupt: bool = False) -> d
         or root.is_relative_to(worktree)
     ):
         raise PrivateHostStop("private recovery report needs a separate absolute artifact root")
-    chapters: dict[str, dict[str, object]] = {}
-    for number in (1, 7):
-        try:
-            head_path = _phase_head(root, number)
-            folder = root / "book-candidates/private-host" / f"chapter-{number}-phase-events"
-            if not head_path.exists() and not head_path.is_symlink() and not folder.exists():
-                chapters[str(number)] = {
-                    "recovery_state": "NEVER_STARTED",
-                    "last_subphase": "NOT_STARTED",
-                    "runtime_journal_status": "NOT_STARTED",
-                    "retrieval_status": "NOT_ATTEMPTED",
-                    "last_verified_artifact_identities": {},
-                }
-                continue
-            head_raw = _read_recovery_artifact(head_path, 16384)
-            head = _parse_recovery_artifact(head_raw)
-            if (
-                not isinstance(head, dict)
-                or head.get("chapter") != number
-                or not isinstance(head.get("bundle_sha256"), str)
-                or DIGEST.fullmatch(head["bundle_sha256"]) is None
-                or not isinstance(head.get("scope_sha256"), str)
-                or DIGEST.fullmatch(head["scope_sha256"]) is None
-            ):
-                raise PrivateHostStop("private recovery journal head cannot be trusted")
-            records = _phase_records(root, number, head["bundle_sha256"], head["scope_sha256"])
-            if not records:
-                raise PrivateHostStop("private recovery journal empty")
-            phase = str(records[-1]["phase"])
-            identities: dict[str, str] = {}
-            for record in reversed(records):
-                artifacts = record["artifacts"]
-                for key in (
-                    "brief_identity",
-                    "adaptation_identity",
-                    "script_identity",
-                    "narration_report_identity",
-                    "direction_identity",
-                    "final_result_identity",
-                    "output_manifest_sha256",
-                    "progress_sha256",
-                ):
-                    value = artifacts.get(key)
-                    if key not in identities and isinstance(value, str) and DIGEST.fullmatch(value):
-                        identities[key] = value
-            stale_audit = any(
-                record["phase"] == "AWAITING_HUMAN_REVIEW"
-                and record["artifacts"].get("chapter_mode") == "DIRECT_SOURCE_HYBRID"
-                and record["artifacts"].get("audit_contract") != _current_audit_contract()
-                for record in records
-            )
-            if stale_audit:
-                identities.clear()
-            last_subphase = (
-                str(records[-2]["phase"]) if phase == "STOPPED" and len(records) > 1 else phase
-            )
-            category = (
-                "READY"
-                if phase == "PREPRODUCTION_READY"
-                else "NEVER_STARTED"
-                if phase == "NOT_STARTED"
-                else "IN_FLIGHT"
-                if phase.endswith("_IN_FLIGHT")
-                else "AWAITING_REVIEW"
-                if phase == "AWAITING_HUMAN_REVIEW"
-                else "INTERRUPTED"
-            )
-            chapters[str(number)] = {
-                "recovery_state": category,
-                "last_subphase": last_subphase,
-                "runtime_journal_status": phase,
-                "retrieval_status": "NOT_ATTEMPTED",
-                "bundle_sha256": head["bundle_sha256"],
-                "scope_sha256": head["scope_sha256"],
-                "last_verified_artifact_identities": identities,
-                "committed_phase_event_sha256": head["event_sha256"],
-                **(chapter.PHASE_DIAGNOSTICS[chapter.StaleReviewedAudit] if stale_audit else {}),
-                **(
-                    {"output_manifest_sha256": identities["output_manifest_sha256"]}
-                    if phase == "PREPRODUCTION_READY" and "output_manifest_sha256" in identities
-                    else {}
-                ),
-            }
-        except (PrivateHostStop, evaluation.EvaluationStop, ValueError, OSError):
-            if not tolerate_corrupt:
-                raise
-            # Keep the other chapter's scope independently recoverable.
-            # No unverified stage identity may be surfaced as recovered.
-            chapters[str(number)] = {
-                "recovery_state": "INCOMPLETE",
-                "last_subphase": "UNVERIFIED",
-                "runtime_journal_status": "UNVERIFIED",
-                "retrieval_status": "INCOMPLETE",
-                "last_verified_artifact_identities": {},
-            }
+    return root
+
+
+def _recovery_snapshot(root: Path, number: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    head_path = _phase_head(root, number)
+    folder = root / "book-candidates/private-host" / f"chapter-{number}-phase-events"
+    if not head_path.exists() and not head_path.is_symlink() and not folder.exists():
+        return {}, []
+    return _recovery_phase_records(root, number)
+
+
+def _recovery_chapter_status(
+    head: dict[str, Any], records: list[dict[str, Any]]
+) -> dict[str, object]:
+    if not records:
+        return {
+            "recovery_state": "NEVER_STARTED",
+            "last_subphase": "NOT_STARTED",
+            "runtime_journal_status": "NOT_STARTED",
+            "retrieval_status": "NOT_ATTEMPTED",
+            "last_verified_artifact_identities": {},
+        }
+    phase = str(records[-1]["phase"])
+    identities: dict[str, str] = {}
+    for record in reversed(records):
+        artifacts = record["artifacts"]
+        for key in (
+            "brief_identity",
+            "adaptation_identity",
+            "script_identity",
+            "narration_report_identity",
+            "direction_identity",
+            "final_result_identity",
+            "output_manifest_sha256",
+            "progress_sha256",
+        ):
+            value = artifacts.get(key)
+            if key not in identities and isinstance(value, str) and DIGEST.fullmatch(value):
+                identities[key] = value
+    stale_audit = any(
+        record["phase"] == "AWAITING_HUMAN_REVIEW"
+        and record["artifacts"].get("chapter_mode") == "DIRECT_SOURCE_HYBRID"
+        and record["artifacts"].get("audit_contract") != _current_audit_contract()
+        for record in records
+    )
+    if stale_audit:
+        identities.clear()
+    last_subphase = str(records[-2]["phase"]) if phase == "STOPPED" and len(records) > 1 else phase
+    category = (
+        "READY"
+        if phase == "PREPRODUCTION_READY"
+        else "NEVER_STARTED"
+        if phase == "NOT_STARTED"
+        else "IN_FLIGHT"
+        if phase.endswith("_IN_FLIGHT")
+        else "AWAITING_REVIEW"
+        if phase == "AWAITING_HUMAN_REVIEW"
+        else "INTERRUPTED"
+    )
+    return {
+        "recovery_state": category,
+        "last_subphase": last_subphase,
+        "runtime_journal_status": phase,
+        "retrieval_status": "NOT_ATTEMPTED",
+        "bundle_sha256": head["bundle_sha256"],
+        "scope_sha256": head["scope_sha256"],
+        "last_verified_artifact_identities": identities,
+        "committed_phase_event_sha256": head["event_sha256"],
+        **(chapter.PHASE_DIAGNOSTICS[chapter.StaleReviewedAudit] if stale_audit else {}),
+        **(
+            {"output_manifest_sha256": identities["output_manifest_sha256"]}
+            if phase == "PREPRODUCTION_READY" and "output_manifest_sha256" in identities
+            else {}
+        ),
+    }
+
+
+def _incomplete_recovery_status() -> dict[str, object]:
+    return {
+        "recovery_state": "INCOMPLETE",
+        "last_subphase": "UNVERIFIED",
+        "runtime_journal_status": "UNVERIFIED",
+        "retrieval_status": "INCOMPLETE",
+        "last_verified_artifact_identities": {},
+    }
+
+
+def _recovery_status(root: Path, chapters: dict[str, dict[str, object]]) -> dict[str, object]:
     return {
         "schema": "clipper-private-chapter-safe-recovery-v1",
+        "artifact_root": str(root),
         "status": "PRIVATE_CHAPTER_RECOVERY_CHECKPOINT_ONLY",
         "chapters": chapters,
         "files_retrieved": False,
         "publish_eligible": False,
     }
+
+
+@pipeline_plan.profile_scope(None)
+def recovery_report(artifact_root: Path, *, tolerate_corrupt: bool = False) -> dict[str, object]:
+    """Read-only, bounded, model-free owner recovery manifest with no source prose.
+
+    This is checkpoint evidence, not proof that remote files were recovered.
+    Any corrupt history fails closed instead of guessing a resumable phase.
+    """
+    root = _recovery_root(artifact_root)
+    chapters: dict[str, dict[str, object]] = {}
+    for number in (1, 7):
+        try:
+            chapters[str(number)] = _recovery_chapter_status(*_recovery_snapshot(root, number))
+        except (PrivateHostStop, evaluation.EvaluationStop, ValueError, OSError):
+            if not tolerate_corrupt:
+                raise
+            chapters[str(number)] = _incomplete_recovery_status()
+    return _recovery_status(root, chapters)
 
 
 def main(argv: list[str] | None = None) -> int:

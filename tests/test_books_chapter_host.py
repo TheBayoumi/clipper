@@ -11,8 +11,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 from time import sleep
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -23,10 +24,53 @@ from clipper.books import (
     chapter_host,
     chapter_lifecycle,
     evaluation,
+    model_profile,
     scripting,
     selected_scope,
 )
 from clipper.books.orchestrator import BookOrchestrator
+
+
+def _legacy_approval(brief_id: str) -> dict[str, object]:
+    beats = [{"beat_id": beat, "unit_id": "unit"} for beat in ("a", "b")]
+    review = {
+        "schema": chapter.REVIEW_SCHEMA,
+        "brief_sha256": brief_id,
+        "reviewer": "Synthetic reviewer",
+        "decisions": [
+            {
+                "beat_id": beat["beat_id"],
+                "decision": "support_attested",
+                "reason": "Reviewed the synthetic source.",
+                "qualifier_quote": "",
+            }
+            for beat in beats
+        ],
+        "unit_decisions": [
+            {
+                "source_id": "unit",
+                "review": "accept_coverage",
+                "decision": "include",
+                "reason": "Reviewed the synthetic coverage.",
+                "qualifier_quote": "",
+            }
+        ],
+    }
+    chapter._review_validate(
+        review,
+        {"beats": beats, "coverage": [{"source_id": "unit", "decision": "include"}]},
+        brief_id,
+        [{"source_id": "unit", "text": "Synthetic source."}],
+        [],
+    )
+    review_id = hashlib.sha256(evaluation._json_bytes(review)).hexdigest()
+    return {
+        "schema": chapter.REVIEW_SCHEMA,
+        "review": review,
+        "review_sha256": review_id,
+        "semantic_intervention": "HUMAN_ATTESTED_NOT_INDEPENDENTLY_PROVEN",
+        "publish_eligible": False,
+    }
 
 
 def _private_setup(
@@ -274,7 +318,7 @@ def test_two_chapters_brief_stops_for_independent_review_and_resume(
     monkeypatch.setattr(chapter, "evaluate_chapter", fake_evaluate)
     monkeypatch.setattr(chapter_host, "_review_packet", lambda _r, n, _s: packets.append(n))
     monkeypatch.setattr(chapter_host, "_release_models", lambda: None)
-    monkeypatch.setattr(chapter_host, "_save_final_manifest", lambda *_args: "e" * 64)
+    monkeypatch.setattr(chapter_host, "_chapter_output_manifest", lambda *args, **kwargs: {})
     phase = _call(runner, path, "brief")
     assert phase["status"] == "PRIVATE_TWO_CHAPTER_CHECKPOINT"
     assert [phase["chapters"][str(n)]["status"] for n in (1, 7)] == [
@@ -1142,6 +1186,57 @@ def test_resume_missing_review_or_changed_plan_keeps_same_review_checkpoint(
     assert counter.call_count == 4
 
 
+def test_ordinary_phase_writer_waits_for_contended_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fcntl = pytest.importorskip("fcntl")
+    runner = BookOrchestrator(tmp_path)
+    bundle, scope = "a" * 64, "b" * 64
+    attempted = Event()
+    flock = fcntl.flock
+    clock = 0.0
+
+    def advance(delay: float) -> None:
+        nonlocal clock
+        clock += delay
+
+    monkeypatch.setattr(chapter_host, "monotonic", lambda: clock)
+    monkeypatch.setattr(chapter_host, "sleep", advance)
+
+    def track_acquisition(fd: int, operation: int) -> None:
+        attempted.set()
+        flock(fd, operation)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with chapter_host._phase_lock(tmp_path, 1):
+            monkeypatch.setattr(fcntl, "flock", track_acquisition)
+            writer = executor.submit(chapter_host._phase, runner, 1, bundle, scope, "NOT_STARTED")
+            assert attempted.wait(timeout=2)
+            with pytest.raises(TimeoutError):
+                writer.result(timeout=0.1)
+            assert not chapter_host._phase_head(tmp_path, 1).exists()
+        committed = writer.result(timeout=2)
+    assert chapter_host._phase_records(tmp_path, 1, bundle, scope) == [committed]
+
+
+def test_status_reads_head_matched_historical_transition(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runner = BookOrchestrator(tmp_path)
+    bundle, scope = "a" * 64, "b" * 64
+    first = chapter_host._phase(runner, 1, bundle, scope, "NOT_STARTED")
+    historical = {**first, "sequence": 2, "phase": "PREPRODUCTION_READY"}
+    raw = evaluation._json_bytes(historical)
+    folder = tmp_path / "book-candidates/private-host/chapter-1-phase-events"
+    (folder / f"00002-{hashlib.sha256(raw).hexdigest()}.json").write_bytes(raw)
+    chapter_host._commit_phase_head(tmp_path, 1, historical, raw)
+
+    assert chapter_host.main(["status", "--artifact-root", str(tmp_path)]) == 0
+    status = json.loads(capsys.readouterr().out)["chapters"]["1"]
+    assert status["runtime_journal_status"] == "PREPRODUCTION_READY"
+    assert status["recovery_state"] == "READY"
+
+
 def test_recovery_status_cli_is_sanitized_and_rejects_invalid_journal_heads(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1438,6 +1533,7 @@ def test_resumed_host_interruption_reports_precise_last_subphase_and_verified_pr
         "missing_winning_claim_before_manifest",
         "missing_prior_rejection_before_manifest",
         "valid_prior_rejection_before_manifest",
+        "historical_approval_on_resume",
         "shared_wav_both_chapters",
         "second_chapter_invalid_inventory",
     ],
@@ -1646,12 +1742,11 @@ def test_scoped_private_recovery_archive_contains_and_hashes_wavs_reports_text(
     source_sha = hashlib.sha256(source_bytes).hexdigest()
     (base_dir).mkdir(parents=True)
     (base_dir / "source-ledger.json").write_bytes(source_bytes)
-    review_id = "6" * 64
-    evaluation._store(
-        base,
-        base_dir / f"human-review-{review_id}.json",
-        {"synthetic": "private human review artifact"},
-    )
+    approval = _legacy_approval(identities["brief"])
+    review_id = approval["review_sha256"]
+    if damage == "historical_approval_on_resume":
+        approval = {"schema": "historical-private-approval", "synthetic": True}
+    evaluation._store(base, base_dir / f"human-review-{review_id}.json", approval)
     result = {
         "selected_source_bundle_sha256": bundle,
         "source_boundary": "HOST_VERIFIED_SELECTED_BUNDLE_EXPORTER_ATTESTED_PARENT",
@@ -1667,19 +1762,26 @@ def test_scoped_private_recovery_archive_contains_and_hashes_wavs_reports_text(
     }
     final_key = content_fingerprint(result)
     evaluation._store(base, base_dir / f"chapter-result-{final_key}.json", result)
+
+    def finish_legacy_resume() -> str:
+        manifest = chapter_host._chapter_output_manifest(
+            root, 1, bundle, scope, final_result_identity=final_key
+        )
+        return chapter_host._save_final_manifest(root, 1, manifest)
+
     stage_directory = base / "adaptation" / hashlib.sha256(b"adaptation").hexdigest()
     if damage == "missing_winning_claim_before_manifest":
         (stage_directory / "started-1.json").unlink()
         with pytest.raises(chapter_host.PrivateHostStop, match="replay history"):
-            chapter_host._save_final_manifest(root, 1, bundle, scope, final_key)
+            finish_legacy_resume()
         return
     if damage == "missing_prior_rejection_before_manifest":
         # The winning identity still commits the true prior failure, now missing.
         (stage_directory / "failed-1.json").unlink()
         with pytest.raises(chapter_host.PrivateHostStop, match="replay history"):
-            chapter_host._save_final_manifest(root, 1, bundle, scope, final_key)
+            finish_legacy_resume()
         return
-    manifest_sha = chapter_host._save_final_manifest(root, 1, bundle, scope, final_key)
+    manifest_sha = finish_legacy_resume()
     chapter_host._phase(
         runner,
         1,
@@ -1737,7 +1839,7 @@ def test_scoped_private_recovery_archive_contains_and_hashes_wavs_reports_text(
                 assert wav_entry["chapters"] == [1, 7]
                 assert [row["inventory_status"] for row in recovered_manifest["chapters"]] == [
                     "VERIFIED",
-                    "VERIFIED",
+                    "UNATTESTED",
                 ]
             else:
                 assert wav_entry["chapters"] == [1]
@@ -1766,7 +1868,7 @@ def test_scoped_private_recovery_archive_contains_and_hashes_wavs_reports_text(
         saved_manifest = json.load(archive.extractfile("private-recovery-manifest.json"))
         assert saved_manifest["schema"] == "clipper-chapter-private-recovery-archive-manifest-v1"
         assert any(entry["kind"] == "wav" for entry in saved_manifest["files"])
-    if damage == "valid_prior_rejection_before_manifest":
+    if damage in {"valid_prior_rejection_before_manifest", "historical_approval_on_resume"}:
         assert archive_report["file_count"] > 0
         return
     final_path = base_dir / f"chapter-result-{final_key}.json"
@@ -2088,7 +2190,7 @@ def test_source_or_duplicate_key_rejection_retries_and_recovers_with_original_re
         assert archived["file_count"] == 6
         with tarfile.open(base / "private-host/chapter-recovery.tar", "r:") as output:
             rows = json.load(output.extractfile("private-recovery-manifest.json"))
-            assert rows["chapters"][0]["inventory_status"] == "VERIFIED"
+            assert rows["chapters"][0]["inventory_status"] == "UNATTESTED"
             assert_exact_inventory(rows["chapters"][0]["files"])
             assert rows["chapters"][1]["inventory_status"] == "NOT_STARTED"
     else:
@@ -2609,3 +2711,68 @@ def test_scoped_recovery_text_stage_rejects_retroactive_failed_attempt(tmp_path:
     identity = _seeded_text_stage(root, "adaptation", retroactive_failure=True)
     with pytest.raises(chapter_host.PrivateHostStop, match="file history mismatch"):
         chapter_host._stage_output_entries(root, 1, "adaptation", identity, validate=validate)
+
+
+@pytest.mark.parametrize(
+    ("gpu_count", "placement", "expected_error"),
+    [
+        (2, {"first": 0, "second": 1}, None),
+        (1, {"first": 0}, "CUDA device count"),
+        (2, {"first": 0, "second": "cpu"}, "CUDA placement"),
+        (2, {"first": 0, "second": 0}, "CUDA placement"),
+    ],
+)
+def test_pinned_loader_enforces_profile_cuda_placement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    gpu_count: int,
+    placement: dict[str, int | str],
+    expected_error: str | None,
+) -> None:
+    profile = model_profile.QWEN3_6_35B_A3B_FP8
+    model = Mock(hf_device_map=placement)
+    model.eval.return_value = model
+    loader = Mock(return_value=model)
+    tokenizer = object()
+    transformers = SimpleNamespace(
+        AutoTokenizer=SimpleNamespace(from_pretrained=Mock(return_value=tokenizer)),
+        AutoModelForImageTextToText=SimpleNamespace(from_pretrained=loader),
+    )
+    torch = SimpleNamespace(
+        set_num_threads=Mock(),
+        cuda=SimpleNamespace(is_available=lambda: True, device_count=lambda: gpu_count),
+    )
+    monkeypatch.setenv("CLIPPER_QWEN_DEVICE", "cuda")
+    monkeypatch.setattr(scripting, "_require_profile_transformers", lambda: None)
+    monkeypatch.setattr(scripting, "_pinned_qwen_snapshot", lambda: tmp_path)
+    monkeypatch.setattr(
+        scripting.importlib, "import_module", {"torch": torch, "transformers": transformers}.__getitem__
+    )
+    scripting._script_pipeline_cached.cache_clear()
+    try:
+        with model_profile.use(profile):
+            if expected_error is None:
+                assert scripting._script_pipeline() == (model, tokenizer)
+            else:
+                with pytest.raises(scripting.NicheVideoError, match=expected_error):
+                    scripting._script_pipeline()
+        if gpu_count == profile.gpu_count:
+            loader.assert_called_once_with(
+                tmp_path, local_files_only=True, dtype="auto", device_map=profile.load_device_map
+            )
+        else:
+            loader.assert_not_called()
+        model.to.assert_not_called()
+    finally:
+        scripting._script_pipeline_cached.cache_clear()
+
+
+def test_validator_rejection_digest_versions_new_material() -> None:
+    error = ValueError("invalid quote")
+    material = {"contract_version": 2, "error_type": "builtins.ValueError", "message": str(error)}
+    assert chapter._validator_rejection_digest(error) == hashlib.sha256(
+        json.dumps(material, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    assert chapter._validator_rejection_digest(error, legacy=True) == hashlib.sha256(
+        b"builtins.ValueError:invalid quote"
+    ).hexdigest()

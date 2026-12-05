@@ -58,6 +58,14 @@ def test_build_uses_the_probe_entry_on_an_l4_with_a_hard_timeout() -> None:
     assert any("transformers==5.24.1" in p for args in pins for p in args)
 
 
+def test_fp8_probe_build_and_plan_agree_on_two_l4s() -> None:
+    modal = FakeModal()
+    profile = model_profile.QWEN3_6_35B_A3B_FP8.name
+    profile_probe.build(modal, SHA, profile, 900)
+    plan = profile_probe.run(SHA, profile, 900, execute=False)
+    assert modal.options["gpu"] == plan["accelerator"] == "L4:2"
+
+
 @pytest.mark.parametrize("timeout", [0, 59, 901, 1800])
 def test_timeout_out_of_range_is_refused(timeout: int) -> None:
     with pytest.raises(private_phase.PrivatePhaseError):
