@@ -25,7 +25,7 @@ MODEL_SIZE = "1024*704"  # Frame area; portrait aspect comes from the input imag
 CUDA_IMAGE = "nvidia/cuda:12.4.1-cudnn-devel-ubuntu22.04"
 MAX_MP4_BYTES = 180_000_000
 
-weights = modal.Volume.from_name("clipper-wan2-weights", create_if_missing=True)
+weights = modal.Volume.from_name("clipper-wan2-weights", create_if_missing=False)
 hf_secret = modal.Secret.from_name("clipper-wan-hf")
 
 

@@ -22,7 +22,7 @@ SOURCE_SHA256 = "c3bbc6395e47c04646ad3f0ad44f13873511e4ee3189046eafbc682225e746d
 MAX_OUTPUT_BYTES = 90 * 1024 * 1024
 CUDA_IMAGE = "nvidia/cuda:12.4.1-cudnn-devel-ubuntu22.04"
 
-weights = modal.Volume.from_name("clipper-trellis2-weights", create_if_missing=True)
+weights = modal.Volume.from_name("clipper-trellis2-weights", create_if_missing=False)
 hf_secret = modal.Secret.from_name("clipper-trellis2-hf")
 
 

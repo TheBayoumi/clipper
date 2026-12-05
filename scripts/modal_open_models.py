@@ -96,8 +96,8 @@ if (
         "and lower than the editorial execution timeout"
     )
 
-model_cache = modal.Volume.from_name("clipper-hf-cache", create_if_missing=True)
-media_cache = modal.Volume.from_name("clipper-media-cache", create_if_missing=True)
+model_cache = modal.Volume.from_name("clipper-hf-cache", create_if_missing=False)
+media_cache = modal.Volume.from_name("clipper-media-cache", create_if_missing=False)
 hf_secret = modal.Secret.from_name(HF_SECRET_NAME)
 
 base_image = (

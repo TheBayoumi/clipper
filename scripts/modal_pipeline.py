@@ -23,8 +23,8 @@ MEDIA_ROOT = "/media"
 ARTIFACT_ROOT = "/artifacts"
 
 app = modal.App(APP_NAME)
-media_cache = modal.Volume.from_name("clipper-media-cache", create_if_missing=True)
-artifact_volume = modal.Volume.from_name("clipper-production-artifacts", create_if_missing=True)
+media_cache = modal.Volume.from_name("clipper-media-cache", create_if_missing=False)
+artifact_volume = modal.Volume.from_name("clipper-production-artifacts", create_if_missing=False)
 
 if modal.is_local():
     youtube_secret = modal.Secret.from_dict(

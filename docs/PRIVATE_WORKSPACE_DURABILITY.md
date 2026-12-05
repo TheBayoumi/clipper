@@ -41,6 +41,21 @@ Any inventory, count, or list we report must come from a complete read that stat
 and what the total covers. If a tool returns only a page or a truncated table, report
 “the first N of an unknown total.” A number with no denominator is not an inventory.
 
+Taking an inventory is a read, and a read must never create what it measures. A volume listing
+that resolves a name with `create_if_missing=True` creates an empty volume when the name is
+absent, so an inventory taken that way reports a volume that exists only because it was
+measured. Every volume reference in this repo resolves with `create_if_missing=False`, so an
+absent volume raises instead of appearing; a missing volume is a fact to report, not a
+condition to repair silently.
+
+A guard must measure the scope of the operation it is about to perform, not the scope of the
+plan that produced it, and when those two can differ the guard measures the larger one. A copy
+plan can list one file while the operation it drives touches a whole prefix, a whole volume, or
+a re-download; a guard that only adds up the plan will pass an operation that fills the disk.
+Before the guard runs, resolve the actual operation: the bytes it will fetch, the paths it will
+write, and the widest prefix it will touch, and compare that against the space and the limits
+available.
+
 ## Known open limitation: a host that fabricates its own archive
 
 The supervisor verifies the integrity of the archive it receives and the per-chapter identities

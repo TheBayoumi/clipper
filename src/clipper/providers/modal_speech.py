@@ -36,7 +36,7 @@ class ModalMediaBridge:
             modal = importlib.import_module("modal")
         except ImportError as exc:
             raise ProviderUnavailable("install clipper[modal]") from exc
-        return modal.Volume.from_name(self.volume_name, create_if_missing=True)
+        return modal.Volume.from_name(self.volume_name, create_if_missing=False)
 
     @staticmethod
     def _mounted_modal_path(source: Path) -> str | None:

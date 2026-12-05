@@ -26,7 +26,7 @@ CACHE_DIR = Path("/model-cache/clipper-keyframes-v1")
 MAX_SOURCE_BYTES = 20_000_000
 MAX_OUTPUT_BYTES = 20_000_000
 
-volume = modal.Volume.from_name("clipper-qwen-keyframes", create_if_missing=True)
+volume = modal.Volume.from_name("clipper-qwen-keyframes", create_if_missing=False)
 hf_secret = modal.Secret.from_name("clipper-wan-hf")
 
 
