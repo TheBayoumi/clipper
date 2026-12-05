@@ -1431,6 +1431,8 @@ class BookOrchestrator:
                         "review_status": "MINED_UNREVIEWED",
                         "publish_eligible": False,
                         "source_fingerprint": book.source_fingerprint,
+                        "source_kind": book.source.source_kind,
+                        "content_sha256": book.source.content_sha256,
                         "authorization_status": "unverified",
                         "lessons": lessons,
                     }

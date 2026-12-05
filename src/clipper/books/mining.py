@@ -192,6 +192,8 @@ def mine_book(
                 "review_status": "MINED_UNREVIEWED",
                 "publish_eligible": False,
                 "source_fingerprint": source.fingerprint,
+                "source_kind": source.source_kind,
+                "content_sha256": source.content_sha256,
                 "authorization_status": source.authorization_status,
                 "lessons": mined,
             }

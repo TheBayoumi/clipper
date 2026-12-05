@@ -23,6 +23,7 @@ from clipper.books import (
     pdf_acquisition,
     pdf_chapter_text,
     selected_scope,
+    selection,
     whole_book,
 )
 from clipper.books import pdf_chapter_request as chapter_request
@@ -704,3 +705,51 @@ def test_extraction_must_use_the_fingerprint_the_identity_recorded(
             pdf_chapter=extraction,
             pdf_chapter_resolution_fingerprint="0" * 64,
         )
+
+
+def _catalog_for(source_kind: str, content_sha256: str) -> dict[str, object]:
+    uri = f"urn:sha256:{content_sha256}"
+    return {
+        "schema": "clipper-book-editorial-catalog-v1",
+        "books": [
+            {
+                "id": "synthetic-evidence",
+                "title": "Synthetic Book",
+                "author": "Synthetic Author",
+                "pillar": "unreviewed",
+                "source_url": uri,
+                "status": "source_verified_candidate",
+                "source_kind": source_kind,
+                "content_sha256": content_sha256,
+                "lessons": [
+                    {
+                        "id": "lesson-one",
+                        "topic": "topic",
+                        "claim": "claim",
+                        "claim_source_url": f"{uri}#pdf-chapter-0001-p0001",
+                        "visual_action": "action",
+                        "hook_angle": "angle",
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def test_catalog_accepts_a_hash_citation_only_for_a_private_source() -> None:
+    sha = "a" * 64
+    selection._validate_catalog(_catalog_for("private_user_supplied", sha))
+
+    for kind in ("public_domain", "archive_candidate"):
+        with pytest.raises(selection.BookSelectionError, match="must be HTTPS"):
+            selection._validate_catalog(_catalog_for(kind, sha))
+
+
+def test_catalog_refuses_a_hash_citation_for_a_different_content_hash() -> None:
+    catalog = _catalog_for("private_user_supplied", "a" * 64)
+    book = catalog["books"][0]
+    assert isinstance(book, dict)
+    book["content_sha256"] = "b" * 64
+
+    with pytest.raises(selection.BookSelectionError, match="must be HTTPS"):
+        selection._validate_catalog(catalog)

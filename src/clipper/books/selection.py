@@ -73,6 +73,30 @@ def _angles(idea: dict[str, Any]) -> list[dict[str, str]]:
     return configured
 
 
+def _hash_citation(value: object, *, source_kind: object, content_sha256: object) -> bool:
+    """A private adopted source may cite its own hash, optionally with an evidence anchor."""
+    if source_kind != "private_user_supplied" or not isinstance(content_sha256, str):
+        return False
+    if not isinstance(value, str):
+        return False
+    prefix = f"urn:sha256:{content_sha256}"
+    if not value.startswith(prefix):
+        return False
+    rest = value[len(prefix) :]
+    return rest == "" or (rest.startswith("#") and len(rest) > 1)
+
+
+def _cited_url(book: dict[str, Any], value: object) -> bool:
+    """Pinned HTTPS for public sources; the content address only for private adoption."""
+    if isinstance(value, str) and _source_url(value):
+        return True
+    return _hash_citation(
+        value,
+        source_kind=book.get("source_kind"),
+        content_sha256=book.get("content_sha256"),
+    )
+
+
 def _validate_catalog(data: dict[str, Any]) -> list[dict[str, Any]]:
     if data.get("schema") != "clipper-book-editorial-catalog-v1":
         raise BookSelectionError("unknown editorial book catalog schema")
@@ -94,7 +118,7 @@ def _validate_catalog(data: dict[str, Any]) -> list[dict[str, Any]]:
         ):
             raise BookSelectionError("duplicate or unverified book")
         ids.add(book["id"])
-        if not _source_url(book["source_url"]):
+        if not _cited_url(book, book["source_url"]):
             raise BookSelectionError("book source URL must be HTTPS")
         if not isinstance(book.get("lessons"), list) or not book["lessons"]:
             raise BookSelectionError("book has no eligible lesson")
@@ -104,7 +128,7 @@ def _validate_catalog(data: dict[str, Any]) -> list[dict[str, Any]]:
                 raise BookSelectionError("idea missing evidence, hook, or visual action")
             if not IDENTIFIER.fullmatch(idea["id"]):
                 raise BookSelectionError("invalid lesson ID")
-            if not _source_url(idea["claim_source_url"]):
+            if not _cited_url(book, idea["claim_source_url"]):
                 raise BookSelectionError("idea claim source must be HTTPS")
             key = book["id"] + "/" + idea["id"]
             if key in lessons:
