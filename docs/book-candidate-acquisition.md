@@ -255,7 +255,11 @@ Linear image reading projections carry distinct `text_provenance`,
 source-original vs normalized text and normalization notes; they do not
 claim preserved diagram geometry or duplicate image alt-text as prose.
 
-On an authorized local machine with an existing pinned acquisition cache:
+On an authorized local machine with an existing pinned acquisition cache. The
+cached artifact has to match the title's current pin: The Psychology of Money is
+pinned to its PDF (`59ae6b26...`), so an EPUB-era cache no longer matches, and a
+research export whose `source_sha256` was taken from the older EPUB is rejected
+by the source-digest check rather than imported.
 
 ```bash
 clipper books overlay-import --title "The Psychology of Money" \
