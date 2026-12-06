@@ -113,8 +113,12 @@ and generated tiny PDFs/EPUBs.
 
 The Psychology of Money registry expects **211** physical PDF pages. The
 candidate of record was the item's EPUB until 2026-12-06, when the owner chose
-the PDF; the earlier note that said 242 pages was never measured from any file
-we hold. All twenty chapter title pages in this PDF are full-page images with
+the PDF. The earlier note's 242-page count belongs to a different artifact: it
+is the measured page count of the copy saved on 2026-12-01
+(`psychology-of-money-canonical-source-harriman-house-20261201.pdf`, 2,928,126
+bytes, SHA-256 `4316911b...`, a calibre-derived Harriman House PDF taken from
+another Archive item), not of the file this pin names. All twenty chapter title
+pages in this PDF are full-page images with
 no text layer, so chapter-level extraction resolves none of them and fails
 closed rather than producing a chapter map. That is the accepted consequence of
 pinning the PDF, not a defect to work around: no OCR, no weak text matching and
