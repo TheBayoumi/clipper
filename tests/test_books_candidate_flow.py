@@ -75,6 +75,11 @@ def _fixture(
     raw = stream.getvalue()
     candidate = replace(
         baseline,
+        # This fixture serves a synthetic EPUB through the ordinary ingest path to
+        # exercise reviewed book-id resolution, not the pinned container format. A
+        # candidate pinned as a PDF needs the chapter-level request path, which this
+        # test does not exercise, so the fixture declares the format it serves.
+        format="epub",
         expected_sha256=hashlib.sha256(raw).hexdigest(),
         expected_bytes=len(raw),
     )

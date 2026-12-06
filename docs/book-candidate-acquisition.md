@@ -108,8 +108,17 @@ and generated tiny PDFs/EPUBs.
 | Title | Reviewed candidate | Format | Raw byte count | SHA-256 |
 |---|---|---|---:|---|
 | Atomic Habits — James Clear | ISBN 9780735211308, Archive item `atomic-habits-by-james-clear_202601` | EPUB | 4,753,022 | `4f7249b4cecfcf400d36b461e8a49632b041b139a7ce560b40dede43018afdd3` |
-| The Psychology of Money — Morgan Housel | ISBN 9780857197696, item `the-psychology-of-money_202512` | EPUB | 1,912,971 | `13f8143a3f9a75a0beceba653dac9da21ec91eab5bd41384bc3171990e962c0f` |
+| The Psychology of Money — Morgan Housel | ISBN 9780857197696, item `the-psychology-of-money_202512` | PDF | 3,032,768 | `59ae6b26ccf81358921570897e153090065313cec78f4b8140546d49d8dbd8e9` |
 | Deep Work — Cal Newport | UK Piatkus ISBN 9780349411910, item `deep-work-rules-for-focused-success-in-a-distracted-world_202608` | PDF | 1,498,415 | `1df665c62d154777a4db06c3600a568930d7fc79157dcf44a63f9836342fef4b` |
+
+The Psychology of Money registry expects **211** physical PDF pages. The
+candidate of record was the item's EPUB until 2026-12-06, when the owner chose
+the PDF; the earlier note that said 242 pages was never measured from any file
+we hold. All twenty chapter title pages in this PDF are full-page images with
+no text layer, so chapter-level extraction resolves none of them and fails
+closed rather than producing a chapter map. That is the accepted consequence of
+pinning the PDF, not a defect to work around: no OCR, no weak text matching and
+no return to the EPUB.
 
 The Deep Work registry expects 230 physical PDF pages and excludes **only
 page 230**, the reviewed appended third-party distribution page. The raw PDF
