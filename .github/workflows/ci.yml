@@ -46,10 +46,13 @@ jobs:
           timeout --signal=TERM --kill-after=15s 6m \
             python -m pytest -q -s -o addopts="" tests/test_books_qwen_tokenizer_only.py
       - name: Run the test suite
-        run: pytest --junitxml="$RUNNER_TEMP/pytest-junit.xml"
+        run: pytest --junitxml="$RUNNER_TEMP/pytest-junit.xml" --cov-report=json:"$RUNNER_TEMP/coverage.json"
       - name: Write test counts to the job summary
         if: always()
         run: python scripts/ci_test_summary.py "$RUNNER_TEMP/pytest-junit.xml" >> "$GITHUB_STEP_SUMMARY"
+      - name: Write the coverage table to the job summary
+        if: always()
+        run: python scripts/ci_coverage_summary.py "$RUNNER_TEMP/coverage.json" >> "$GITHUB_STEP_SUMMARY"
       - name: Enforce measured package coverage floor (unrounded to 2 decimals)
         run: coverage report --precision=2 --fail-under=95
       - name: Measure GPU-driving script coverage (baseline)
