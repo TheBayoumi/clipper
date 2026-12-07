@@ -49,9 +49,11 @@ jobs:
         run: pytest --junitxml="$RUNNER_TEMP/pytest-junit.xml" --cov-report=json:"$RUNNER_TEMP/coverage.json"
       - name: Write test counts to the job summary
         if: always()
+        continue-on-error: true
         run: python scripts/ci_test_summary.py "$RUNNER_TEMP/pytest-junit.xml" >> "$GITHUB_STEP_SUMMARY"
       - name: Write the coverage table to the job summary
         if: always()
+        continue-on-error: true
         run: python scripts/ci_coverage_summary.py "$RUNNER_TEMP/coverage.json" >> "$GITHUB_STEP_SUMMARY"
       - name: Enforce measured package coverage floor (unrounded to 2 decimals)
         run: coverage report --precision=2 --fail-under=95
