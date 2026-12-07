@@ -45,6 +45,8 @@ jobs:
         run: |
           timeout --signal=TERM --kill-after=15s 6m \
             python -m pytest -q -s -o addopts="" tests/test_books_qwen_tokenizer_only.py
+      - name: Collect the test count
+        run: pytest --collect-only -q -o addopts="" > "$RUNNER_TEMP/pytest-collected.txt" || true
       - name: Run the test suite
         run: pytest --junitxml="$RUNNER_TEMP/pytest-junit.xml" --cov-report=json:"$RUNNER_TEMP/coverage.json"
       - name: Write test counts to the job summary

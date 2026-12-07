@@ -1,9 +1,10 @@
 """Write the collected test count and the pass/fail split to the job summary.
 
 The JUnit XML reports results, not collection, so the collected count is read
-from a separate file written by a collect-only run. A test that is reported as
-skipped because it is an expected failure is counted once, in the xfailed
-column, and subtracted from skipped.
+from a separate file written by a collect-only run. Outcomes are counted per
+test case, so a test that fails in its call phase and again in teardown is
+counted once, and an expected failure is reported in its own column rather than
+inside skipped.
 """
 
 from __future__ import annotations
@@ -46,42 +47,42 @@ def read_collected(path: Path) -> int | None:
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     junit = Path(args[0] if args else "pytest-junit.xml")
-    collected_path = Path(args[1] if len(args) > 1 else "pytest-collected.txt")
-    collected = read_collected(collected_path)
+    collected = read_collected(Path(args[1] if len(args) > 1 else "pytest-collected.txt"))
+    print("### Test counts")
+    print()
     try:
         root = ET.parse(junit).getroot()  # noqa: S314 - written by this job's own pytest run
     except (OSError, ET.ParseError) as exc:
-        print("### Test counts")
-        print()
-        print(f"Test counts unavailable: {type(exc).__name__} reading {junit.name}.")
+        print(f"Counts unavailable: {type(exc).__name__} reading {junit.name}.")
         return 0
-    totals: Counter[str] = Counter()
-    suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
-    for suite in suites:
-        for key in ("tests", "failures", "errors", "skipped"):
-            try:
-                totals[key] += int(suite.get(key, 0))
-            except (TypeError, ValueError):
-                continue
+    cases = list(root.iter("testcase"))
+    if not cases:
+        print(f"Counts unavailable: {junit.name} holds no test cases.")
+        return 0
     per_tier: Counter[str] = Counter()
-    xfailed = 0
-    for case in root.iter("testcase"):
+    failures = errors = skipped_total = xfailed = 0
+    for case in cases:
         per_tier[tier(case.get("classname", ""))] += 1
-        xfailed += 1 if is_xfail(case) else 0
-    skipped = max(0, totals["skipped"] - xfailed)
-    passed = totals["tests"] - totals["failures"] - totals["errors"] - totals["skipped"]
-    print("### Test counts")
-    print()
+        failures += 1 if case.find("failure") is not None else 0
+        errors += 1 if case.find("error") is not None else 0
+        skipped = case.find("skipped")
+        if skipped is not None:
+            skipped_total += 1
+            xfailed += 1 if is_xfail(case) else 0
+    reported = len(cases)
+    skipped = max(0, skipped_total - xfailed)
+    passed = max(0, reported - failures - errors - skipped_total)
     print("| collected | reported | passed | failed | errors | skipped | xfailed |")
     print("| --- | --- | --- | --- | --- | --- | --- |")
     print(
-        f"| {collected if collected is not None else 'n/a'} | {totals['tests']} | {passed} | "
-        f"{totals['failures']} | {totals['errors']} | {skipped} | {xfailed} |"
+        f"| {collected if collected is not None else 'n/a'} | {reported} | {passed} | "
+        f"{failures} | {errors} | {skipped} | {xfailed} |"
     )
     print()
     print("Reported is what the run executed; collected is what the suite collects.")
-    print("collection fails or a file is deselected. The suite has no unit/integration/acceptance")
-    print("markers, so the only split is by file name:")
+    print(
+        "The suite has no unit/integration/acceptance markers, so the only split is by file name:"
+    )
     print()
     print("| group | tests |")
     print("| --- | --- |")
