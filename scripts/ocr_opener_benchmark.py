@@ -54,7 +54,27 @@ def _title_shaped(words: list[str]) -> bool:
     return letters / total >= 0.6
 
 
-def score_page(text: str, entry: dict[str, object]) -> dict[str, object]:
+def derive_titles(pdf: Path, contents_pages: list[int]) -> dict[int, str]:
+    """Read the chapter titles from the book's own contents pages.
+
+    The titles are never stored, logged or uploaded: they exist only in memory
+    for the length of the run, and only booleans derived from them are printed.
+    """
+    import fitz  # PyMuPDF
+
+    doc = fitz.open(pdf)
+    entries: dict[int, str] = {}
+    for page_number in contents_pages:
+        for line in doc[page_number - 1].get_text().splitlines():
+            match = re.match(r"^(\d{1,2})\.\s*(.+)$", line.strip())
+            if match:
+                entries[int(match.group(1))] = match.group(2).strip()
+    return entries
+
+
+def score_page(
+    text: str, entry: dict[str, object], expected_title: str | None = None
+) -> dict[str, object]:
     """Score one page on structure: the chapter number, then a title-shaped line.
 
     The number may share its line with the title or sit on its own line, so the
@@ -74,7 +94,8 @@ def score_page(text: str, entry: dict[str, object]) -> dict[str, object]:
             candidate = norm(lines[index + 1]).split()
         title_line = _title_shaped(candidate)
         break
-    return {"number": number_ok, "title_line": title_line}
+    exact = bool(expected_title) and norm(expected_title) in norm(text)
+    return {"number": number_ok, "title_line": title_line, "title_exact": exact}
 
 
 def sha256_file(path: Path) -> str:
@@ -243,6 +264,10 @@ def _run_isolated(candidate: str, image: Path, scratch: Path) -> dict[str, objec
 
 def cmd_run(args: argparse.Namespace) -> int:
     fixture = load_fixture(Path(args.fixture), Path(args.pdf))
+    titles = derive_titles(Path(args.pdf), list(fixture["contents_pages"]))
+    missing = [entry["number"] for entry in fixture["openers"] if entry["number"] not in titles]
+    if missing:
+        raise SystemExit(f"contents pages give no title for chapter numbers {missing}")
     images = Path(args.images_dir)
     scratch = Path(args.out).parent / "ocr-scratch"
     scratch.mkdir(parents=True, exist_ok=True)
@@ -265,7 +290,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             {
                 "page": entry["page"],
                 "sec": round(time.monotonic() - started, 2),
-                **score_page("\n".join(lines), entry),
+                **score_page("\n".join(lines), entry, titles[entry["number"]]),
             }
         )
     done = [row for row in rows if "error" not in row]
@@ -275,7 +300,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "pages": len(rows),
         "scored": len(done),
         "number_ok": sum(1 for row in done if row["number"]),
-        "title_line": sum(1 for row in done if row["title_line"]),
+        "title_exact": sum(1 for row in done if row["title_exact"]),
         "mean_sec_per_page": round(sum(row["sec"] for row in done) / len(done), 2)
         if done
         else None,

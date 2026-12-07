@@ -101,13 +101,13 @@ jobs:
                   label,
                   f"{m['scored']}/{m['pages']}",
                   f"{m['number_ok']}/{m['scored']}" if m["scored"] else "-",
-                  f"{m['title_line']}/{m['scored']}" if m["scored"] else "-",
+                  f"{m['title_exact']}/{m['scored']}" if m["scored"] else "-",
                   f"{m['mean_sec_per_page']}" if m["mean_sec_per_page"] is not None else "-",
               ))
           import os
           print(f"### OCR candidate: {os.environ['CANDIDATE']}")
           print()
-          print("| pass | pages scored | chapter number recovered | title-shaped line | mean s/page |")
+          print("| pass | pages scored | chapter number | title exact | mean s/page |")
           print("| --- | --- | --- | --- | --- |")
           for row in rows:
               print("| " + " | ".join(row) + " |")
