@@ -1,0 +1,87 @@
+{
+  "book_id": "psychology-of-money",
+  "source_sha256": "59ae6b26ccf81358921570897e153090065313cec78f4b8140546d49d8dbd8e9",
+  "note": "Structural ground truth only: page number and chapter number, bound to the pinned source by sha256. No title text, no title hashes, no word hashes.",
+  "openers": [
+    {
+      "page": 16,
+      "number": 1
+    },
+    {
+      "page": 27,
+      "number": 2
+    },
+    {
+      "page": 37,
+      "number": 3
+    },
+    {
+      "page": 45,
+      "number": 4
+    },
+    {
+      "page": 52,
+      "number": 5
+    },
+    {
+      "page": 64,
+      "number": 6
+    },
+    {
+      "page": 75,
+      "number": 7
+    },
+    {
+      "page": 83,
+      "number": 8
+    },
+    {
+      "page": 86,
+      "number": 9
+    },
+    {
+      "page": 91,
+      "number": 10
+    },
+    {
+      "page": 99,
+      "number": 11
+    },
+    {
+      "page": 106,
+      "number": 12
+    },
+    {
+      "page": 118,
+      "number": 13
+    },
+    {
+      "page": 127,
+      "number": 14
+    },
+    {
+      "page": 133,
+      "number": 15
+    },
+    {
+      "page": 140,
+      "number": 16
+    },
+    {
+      "page": 147,
+      "number": 17
+    },
+    {
+      "page": 158,
+      "number": 18
+    },
+    {
+      "page": 169,
+      "number": 19
+    },
+    {
+      "page": 175,
+      "number": 20
+    }
+  ]
+}

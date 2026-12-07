@@ -1,0 +1,128 @@
+name: Book OCR opener benchmark
+
+# Scores candidate OCR engines on the pinned chapter-opening pages of one book.
+# The book file is fetched at run time from the archive.org record pinned in
+# niches/book-source-candidates-v1.json and verified by size and SHA-256 before
+# use. No book file, page image, page text or OCR text is committed, logged or
+# uploaded: the ground-truth fixture holds salted title hashes, and the only
+# artifact is a metrics JSON of booleans, ratios and timings.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["review/unified-tts-cleanup"]
+    paths:
+      - ".github/workflows/ocr-opener-benchmark.yml"
+      - "scripts/ocr_opener_benchmark.py"
+      - "tests/fixtures/ocr_opener_expected.json"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ocr-opener-benchmark-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    name: "OCR candidate: ${{ matrix.candidate }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - candidate: tesseract
+            deps: "pymupdf==1.26.3 pillow==11.3.0"
+          - candidate: rapidocr
+            deps: "pymupdf==1.26.3 pillow==11.3.0 rapidocr-onnxruntime==1.4.4"
+          - candidate: easyocr
+            deps: "pymupdf==1.26.3 pillow==11.3.0 easyocr==1.7.2"
+          - candidate: granite-docling
+            deps: "pymupdf==1.26.3 pillow==11.3.0 transformers==4.57.3"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Tesseract engine
+        if: matrix.candidate == 'tesseract'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends tesseract-ocr
+
+      - name: Install CPU-only Torch
+        if: matrix.candidate == 'easyocr' || matrix.candidate == 'granite-docling'
+        run: |
+          python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \
+            'torch==2.6.0+cpu' 'torchvision==0.21.0+cpu'
+
+      - name: Install candidate dependencies
+        run: python -m pip install --no-cache-dir ${{ matrix.deps }}
+
+      - name: Fetch pinned source and verify SHA-256
+        run: python scripts/ocr_opener_benchmark.py fetch --out "$RUNNER_TEMP/source.pdf"
+
+      - name: Render opener pages into the runner temp directory
+        run: |
+          python scripts/ocr_opener_benchmark.py render \
+            --pdf "$RUNNER_TEMP/source.pdf" --out-dir "$RUNNER_TEMP/pages" --crop
+
+      - name: Run candidate on full pages
+        run: |
+          python scripts/ocr_opener_benchmark.py run --candidate ${{ matrix.candidate }} \
+            --pdf "$RUNNER_TEMP/source.pdf" --images-dir "$RUNNER_TEMP/pages" \
+            --out "$RUNNER_TEMP/full.json"
+
+      - name: Run candidate on the top 35% crop
+        run: |
+          python scripts/ocr_opener_benchmark.py run --candidate ${{ matrix.candidate }} --crop \
+            --pdf "$RUNNER_TEMP/source.pdf" --images-dir "$RUNNER_TEMP/pages" \
+            --out "$RUNNER_TEMP/crop.json"
+
+      - name: Write result table to the job summary
+        if: always()
+        continue-on-error: true
+        env:
+          CANDIDATE: ${{ matrix.candidate }}
+        run: |
+          python - "$RUNNER_TEMP" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          rows = []
+          for name, label in (("full.json", "full page"), ("crop.json", "top 35% crop")):
+              path = root / name
+              if not path.exists():
+                  rows.append((label, "-", "-", "-", "-"))
+                  continue
+              m = json.loads(path.read_text())
+              rows.append((
+                  label,
+                  f"{m['scored']}/{m['pages']}",
+                  f"{m['number_ok']}/{m['scored']}" if m["scored"] else "-",
+                  f"{m['title_line']}/{m['scored']}" if m["scored"] else "-",
+                  f"{m['mean_sec_per_page']}" if m["mean_sec_per_page"] is not None else "-",
+              ))
+          import os
+          print(f"### OCR candidate: {os.environ['CANDIDATE']}")
+          print()
+          print("| pass | pages scored | chapter number recovered | title-shaped line | mean s/page |")
+          print("| --- | --- | --- | --- | --- |")
+          for row in rows:
+              print("| " + " | ".join(row) + " |")
+          PY
+
+      - name: Upload metrics only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ocr-metrics-${{ matrix.candidate }}
+          path: |
+            ${{ runner.temp }}/full.json
+            ${{ runner.temp }}/crop.json
+          retention-days: 14
+
+      - name: Delete rendered pages
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/pages" "$RUNNER_TEMP/source.pdf"
