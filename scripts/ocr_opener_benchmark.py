@@ -15,11 +15,11 @@ public log.
 from __future__ import annotations
 
 import argparse
-import contextlib
 import hashlib
-import io
 import json
+import os
 import re
+import subprocess
 import sys
 import time
 import unicodedata
@@ -43,18 +43,36 @@ def norm(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _title_shaped(words: list[str]) -> bool:
+    """A short run of mostly alphabetic words that is not a number or a page folio."""
+    if not 1 <= len(words) <= 12:
+        return False
+    if words[0].isdigit():
+        return False
+    letters = sum(ch.isalpha() for word in words for ch in word)
+    total = sum(len(word) for word in words) or 1
+    return letters / total >= 0.6
+
+
 def score_page(text: str, entry: dict[str, object]) -> dict[str, object]:
-    """Score one page on structure only: the chapter number, then a title-shaped line."""
-    lines = [line for line in text.splitlines() if line.strip()]
+    """Score one page on structure: the chapter number, then a title-shaped line.
+
+    The number may share its line with the title or sit on its own line, so the
+    line carrying the number is checked first and the next non-empty line after
+    it is checked when the number line carries nothing else.
+    """
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
     tokens = norm(text).split()
     number_ok = any(tok.strip(".,:;#") == str(entry["number"]) for tok in tokens[:6])
     title_line = False
-    for line in lines[:6]:
+    for index, line in enumerate(lines[:6]):
         words = norm(line).split()
         if not words or words[0].strip(".,:;#") != str(entry["number"]):
             continue
-        rest = words[1:]
-        title_line = len(rest) >= 2 and not rest[0].isdigit()
+        candidate = words[1:]
+        if not _title_shaped(candidate) and index + 1 < len(lines):
+            candidate = norm(lines[index + 1]).split()
+        title_line = _title_shaped(candidate)
         break
     return {"number": number_ok, "title_line": title_line}
 
@@ -122,8 +140,6 @@ def _engine(name: str, factory: Callable[[], object]) -> object:
 
 
 def _tesseract(path: Path) -> list[str]:
-    import subprocess
-
     proc = subprocess.run(
         ["tesseract", "stdin", "stdout", "--psm", "6"],
         input=path.read_bytes(),
@@ -183,27 +199,68 @@ CANDIDATES = {
 }
 
 
+def _page_worker(candidate: str, image: str, out: str) -> int:
+    """Run one page in this process; the parent discards everything it prints."""
+    try:
+        lines = CANDIDATES[candidate](Path(image))
+    except Exception as exc:
+        Path(out).write_text(json.dumps({"error": type(exc).__name__}))
+        return 1
+    Path(out).write_text(json.dumps({"lines": lines}))
+    return 0
+
+
+def _run_isolated(candidate: str, image: Path, scratch: Path) -> dict[str, object]:
+    """Run one page in a child process with stdout and stderr on /dev/null.
+
+    A library that writes to file descriptors 1 and 2 directly, or that spawns a
+    helper, cannot reach the parent's log this way.
+    """
+    out = scratch / f"{image.stem}-{candidate}.json"
+    if out.exists():
+        out.unlink()
+    with open(os.devnull, "wb") as null:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "scripts.ocr_opener_benchmark",
+                "_worker",
+                candidate,
+                str(image),
+                str(out),
+            ],
+            stdout=null,
+            stderr=null,
+            stdin=subprocess.DEVNULL,
+            timeout=600,
+            check=False,
+        )
+    if not out.exists():
+        return {"error": f"worker exit {proc.returncode}"}
+    return json.loads(out.read_text())
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     fixture = load_fixture(Path(args.fixture), Path(args.pdf))
-    engine = CANDIDATES[args.candidate]
     images = Path(args.images_dir)
+    scratch = Path(args.out).parent / "ocr-scratch"
+    scratch.mkdir(parents=True, exist_ok=True)
     rows = []
     for entry in fixture["openers"]:
         path = images / f"{'crop' if args.crop else 'page'}-{entry['page']}.png"
         started = time.monotonic()
-        sink = io.StringIO()
-        try:
-            with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
-                lines = engine(path)
-        except Exception as exc:
+        result = _run_isolated(args.candidate, path, scratch)
+        if "error" in result:
             rows.append(
                 {
                     "page": entry["page"],
-                    "error": type(exc).__name__,
+                    "error": str(result["error"]),
                     "sec": round(time.monotonic() - started, 2),
                 }
             )
             continue
+        lines = result["lines"]
         rows.append(
             {
                 "page": entry["page"],
@@ -256,6 +313,11 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--out", required=True)
     run.add_argument("--crop", action="store_true")
     run.set_defaults(func=cmd_run)
+    worker = sub.add_parser("_worker")
+    worker.add_argument("candidate")
+    worker.add_argument("image")
+    worker.add_argument("out")
+    worker.set_defaults(func=lambda a: _page_worker(a.candidate, a.image, a.out))
     args = parser.parse_args(argv)
     return args.func(args)
 
