@@ -166,7 +166,6 @@ def load_approval(path: Path, digest: str, sha: str, *, now: datetime | None = N
             isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9_.:/-]{3,128}", value)),
             "invalid or missing approval " + key,
         )
-    _require(data["workspace"] == "mahmoud-bayoumi-mm", "workspace scope mismatch")
     _require(
         data["credential_route"] == "actions-existing-secret-route",
         "Actions-only credential route required",

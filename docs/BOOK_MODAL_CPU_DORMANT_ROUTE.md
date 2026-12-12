@@ -10,13 +10,15 @@ references stored in a temporary approval are `2026-11-25T11:09:05+02:00` and
 authentication, account-spend enforcement, or a guarantee that an included
 credit balance remains. No fabricated positive hard-dollar cap is recorded.
 
-The only expected workspace is `mahmoud-bayoumi-mm`. The only live credential
-route is the existing unsuffixed Actions `MODAL_TOKEN_ID` and
-`MODAL_TOKEN_SECRET` pair, with `MODAL_PROFILE` absent. Do not create new
-tokens, Google credentials, secret/volume resources, or broader connection
-checks. The approved operation is
-`PUBLIC_SYNTHETIC_MODEL_FREE_BOOK_REHEARSAL` only—never private books,
-model inference, deployment, publishing, or paid overage.
+No workspace is hardcoded. A future trusted workflow selects the account by
+supplying its existing token pair as `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`,
+with `MODAL_PROFILE` absent. For example, a bb run would supply the bb token
+pair and use `"workspace":"mahmoud-bayoumi-bb"` in both the manifest and owner
+signed approval. The manifest's `"credential_route":"actions-existing-secret-route"`
+stays fixed. The worker blocks if the SDK detects a different workspace.
+This does not wire a workflow or authorize any new credential or resource.
+The approved operation is `PUBLIC_SYNTHETIC_MODEL_FREE_BOOK_REHEARSAL` only,
+never private books, model inference, deployment, publishing, or paid overage.
 
 ## Historical one-shot execution and removal
 
@@ -43,10 +45,11 @@ reproduction, not a retained successful historical report.
 
 The default CLI remains an inert JSON plan. The bounded parent revalidates
 clean full-SHA local checkout, exact approval bytes/digest, strict field set,
-unexpired authority, selected Actions token pair and lifecycle receipt.
+unexpired manifest and selected Actions token route.
 It creates a temporary journal and single-use worker capability.
-The internal worker rechecks all input constraints before SDK access,
-performs the client-bound workspace lookup **within** the bounded
+The internal worker rechecks all input constraints, verifies the independent
+owner signature, confirms one-use approval consumption and rechecks expiry
+before SDK access. It performs the client-bound workspace lookup **within** the bounded
 control-plane window, requires an exact workspace match and verifies
 approval expiry **after** identity but before any App/Image construction.
 

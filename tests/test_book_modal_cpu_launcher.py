@@ -24,7 +24,7 @@ def _manifest(tmp_path: Path, **overrides: Any) -> tuple[Path, str]:
         "schema": "clipper-modal-public-synthetic-approval-v2",
         "intent": launcher.INTENT,
         "source_sha": SHA,
-        "workspace": "mahmoud-bayoumi-mm",
+        "workspace": "example-synthetic-workspace",
         "environment": "qualification",
         "credential_route": "actions-existing-secret-route",
         "expires_utc": (datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
@@ -106,7 +106,7 @@ def test_no_approval_blocks_before_client_construction(
         {"execution_permission": False},
         {"source_sha": "b" * 40},
         {"workspace": ""},
-        {"workspace": "wrong-workspace"},
+        {"workspace": "bad workspace syntax"},
         {"credential_route": "unknown"},
         {"included_credit_only": False},
         {"paid_overage_authorized": True},
@@ -1022,7 +1022,7 @@ def test_approval_parses_same_digest_bound_bytes_during_atomic_path_swap(
     monkeypatch.setattr(Path, "open", swapping_open)
     approval = launcher.load_approval(path, digest, SHA)
     assert first_read
-    assert approval.workspace == "mahmoud-bayoumi-mm"
+    assert approval.workspace == "example-synthetic-workspace"
     assert json.loads(path.read_text()) == {"intent": "OTHER_OPERATION"}
 
 
@@ -1468,7 +1468,7 @@ def test_reached_internal_worker_requires_scoped_inputs_before_sdk(
 
     def fake_internal(approval: launcher.Approval, j: Path, r: Path) -> int:
         events.append("identity-before-resource")
-        assert approval.workspace == "mahmoud-bayoumi-mm"
+        assert approval.workspace == "example-synthetic-workspace"
         assert j == journal and r == result
         return 0
 
@@ -1506,10 +1506,13 @@ def test_reached_internal_worker_requires_scoped_inputs_before_sdk(
     assert "DORMANT_LAUNCH_BLOCKED" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(
+    "approved_workspace", ["example-first-workspace", "example-second-workspace"]
+)
 def test_worker_identity_exact_workspace_and_unexpired_before_remote(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approved_workspace: str
 ) -> None:
-    path, digest = _manifest(tmp_path)
+    path, digest = _manifest(tmp_path, workspace=approved_workspace)
     approval = launcher.load_approval(path, digest, SHA)
     calls: list[str] = []
 
@@ -1562,7 +1565,7 @@ def test_scoped_approval_rejects_paid_and_generic_before_client(
     for bad in (
         {"paid_overage_authorized": True},
         {"included_credit_only": False},
-        {"workspace": "foreign"},
+        {"workspace": "not a valid name"},
         {"intent": "MODEL_INFERENCE"},
         {"owner_request_ref": "other"},
         {"credit_confirmation_ref": "other"},

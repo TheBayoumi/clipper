@@ -258,10 +258,21 @@ statement has these fields:
 | `ref` | `refs/heads/review/unified-tts-cleanup` |
 | `sha` | Full source commit object ID |
 | `operation` | `PUBLIC_SYNTHETIC_MODEL_FREE_BOOK_REHEARSAL` |
-| `workspace` | The workspace named and allowed by the exact manifest |
+| `workspace` | Exact workspace approved by the owner and named in the manifest (example: `mahmoud-bayoumi-bb`) |
 | `expires_at` | Exact manifest expiry rendered in UTC ISO 8601 with `+00:00` |
 | `approval_id` | Unique 32-character lowercase hexadecimal ID |
 | `manifest_sha256` | SHA-256 of the exact manifest bytes |
+
+No workspace is hardcoded. A future trusted workflow selects the account
+through the Modal token pair it supplies as `MODAL_TOKEN_ID` and
+`MODAL_TOKEN_SECRET`, with `MODAL_PROFILE` absent. For example, a bb run
+would supply the existing bb pair. Both the manifest and signed statement
+must name the intended workspace (example: `"workspace":"mahmoud-bayoumi-bb"`).
+The manifest's `"credential_route":"actions-existing-secret-route"` stays
+fixed; it governs how the tokens arrive, not which account they select.
+The worker blocks before constructing resources unless the SDK resolves the
+supplied token pair to the exact workspace the owner signed. The launcher
+has no separate account allowlist.
 
 On the actual worker entry path, before Modal access, the launcher checks
 repository identity, source commit, all bound fields and expiry. It verifies
@@ -280,7 +291,9 @@ local checks cannot attest how job credentials were provisioned. The worker
 creates `refs/tags/clipper-consumed/<approval_id>` pointing to the approved tag
 object. It never updates or deletes a ref. A duplicate, denied or uncertain
 create is not success, even if this burns an approval without starting work.
-There is no local fallback. The GitHub writer consumes approval; it cannot
+There is no local fallback. The worker checks expiry after the confirmed
+claim and immediately before the first Modal client access. If it expires,
+the marker stays and the worker blocks. The GitHub writer consumes approval; it cannot
 create owner signatures or manage the owner's account signing keys.
 
 Two limits remain. A malicious repo writer who can delete the consumption ref
