@@ -285,11 +285,58 @@ def test_validated_result_requires_both_tracks_pin_and_empty_attempts() -> None:
             launcher._validate_child_report(changed, SHA)
 
 
-def test_actual_run_remote_inert_sdk_stages_and_cleanup(tmp_path: Path) -> None:
-    approval_file, digest = _manifest(tmp_path)
+@pytest.mark.parametrize("boundary", ["match", "mismatch", "before_client", "during_hydrate"])
+def test_real_worker_binds_sdk_client_and_checks_workspace_and_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    import importlib.metadata
+
+    start = datetime(2026, 12, 12, 12, tzinfo=UTC)
+    expiry = start + timedelta(minutes=5)
+    now = start
+    approval_file, digest = _manifest(tmp_path, expires_utc=expiry.isoformat())
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:  # type: ignore[override]
+            assert tz is UTC
+            return now
+
+    monkeypatch.setattr(launcher, "datetime", Clock)
     approval = launcher.load_approval(approval_file, digest, SHA)
     events: list[str] = []
     kwargs_seen: list[dict[str, object]] = []
+    selected_client = object()
+
+    def sdk_version(name: str) -> str:
+        nonlocal now
+        assert name == "modal"
+        events.append("sdk-version")
+        if boundary == "before_client":
+            now = expiry
+        return "1.5.5"
+
+    class Client:
+        @staticmethod
+        def from_env() -> object:
+            events.append("client")
+            return selected_client
+
+    class Workspace:
+        name = "other-sdk-workspace" if boundary == "mismatch" else approval.workspace
+
+        @staticmethod
+        def from_context(*, client: object) -> Workspace:
+            assert client is selected_client
+            events.append("workspace")
+            return Workspace()
+
+        def hydrate(self, *, client: object) -> None:
+            nonlocal now
+            assert client is selected_client
+            events.append("hydrate")
+            if boundary == "during_hydrate":
+                now = expiry
 
     class Image:
         @staticmethod
@@ -339,6 +386,7 @@ def test_actual_run_remote_inert_sdk_stages_and_cleanup(tmp_path: Path) -> None:
 
         def run(self, **kw: object) -> App:
             assert kw["environment_name"] == approval.environment
+            assert kw["client"] is selected_client
             events.append("app-run")
             return self
 
@@ -348,15 +396,45 @@ def test_actual_run_remote_inert_sdk_stages_and_cleanup(tmp_path: Path) -> None:
         def __exit__(self, *_args: object) -> None:
             events.append("app-exit")
 
-    controller = launcher.ModalControl()
-    controller._modal = SimpleNamespace(Image=Image, App=App)
-    controller._client = object()
-    result = controller.run_remote(approval, lambda phase, item: events.append(phase))
+    monkeypatch.setattr(importlib.metadata, "version", sdk_version)
+    monkeypatch.setitem(
+        sys.modules,
+        "modal",
+        SimpleNamespace(Client=Client, Workspace=Workspace, Image=Image, App=App),
+    )
+    journal, output = tmp_path / "ids.jsonl", tmp_path / "result.json"
+    assert launcher._internal_worker(approval, journal, output) == (0 if boundary == "match" else 2)
+    if boundary != "match":
+        assert not output.exists()
+        assert events == (
+            ["sdk-version"]
+            if boundary == "before_client"
+            else ["sdk-version", "client", "workspace", "hydrate"]
+        )
+        assert not kwargs_seen
+        _, phases = launcher._read_journal(journal)
+        assert "WORKER_ERROR" in phases and "BUILD_BEGIN" not in phases
+        return
+    assert events == [
+        "sdk-version",
+        "client",
+        "workspace",
+        "hydrate",
+        "image",
+        "clone-prepared",
+        "app",
+        "app-run",
+        "spawn",
+        "get",
+        "cancel",
+        "app-exit",
+    ]
+    result = json.loads(output.read_text())
     assert result["app_id"] == "ap-AAAAAAAAAAAAAAAAAAAAAA"
     assert result["call_id"] == "fc-synthetic-1"
-    assert events.index("APP_ID") < events.index("SPAWN_BEGIN")
-    assert events.index("CALL_ID") < events.index("GET_BEGIN")
-    assert events.index("cancel") < events.index("app-exit")
+    _, phases = launcher._read_journal(journal)
+    assert phases.index("APP_ID") < phases.index("SPAWN_BEGIN")
+    assert phases.index("CALL_ID") < phases.index("GET_BEGIN")
     assert kwargs_seen[0]["cpu"] == (1, 1)
     assert kwargs_seen[0]["memory"] == (512, 512)
     assert kwargs_seen[0]["include_source"] is False

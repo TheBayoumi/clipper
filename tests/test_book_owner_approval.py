@@ -56,6 +56,7 @@ class Scenario:
     fail_signing_lookup: bool = False
     now: datetime = START
     expire_during: str = ""
+    claim_status: int = 201
     fail_case: str = ""
     events: list[str] = field(default_factory=list)
 
@@ -116,8 +117,8 @@ class Scenario:
         if path == f"{root}/git/refs":
             assert token == INERT_INSTALLATION_VALUE
             assert create == {"ref": f"refs/tags/clipper-consumed/{ID}", "sha": TAG}
-            if self.claimed:
-                raise approval.ApprovalRejected("already consumed")
+            if self.claimed or self.claim_status >= 400:
+                return {"message": "synthetic ref creation rejected"}
             self.claimed = True
             self.events.append("claim written")
             if self.expire_during == "consume":
@@ -204,9 +205,12 @@ def scenario(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, keys: tuple[Path, 
             path = req.selector.removeprefix("/")
             header = req.get_header("Authorization", "")
             create = None if req.data is None else json.loads(req.data)
+            assert req.get_method() == ("POST" if path == CLAIM else "GET")
+            already_claimed = current.claimed
             payload = current.github(path, token=header.removeprefix("Bearer "), create=create)
+            status = 200 if path != CLAIM else 422 if already_claimed else current.claim_status
             double = BytesIO(json.dumps(payload).encode())
-            response = addinfourl(double, Message(), req.full_url, 201 if create else 200)
+            response = addinfourl(double, Message(), req.full_url, status)
             response.msg = "Synthetic response"
             return response
 
@@ -253,6 +257,7 @@ def test_owner_signature_is_consumed_before_worker_and_replay_blocks(
         "worker",
     ]
     assert launcher.main(scenario.args) == 2
+    assert scenario.github_calls.count(CLAIM) == 2
     assert scenario.reached == ["credential", "worker"]
 
 
@@ -414,3 +419,21 @@ def test_transport_rejects_unsafe_http_responses(
     with pytest.raises(approval.ApprovalRejected):
         approval._github("synthetic")
     assert requests == ["https://api.github.com/synthetic"]
+
+
+@pytest.mark.parametrize("status", [201, 200, 202, 403, 422])
+def test_real_consumption_post_requires_http_201(
+    scenario: Scenario, tmp_path: Path, status: int
+) -> None:
+    scenario.claim_status = status
+    scenario.sign(scenario.owner_key, tmp_path / "valid")
+    assert launcher.main(scenario.args) == (0 if status == 201 else 2)
+    assert scenario.github_calls.count(CLAIM) == 1
+    assert scenario.reached == (["credential", "worker"] if status == 201 else [])
+    expected = ["signature verified"]
+    if status < 400:
+        # A correct matching ref/object body still cannot substitute for 201.
+        expected.extend(["claim written", "claim response"])
+    if status == 201:
+        expected.extend(["credential", "worker"])
+    assert scenario.events == expected
