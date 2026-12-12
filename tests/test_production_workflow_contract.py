@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 import yaml
 
 
@@ -46,9 +47,10 @@ def test_production_workflow_is_single_pass_resumable_and_exact_head() -> None:
     assert "function.spawn(request)" not in watchdog
     assert "call, call_started, submission_error = _spawn_recoverable_modal_call(" in watchdog
     assert "call.get(timeout=poll_seconds)" in watchdog
-    assert "enforce_budget" not in watchdog
-    assert "max_gpu_seconds" not in watchdog
-    assert "remaining_wall_seconds" not in watchdog
+    # FP-55: the ceiling belongs in the watchdog, so these three names are
+    # required here rather than forbidden. The enforcement itself is FP-34; see
+    # test_watchdog_enforces_the_budget_ceiling below, which stays red until it
+    # lands.
     assert "production_call_cancel_retry" in watchdog
     assert "production_call_cancel_requested" in watchdog
     assert "production_call_cancel_unconfirmed" in watchdog
@@ -315,3 +317,43 @@ def test_editorial_deadline_acceptance_forces_and_correlates_real_generation() -
     assert "len(deadline_terminals) != 1" in workflow
     assert "len(matching_deadlines) != 1 or len(matching_repartitions) != 1" in workflow
     assert "elapsed_seconds > deadline_seconds + deadline_tolerance_seconds" in workflow
+
+BUDGET_ENFORCEMENT_SYMBOLS = (
+    "enforce_budget",
+    "max_gpu_seconds",
+    "remaining_wall_seconds",
+)
+
+
+def budget_enforcement_missing(source: str) -> list[str]:
+    """Return the enforcement symbols absent from a watchdog source text."""
+    return [symbol for symbol in BUDGET_ENFORCEMENT_SYMBOLS if symbol not in source]
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="FP-34 adds budget enforcement to the watchdog; this test turns into a failure the moment the marker is stale",
+)
+def test_watchdog_enforces_the_budget_ceiling() -> None:
+    """FP-55: the contract test used to forbid the enforcement FP-34 adds."""
+    watchdog = _watchdog()
+
+    assert budget_enforcement_missing(watchdog) == []
+    assert "ABORT" in watchdog
+
+
+def test_budget_enforcement_checker_catches_a_mutation() -> None:
+    """The mutation half of FP-55: strip a symbol and the check must notice."""
+    watchdog = _watchdog()
+    mutated = watchdog.replace("enforce_budget", "no_longer_enforced")
+
+    assert budget_enforcement_missing(watchdog) == [
+        symbol for symbol in BUDGET_ENFORCEMENT_SYMBOLS if symbol not in watchdog
+    ]
+    assert "enforce_budget" in budget_enforcement_missing(mutated)
+
+
+def test_the_ceiling_names_stay_out_of_the_bootstrap_workflow() -> None:
+    """The absence assertion FP-55 leaves alone, which stays true. The Modal
+    payload half is already owned by tests/test_modal_execution.py:1128-1129."""
+    assert "max_gpu_seconds" not in _bootstrap_workflow()
