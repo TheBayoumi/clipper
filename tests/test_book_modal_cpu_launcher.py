@@ -147,11 +147,11 @@ def test_workspace_mismatch_blocks_resource_call(tmp_path: Path) -> None:
             raise AssertionError("workspace mismatch reached resource phase")
 
     with pytest.raises(launcher.LaunchBlocked, match="workspace"):
-        launcher.execute(SHA, approval, FakeControl(), external_control_verified=True)
+        launcher.execute(SHA, approval, FakeControl(), injected_control_authorized=True)
     assert events == ["identity-read"]
 
 
-def test_external_control_requirement_precedes_identity(tmp_path: Path) -> None:
+def test_injected_control_authorization_precedes_identity(tmp_path: Path) -> None:
     path, digest = _manifest(tmp_path)
     approval = launcher.load_approval(path, digest, SHA)
     events: list[str] = []
@@ -165,8 +165,8 @@ def test_external_control_requirement_precedes_identity(tmp_path: Path) -> None:
             events.append("resource")
             return {}
 
-    with pytest.raises(launcher.LaunchBlocked, match="independent lifecycle"):
-        launcher.execute(SHA, approval, FakeControl(), external_control_verified=False)
+    with pytest.raises(launcher.LaunchBlocked, match="injected control not authorized"):
+        launcher.execute(SHA, approval, FakeControl(), injected_control_authorized=False)
     assert events == []
 
 
@@ -184,7 +184,7 @@ def test_approved_fake_control_does_not_import_modal(tmp_path: Path) -> None:
             events.append("run-called-inert-fake")
             return {"source_sha": a.source_sha, "test_double": True}
 
-    output = launcher.execute(SHA, approval, FakeControl(), external_control_verified=True)
+    output = launcher.execute(SHA, approval, FakeControl(), injected_control_authorized=True)
     assert output["test_double"] is True
     assert events == ["identity-read", "run-called-inert-fake"]
 
@@ -1119,7 +1119,7 @@ def test_real_adapter_identity_never_runs_outside_bounded_worker(
         "run_once",
         lambda _approval: {"status": "BLOCKED", "provider_removal": "UNKNOWN"},
     )
-    result = launcher.execute(SHA, approval, adapter, external_control_verified=True)
+    result = launcher.execute(SHA, approval, adapter)
     assert result["status"] == "BLOCKED"
     assert attempts == []
 

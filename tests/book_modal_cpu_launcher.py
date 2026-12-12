@@ -281,6 +281,7 @@ class ModalControl:
         import modal
 
         _require(version("modal") == "1.5.5", "Modal SDK must be exactly 1.5.5")
+        _require(datetime.now(UTC) < approval.expires_utc, "approval expired before Modal access")
         client = modal.Client.from_env()
         workspace = modal.Workspace.from_context(client=client)
         workspace.hydrate(client=client)
@@ -994,15 +995,15 @@ class BoundedModalControl:
 
 
 def execute(
-    sha: str, approval: Approval, control: Control, *, external_control_verified: bool
+    sha: str, approval: Approval, control: Control, *, injected_control_authorized: bool = False
 ) -> dict[str, object]:
-    _require(external_control_verified, "independent lifecycle control not verified")
     _require(approval.source_sha == sha, "approval source mismatch")
     _require(datetime.now(UTC) < approval.expires_utc, "approval expired before execution")
     if isinstance(control, BoundedModalControl):
         # Real workspace hydration happens inside the one-shot worker's deadline
         # before image/App construction. Never hydrate in the parent.
         return control.run_once(approval)
+    _require(injected_control_authorized, "injected control not authorized")
     observed = control.identify(approval)
     _require(observed == approval.workspace, "client-bound workspace identity mismatch")
     _require(datetime.now(UTC) < approval.expires_utc, "approval expired before resources")
@@ -1220,6 +1221,7 @@ def main(argv: list[str] | None = None) -> int:
                 workspace=approval.workspace,
                 expiry=approval.expires_utc,
             )
+            _require(datetime.now(UTC) < approval.expires_utc, "approval expired after consumption")
             _require_credential_route()
             return _internal_worker(approval, args.journal, args.result_file)
         if not args.execute:
@@ -1262,7 +1264,6 @@ def main(argv: list[str] | None = None) -> int:
             args.expected_sha,
             approval,
             BoundedModalControl(args.approval_file, args.approval_sha256),
-            external_control_verified=True,
         )
         try:
             visible = _public_result(result, args.expected_sha)
