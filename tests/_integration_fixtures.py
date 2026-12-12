@@ -95,9 +95,9 @@ class Model:
         elif stage in {"proposal", "chunk"}:
             reply = json.loads(_injected_hybrid_response("reconcile", request))
             for row in reply.get("beats", []):
-                for field in ("meaning", "qualification", "causal_link"):
-                    if isinstance(row.get(field), str):
-                        row[field] = f"{row[field]} Detail for {row['beat_id']}."
+                for beat_key in ("meaning", "qualification", "causal_link"):
+                    if isinstance(row.get(beat_key), str):
+                        row[beat_key] = f"{row[beat_key]} Detail for {row['beat_id']}."
             if stage == "proposal" and self.fault is None and self.roles == "noisy":
                 sid = next(
                     row[0] for row in data["complete_original_source"] if row[-1] not in OMITTED
