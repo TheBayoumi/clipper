@@ -2122,14 +2122,10 @@ def test_the_derivation_is_not_the_caller_field_and_a_mutation_is_visible(
     path, digest = _manifest(tmp_path)
     approval = launcher.load_approval(path, digest, SHA)
 
-    derived = launcher.derive_control_receipt(approval, digest)
+    derived = approval.control_receipt
 
     assert derived != approval.external_control_id
-    assert launcher.derive_control_receipt(approval, "0" * 64) != derived
-    monkeypatch.setattr(
-        launcher, "derive_control_receipt", lambda approval, digest: approval.external_control_id
-    )
-    assert launcher.derive_control_receipt(approval, digest) == "independent-ctrl-123"
+    assert _derived_control_receipt(path, "0" * 64) != derived
 
 def test_the_receipt_guard_names_the_forgery(tmp_path: Path) -> None:
     """FP-45: the guard itself is asserted, because the launcher deliberately
@@ -2138,8 +2134,8 @@ def test_the_receipt_guard_names_the_forgery(tmp_path: Path) -> None:
     approval = launcher.load_approval(path, digest, SHA)
 
     with pytest.raises(launcher.LaunchBlocked, match="forged"):
-        launcher.require_control_receipt("independent-ctrl-123", approval, digest)
+        launcher.require_control_receipt("independent-ctrl-123", approval)
     with pytest.raises(launcher.LaunchBlocked, match="forged"):
-        launcher.require_control_receipt(None, approval, digest)
-    derived = launcher.derive_control_receipt(approval, digest)
-    assert launcher.require_control_receipt(derived, approval, digest) == derived
+        launcher.require_control_receipt(None, approval)
+    assert launcher.require_control_receipt(approval.control_receipt, approval) == approval.control_receipt
+    assert approval.control_receipt == _derived_control_receipt(path, digest)
