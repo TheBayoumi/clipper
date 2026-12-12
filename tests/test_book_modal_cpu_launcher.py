@@ -42,6 +42,21 @@ def _manifest(tmp_path: Path, **overrides: Any) -> tuple[Path, str]:
     return path, hashlib.sha256(raw).hexdigest()
 
 
+def _derived_control_receipt(path: Path, digest: str) -> str:
+    """FP-45: computed here from the approval file, independently of the launcher,
+    so the acceptance path cannot pass by comparing a caller constant with itself."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    fields = (
+        "source_sha",
+        "external_control_id",
+        "owner_request_ref",
+        "credit_confirmation_ref",
+        "expires_utc",
+    )
+    material = "|".join([digest, *(str(data[field]) for field in fields)])
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
 def test_no_import_side_effects_and_no_modal_import() -> None:
     checkout = Path(__file__).resolve().parents[1]
     probe = """
@@ -794,7 +809,7 @@ def test_live_cli_cannot_spend_on_receipt_string_alone(
                 "--approval-sha256",
                 digest,
                 "--independent-control-receipt",
-                "independent-ctrl-123",
+                _derived_control_receipt(path, digest),
             ]
         )
         == 2
@@ -1394,7 +1409,7 @@ def test_reached_main_scoped_action_success_blocked_interrupt(
         "--approval-sha256",
         digest,
         "--independent-control-receipt",
-        "independent-ctrl-123",
+        _derived_control_receipt(path, digest),
     ]
     assert launcher.main(args) == 0
     output = json.loads(capsys.readouterr().out)
@@ -1486,7 +1501,7 @@ def test_reached_internal_worker_requires_scoped_inputs_before_sdk(
         "--approval-sha256",
         digest,
         "--independent-control-receipt",
-        "independent-ctrl-123",
+        _derived_control_receipt(path, digest),
         "--journal",
         str(journal),
         "--result-file",
@@ -1586,7 +1601,7 @@ def test_scoped_approval_rejects_paid_and_generic_before_client(
                     "--approval-sha256",
                     digest,
                     "--independent-control-receipt",
-                    "independent-ctrl-123",
+                    _derived_control_receipt(path, digest),
                 ]
             )
             == 2
@@ -1723,7 +1738,7 @@ def test_main_publication_failure_preserves_confirmed_cleanup(
                 "--approval-sha256",
                 digest,
                 "--independent-control-receipt",
-                "independent-ctrl-123",
+                _derived_control_receipt(path, digest),
             ]
         )
         == 2
@@ -1858,7 +1873,7 @@ def test_invalid_publication_fallback_does_not_recurse(
                 "--approval-sha256",
                 digest,
                 "--independent-control-receipt",
-                "independent-ctrl-123",
+                _derived_control_receipt(path, digest),
             ]
         )
         == 2
@@ -2055,3 +2070,76 @@ def test_unrecognized_journal_phase_is_not_published(tmp_path: Path) -> None:
     assert app_id == "ap-" + "A" * 22
     assert "MALFORMED_RECORD" in phases
     assert "PRIVATE_MESSAGE_WITH_SECRET" not in phases
+
+def test_receipt_copied_from_the_manifest_field_is_rejected(tmp_path: Path, capsys: Any) -> None:
+    """FP-45: the string the caller writes into the approval no longer satisfies
+    the check, which is the whole point of the fix."""
+    path, digest = _manifest(tmp_path)
+    args = [
+        "--execute",
+        "--expected-sha",
+        SHA,
+        "--approval-file",
+        str(path),
+        "--approval-sha256",
+        digest,
+        "--independent-control-receipt",
+        "independent-ctrl-123",
+    ]
+
+    assert launcher.main(args) == 2
+
+
+def test_receipt_derived_for_another_approval_is_rejected(tmp_path: Path, capsys: Any) -> None:
+    """A receipt minted for one approval cannot authorise a different one."""
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    other_path, other_digest = _manifest(first)
+    path, digest = _manifest(second, owner_request_ref="2026-12-12T09:00:00+02:00")
+    args = [
+        "--execute",
+        "--expected-sha",
+        SHA,
+        "--approval-file",
+        str(path),
+        "--approval-sha256",
+        digest,
+        "--independent-control-receipt",
+        _derived_control_receipt(other_path, other_digest),
+    ]
+
+    assert launcher.main(args) == 2
+
+
+def test_the_derivation_is_not_the_caller_field_and_a_mutation_is_visible(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """FP-45 mutation half: the launcher's own derivation must differ from the
+    caller-written field, and if the derivation is removed the forged string
+    matches again, which is what the two tests above would then stop catching."""
+    path, digest = _manifest(tmp_path)
+    approval = launcher.load_approval(path, digest, SHA)
+
+    derived = launcher.derive_control_receipt(approval, digest)
+
+    assert derived != approval.external_control_id
+    assert launcher.derive_control_receipt(approval, "0" * 64) != derived
+    monkeypatch.setattr(
+        launcher, "derive_control_receipt", lambda approval, digest: approval.external_control_id
+    )
+    assert launcher.derive_control_receipt(approval, digest) == "independent-ctrl-123"
+
+def test_the_receipt_guard_names_the_forgery(tmp_path: Path) -> None:
+    """FP-45: the guard itself is asserted, because the launcher deliberately
+    does not echo block reasons to its output."""
+    path, digest = _manifest(tmp_path)
+    approval = launcher.load_approval(path, digest, SHA)
+
+    with pytest.raises(launcher.LaunchBlocked, match="forged"):
+        launcher.require_control_receipt("independent-ctrl-123", approval, digest)
+    with pytest.raises(launcher.LaunchBlocked, match="forged"):
+        launcher.require_control_receipt(None, approval, digest)
+    derived = launcher.derive_control_receipt(approval, digest)
+    assert launcher.require_control_receipt(derived, approval, digest) == derived

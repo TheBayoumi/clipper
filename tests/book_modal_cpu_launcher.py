@@ -123,6 +123,34 @@ class Approval:
     external_control_id: str
 
 
+CONTROL_RECEIPT_FIELDS = (
+    "source_sha",
+    "external_control_id",
+    "owner_request_ref",
+    "credit_confirmation_ref",
+    "expires_utc",
+)
+
+
+def derive_control_receipt(approval: Approval, approval_digest: str) -> str:
+    """FP-45: the launcher derives the control receipt from the approval it was
+    given, instead of comparing the caller's string with a caller-written field.
+
+    The receipt is bound to the approval digest and to every field the approval
+    must carry, so a receipt copied from ``external_control_id``, minted for a
+    different approval, or carried over from an expired one no longer matches.
+    """
+    material = "|".join([approval_digest, *(str(getattr(approval, field)) for field in CONTROL_RECEIPT_FIELDS)])
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def require_control_receipt(presented: str | None, approval: Approval, approval_digest: str) -> str:
+    """FP-45: one place decides whether the presented control receipt is real."""
+    expected = derive_control_receipt(approval, approval_digest)
+    _require(presented == expected, "independent control authority receipt missing or forged")
+    return expected
+
+
 def load_approval(path: Path, digest: str, sha: str, *, now: datetime | None = None) -> Approval:
     _require(bool(HEX64.fullmatch(digest)), "out-of-band approval file SHA-256 required")
     _require(path.is_file() and not path.is_symlink(), "approval must be a regular file")
@@ -782,7 +810,7 @@ def _bounded_run(
             "--result-file",
             str(result_file),
             "--independent-control-receipt",
-            approval.external_control_id,
+            derive_control_receipt(approval, digest),
             "--internal-owner-nonce",
             worker_nonce,
         ]
@@ -1214,9 +1242,8 @@ def main(argv: list[str] | None = None) -> int:
                 "invalid worker output paths",
             )
             approval = load_approval(args.approval_file, args.approval_sha256, args.expected_sha)
-            _require(
-                args.independent_control_receipt == approval.external_control_id,
-                "lifecycle receipt mismatch",
+            require_control_receipt(
+                args.independent_control_receipt, approval, args.approval_sha256
             )
             _require_credential_route()
             return _internal_worker(approval, args.journal, args.result_file)
@@ -1252,10 +1279,7 @@ def main(argv: list[str] | None = None) -> int:
             "separate owner approval required",
         )
         approval = load_approval(args.approval_file, args.approval_sha256, args.expected_sha)
-        _require(
-            args.independent_control_receipt == approval.external_control_id,
-            "independent control authority receipt missing",
-        )
+        require_control_receipt(args.independent_control_receipt, approval, args.approval_sha256)
         _require(
             args.journal is None and args.result_file is None and args.internal_owner_nonce is None,
             "owner-only worker flags prohibited",
