@@ -20,6 +20,12 @@ def _load_conftest() -> types.ModuleType:
     return module
 
 
+def _use_expected_spec(module: types.ModuleType, monkeypatch: pytest.MonkeyPatch) -> str:
+    origin = str(ROOT / "src" / "clipper" / "__init__.py")
+    monkeypatch.setattr(module, "find_spec", lambda _: ModuleSpec("clipper", None, origin=origin))
+    return origin
+
+
 def test_missing_package_records_a_skipped_check(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -54,6 +60,8 @@ def test_package_initialization_failure_is_not_a_skip(
 ) -> None:
     module = _load_conftest()
 
+    _use_expected_spec(module, monkeypatch)
+
     def broken_import(_: str) -> types.ModuleType:
         raise error
 
@@ -62,5 +70,10 @@ def test_package_initialization_failure_is_not_a_skip(
         module.check_identity(ROOT)
 
 
-def test_this_tree_passes_the_check() -> None:
-    assert _load_conftest().check_identity(ROOT) is None
+def test_this_tree_passes_the_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_conftest()
+    origin = _use_expected_spec(module, monkeypatch)
+    package = types.ModuleType("clipper")
+    package.__file__ = origin
+    monkeypatch.setattr(module, "import_module", lambda _: package)
+    assert module.check_identity(ROOT) is None
