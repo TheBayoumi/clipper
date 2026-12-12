@@ -234,3 +234,58 @@ These corrections are not included in the independently qualified
 `6162ca6` executable checks; exact new-SHA tests, Ruff, full unchanged
 95% CI and fresh review remain required. No Modal execution approval is
 implied.
+
+## Independent owner approval for the dormant launcher (FP-45)
+
+No workflow currently invokes this launcher with a suitable write grant. It
+stays dormant. No workflow, key, token, permission or account setting is
+introduced by this code. The historical `external_control_id` field is retained
+as manifest metadata, not as evidence of authority.
+
+For a future trusted Linux runner, the approval is an annotated Git tag at
+`refs/tags/clipper-approvals/<manifest SHA-256>` pointing directly to the exact
+source commit. The tag message is JSON with exactly `statement` and `signature`.
+The signature is an OpenSSH detached signature in namespace
+`clipper-modal-approval-v1`, over the statement serialized as UTF-8 JSON with
+sorted keys, no spaces between JSON tokens, and no trailing newline. The
+statement has these fields:
+
+| Field | Value |
+| --- | --- |
+| `version` | Integer `1` |
+| `repo` | `TheBayoumi/clipper` |
+| `workflow` | `TheBayoumi/clipper/.github/workflows/book-modal-cpu-approval.yml@refs/heads/review/unified-tts-cleanup` (reserved, not deployed) |
+| `ref` | `refs/heads/review/unified-tts-cleanup` |
+| `sha` | Full source commit object ID |
+| `operation` | `PUBLIC_SYNTHETIC_MODEL_FREE_BOOK_REHEARSAL` |
+| `workspace` | The workspace named and allowed by the exact manifest |
+| `expires_at` | Exact manifest expiry rendered in UTC ISO 8601 with `+00:00` |
+| `approval_id` | Unique 32-character lowercase hexadecimal ID |
+| `manifest_sha256` | SHA-256 of the exact manifest bytes |
+
+On the actual worker entry path, before Modal access, the launcher checks
+repository identity, source commit, all bound fields and expiry. It verifies
+against the fixed GitHub owner's published Ed25519 **signing** keys, never the
+local keyring, a key supplied by the caller or the tag's author metadata. The
+owner must keep the signing key off the runner, including its SSH agent. The
+runner and the code it executes must themselves be trusted. GitHub Actions
+environment variables are consistency checks, not cryptographic proof of runner
+identity. Unavailable or inconsistent GitHub responses, unsupported signing
+keys, invalid signatures, or an unconfirmed claim block the launch.
+
+The worker requires a GitHub App installation token scoped to this repository,
+checked against GitHub's installation API. No user token is accepted for this
+operation. The future trusted workflow must supply the installation credential;
+local checks cannot attest how job credentials were provisioned. The worker
+creates `refs/tags/clipper-consumed/<approval_id>` pointing to the approved tag
+object. It never updates or deletes a ref. A duplicate, denied or uncertain
+create is not success, even if this burns an approval without starting work.
+There is no local fallback. The GitHub writer consumes approval; it cannot
+create owner signatures or manage the owner's account signing keys.
+
+Two limits remain. A malicious repo writer who can delete the consumption ref
+can reuse an existing, unexpired signed approval without holding the private
+key. The ref prevents concurrent and accidental reuse, not deletion by such a
+writer. A holder of the raw Modal credential can use it outside the launcher.
+Neither risk is fixed by this change. The earlier approval and cost constraints
+still apply; no live rehearsal is authorized here.

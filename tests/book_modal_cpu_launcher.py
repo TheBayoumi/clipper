@@ -22,6 +22,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+import book_owner_approval
+
 SOURCE_URL = "https://github.com/TheBayoumi/clipper.git"
 HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
@@ -121,37 +123,6 @@ class Approval:
     owner_request_ref: str
     credit_confirmation_ref: str
     external_control_id: str
-    control_receipt: str
-
-
-CONTROL_RECEIPT_FIELDS = (
-    "source_sha",
-    "external_control_id",
-    "owner_request_ref",
-    "credit_confirmation_ref",
-    "expires_utc",
-)
-
-
-def derive_control_receipt(data: dict[str, Any], approval_digest: str) -> str:
-    """FP-45: the launcher derives the control receipt from the approval it was
-    given, instead of comparing the caller's string with a caller-written field.
-
-    The receipt is bound to the approval digest and to every field the approval
-    must carry, so a receipt copied from ``external_control_id``, minted for a
-    different approval, or carried over from an expired one no longer matches.
-    """
-    material = "|".join([approval_digest, *(str(data[field]) for field in CONTROL_RECEIPT_FIELDS)])
-    return hashlib.sha256(material.encode("utf-8")).hexdigest()
-
-
-def require_control_receipt(presented: str | None, approval: Approval) -> str:
-    """FP-45: one place decides whether the presented control receipt is real."""
-    _require(
-        presented == approval.control_receipt,
-        "independent control authority receipt missing or forged",
-    )
-    return approval.control_receipt
 
 
 def load_approval(path: Path, digest: str, sha: str, *, now: datetime | None = None) -> Approval:
@@ -233,7 +204,6 @@ def load_approval(path: Path, digest: str, sha: str, *, now: datetime | None = N
         data["owner_request_ref"],
         data["credit_confirmation_ref"],
         data["external_control_id"],
-        derive_control_receipt(data, digest),
     )
 
 
@@ -813,8 +783,6 @@ def _bounded_run(
             str(ledger),
             "--result-file",
             str(result_file),
-            "--independent-control-receipt",
-            approval.control_receipt,
             "--internal-owner-nonce",
             worker_nonce,
         ]
@@ -1208,7 +1176,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--execute", action="store_true", default=False)
     parser.add_argument("--approval-file", type=Path)
     parser.add_argument("--approval-sha256")
-    parser.add_argument("--independent-control-receipt")
     # Internal-only child is only spawned by the bounded parent after approval.
     parser.add_argument("--internal-worker", action="store_true", default=False)
     parser.add_argument("--journal", type=Path)
@@ -1246,7 +1213,13 @@ def main(argv: list[str] | None = None) -> int:
                 "invalid worker output paths",
             )
             approval = load_approval(args.approval_file, args.approval_sha256, args.expected_sha)
-            require_control_receipt(args.independent_control_receipt, approval)
+            book_owner_approval.verify_and_consume(
+                head=approval.source_sha,
+                digest=args.approval_sha256,
+                operation=INTENT,
+                workspace=approval.workspace,
+                expiry=approval.expires_utc,
+            )
             _require_credential_route()
             return _internal_worker(approval, args.journal, args.result_file)
         if not args.execute:
@@ -1255,7 +1228,6 @@ def main(argv: list[str] | None = None) -> int:
                     (
                         args.approval_file,
                         args.approval_sha256,
-                        args.independent_control_receipt,
                         args.journal,
                         args.result_file,
                         args.internal_owner_nonce,
@@ -1281,7 +1253,6 @@ def main(argv: list[str] | None = None) -> int:
             "separate owner approval required",
         )
         approval = load_approval(args.approval_file, args.approval_sha256, args.expected_sha)
-        require_control_receipt(args.independent_control_receipt, approval)
         _require(
             args.journal is None and args.result_file is None and args.internal_owner_nonce is None,
             "owner-only worker flags prohibited",
