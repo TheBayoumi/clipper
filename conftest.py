@@ -14,9 +14,10 @@ to catch.
 
 from __future__ import annotations
 
-import importlib
 import pathlib
 import sys
+from importlib import import_module
+from importlib.util import find_spec
 
 SKIP_REASON: str | None = None
 
@@ -27,21 +28,25 @@ MISSING_PACKAGE_REASON = (
 
 
 def check_identity(root: pathlib.Path) -> str | None:
-    """Return None when clipper resolves to this tree, a reason when it is not
-    importable at all, and raise when it resolves to a different tree."""
-    try:
-        clipper = importlib.import_module("clipper")
-    except ImportError:
+    """Return None when clipper resolves to this tree, a reason only when no package can
+    be found, and raise when its origin or initialization fails validation."""
+    spec = find_spec("clipper")
+    if spec is None:
         return MISSING_PACKAGE_REASON
 
-    source = pathlib.Path(clipper.__file__).resolve()
     expected = root / "src" / "clipper" / "__init__.py"
-    if source != expected:
+    check_origin(spec.origin, expected)
+    clipper = import_module("clipper")
+    check_origin(getattr(clipper, "__file__", None), expected)
+    return None
+
+
+def check_origin(origin: str | None, expected: pathlib.Path) -> None:
+    if origin is None or pathlib.Path(origin).resolve() != expected:
         raise SystemExit(
-            f"clipper resolves to {source}, expected {expected}. "
+            f"clipper resolves to {origin}, expected {expected}. "
             'Run with PYTHONPATH="$PWD/src" from the worktree root.'
         )
-    return None
 
 
 def pytest_configure(*_args: object) -> None:

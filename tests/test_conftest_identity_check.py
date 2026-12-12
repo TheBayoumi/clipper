@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
-import sys
 import types
+from importlib.machinery import ModuleSpec
 
 import pytest
 
@@ -20,29 +20,47 @@ def _load_conftest() -> types.ModuleType:
     return module
 
 
-def test_missing_package_records_a_skipped_check(monkeypatch, capsys):
+def test_missing_package_records_a_skipped_check(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     module = _load_conftest()
-    monkeypatch.setitem(sys.modules, "clipper", None)
-
+    monkeypatch.setattr(module, "find_spec", lambda _: None)
     module.pytest_configure()
-
     assert module.SKIP_REASON == module.MISSING_PACKAGE_REASON
     assert "identity check did not run" in capsys.readouterr().err
 
 
-def test_a_wrong_tree_still_stops_the_run(monkeypatch, tmp_path):
+@pytest.mark.parametrize("originless", [False, True])
+def test_wrong_tree_stops_before_import(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, originless: bool
+) -> None:
     module = _load_conftest()
-    decoy = types.ModuleType("clipper")
-    decoy.__file__ = str(tmp_path / "elsewhere" / "clipper" / "__init__.py")
-    monkeypatch.setitem(sys.modules, "clipper", decoy)
+    origin = None if originless else str(tmp_path / "clipper" / "__init__.py")
+    monkeypatch.setattr(module, "find_spec", lambda _: ModuleSpec("clipper", None, origin=origin))
 
-    with pytest.raises(SystemExit) as excinfo:
+    def unexpected_import(_: str) -> types.ModuleType:
+        pytest.fail("origin check must precede import")
+
+    monkeypatch.setattr(module, "import_module", unexpected_import)
+    with pytest.raises(SystemExit, match="expected"):
         module.pytest_configure()
 
-    assert "expected" in str(excinfo.value)
 
-
-def test_this_tree_passes_the_check():
+@pytest.mark.parametrize(
+    "error", [ImportError("initialization broke"), ModuleNotFoundError("dependency missing")]
+)
+def test_package_initialization_failure_is_not_a_skip(
+    monkeypatch: pytest.MonkeyPatch, error: ImportError
+) -> None:
     module = _load_conftest()
 
-    assert module.check_identity(ROOT) is None
+    def broken_import(_: str) -> types.ModuleType:
+        raise error
+
+    monkeypatch.setattr(module, "import_module", broken_import)
+    with pytest.raises(type(error), match=str(error)):
+        module.check_identity(ROOT)
+
+
+def test_this_tree_passes_the_check() -> None:
+    assert _load_conftest().check_identity(ROOT) is None

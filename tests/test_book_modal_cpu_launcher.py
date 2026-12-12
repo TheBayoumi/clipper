@@ -2071,6 +2071,7 @@ def test_unrecognized_journal_phase_is_not_published(tmp_path: Path) -> None:
     assert "MALFORMED_RECORD" in phases
     assert "PRIVATE_MESSAGE_WITH_SECRET" not in phases
 
+
 def test_receipt_copied_from_the_manifest_field_is_rejected(tmp_path: Path, capsys: Any) -> None:
     """FP-45: the string the caller writes into the approval no longer satisfies
     the check, which is the whole point of the fix."""
@@ -2127,6 +2128,7 @@ def test_the_derivation_is_not_the_caller_field_and_a_mutation_is_visible(
     assert derived != approval.external_control_id
     assert _derived_control_receipt(path, "0" * 64) != derived
 
+
 def test_the_receipt_guard_names_the_forgery(tmp_path: Path) -> None:
     """FP-45: the guard itself is asserted, because the launcher deliberately
     does not echo block reasons to its output."""
@@ -2137,5 +2139,8 @@ def test_the_receipt_guard_names_the_forgery(tmp_path: Path) -> None:
         launcher.require_control_receipt("independent-ctrl-123", approval)
     with pytest.raises(launcher.LaunchBlocked, match="forged"):
         launcher.require_control_receipt(None, approval)
-    assert launcher.require_control_receipt(approval.control_receipt, approval) == approval.control_receipt
+    assert (
+        launcher.require_control_receipt(approval.control_receipt, approval)
+        == approval.control_receipt
+    )
     assert approval.control_receipt == _derived_control_receipt(path, digest)

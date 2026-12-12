@@ -318,6 +318,7 @@ def test_editorial_deadline_acceptance_forces_and_correlates_real_generation() -
     assert "len(matching_deadlines) != 1 or len(matching_repartitions) != 1" in workflow
     assert "elapsed_seconds > deadline_seconds + deadline_tolerance_seconds" in workflow
 
+
 BUDGET_ENFORCEMENT_SYMBOLS = (
     "enforce_budget",
     "max_gpu_seconds",
@@ -332,25 +333,22 @@ def budget_enforcement_missing(source: str) -> list[str]:
 
 @pytest.mark.xfail(
     strict=True,
-    reason="FP-34 adds budget enforcement to the watchdog; this test turns into a failure the moment the marker is stale",
+    reason="FP-34 has not wired the watchdog ceiling symbols; this checks structure only",
 )
-def test_watchdog_enforces_the_budget_ceiling() -> None:
-    """FP-55: the contract test used to forbid the enforcement FP-34 adds."""
+def test_watchdog_exposes_budget_contract_symbols() -> None:
+    """FP-55 structural placeholder; does not prove the runtime stops over budget."""
     watchdog = _watchdog()
-
     assert budget_enforcement_missing(watchdog) == []
     assert "ABORT" in watchdog
 
 
-def test_budget_enforcement_checker_catches_a_mutation() -> None:
-    """The mutation half of FP-55: strip a symbol and the check must notice."""
-    watchdog = _watchdog()
-    mutated = watchdog.replace("enforce_budget", "no_longer_enforced")
-
-    assert budget_enforcement_missing(watchdog) == [
-        symbol for symbol in BUDGET_ENFORCEMENT_SYMBOLS if symbol not in watchdog
-    ]
-    assert "enforce_budget" in budget_enforcement_missing(mutated)
+@pytest.mark.parametrize("removed", BUDGET_ENFORCEMENT_SYMBOLS)
+def test_budget_enforcement_checker_catches_a_mutation(removed: str) -> None:
+    positive = "enforce_budget\nmax_gpu_seconds\nremaining_wall_seconds\n"
+    assert budget_enforcement_missing(positive) == []
+    mutated = positive.replace(removed, "renamed_symbol")
+    assert mutated != positive
+    assert budget_enforcement_missing(mutated) == [removed]
 
 
 def test_the_ceiling_names_stay_out_of_the_bootstrap_workflow() -> None:
