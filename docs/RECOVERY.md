@@ -178,14 +178,28 @@ text, run the test, and restore from a copy. Never restore with `git checkout`.
   production_request.py fails test_an_unenforceable_ceiling_does_not_spend_the_nonce
   by name. Proved only after the module was restored - until then the artefact
   stating the invariant and its test were both absent, and nothing failed.
-- FP-50, proved on one half: removing the "production run has no usage
-  accounting" refusal in budgets.py fails
+- FP-50, proved on both halves, each in its own shape. Removing the "production
+  run has no usage accounting" refusal fails
   test_usage_evidence_cannot_silently_disappear_when_required by name. The
-  aggregate-range half is NOT proved: removing that check fails a test with an
-  UnboundLocalError from the mutation itself, which is an artefact, not the
-  invariant.
-- FP-28, proved: reverting the spy's first attribution branch to "return True"
-  fails three tests by name.
+  aggregate half is defended twice - the fsum overflow check and the per-row
+  finiteness check - so removing either alone still fails closed through the
+  other; removing both fails three tests including
+  test_overflow_of_valid_rows_fails_closed, which is what proves the test is
+  load-bearing. An earlier attempt at this proof replaced the raise and left the
+  binding unbound, failing by UnboundLocalError: a mutation that breaks the code
+  rather than the check proves nothing, which is why the second attempt weakens
+  the arithmetic instead.
+- FP-28, proved, and the authority decision is made twice. Reverting the spy's
+  attribution branch so that any pipeline line belongs to the execution fails
+  test_spy_scopes_pipeline_and_model_events_to_one_execution and
+  test_spy_refuses_a_pipeline_line_from_another_call_of_the_same_execution by
+  name. The inline `authoritative` gate states the same rule a second time, and
+  removing its root-call condition fails nothing: every line it would admit has
+  already been filtered by `_belongs_to_execution`. That is defence in depth,
+  not a second proof, and it is recorded as such rather than claimed as one.
+  test_a_pipeline_line_without_the_root_call_id_cannot_start_an_editorial_call
+  pins the behaviour end to end without being able to say which of the two
+  guards enforces it.
 - FP-42, proved: removing the in-flight ceiling check from `_UsageLedger.charge`
   adds two failures.
 - FP-34, proved thinly: removing the aggregate check adds one failure.

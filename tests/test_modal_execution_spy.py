@@ -892,3 +892,33 @@ def test_the_standalone_cli_refuses_to_start_without_an_identity(
         module.main()
 
     assert raised.value.code == 2
+
+
+def test_a_pipeline_line_without_the_root_call_id_cannot_start_an_editorial_call(
+    tmp_path: Path,
+) -> None:
+    """FP-28: belonging to the execution does not confer authority; the root call does.
+
+    A line from the pipeline application that carries the execution id but not the
+    root function call id - or a different call id - is a diagnostic. It cannot set
+    producer state, which is what makes an unattributable line unable to hide an
+    unclosed editorial call behind a plausible one.
+    """
+    module = _module()
+    for index, extra in enumerate(('"function_call_id":"fc-OTHER",', "")):
+        spy = module.ModalExecutionSpy(
+            ("clipper-production-pipeline",),
+            tmp_path / f"unattributed-{index}.ndjson",
+            execution_id="exec-123",
+            root_function_call_id="fc-ROOT",
+        )
+        spy._record(
+            "clipper-production-pipeline",
+            '{"event":"editorial_remote_call_start","execution_id":"exec-123",'
+            + extra
+            + '"invocation_id":"inv-1","producer_lifecycle_id":"producer-a",'
+            '"task":"source_hazards:x"}',
+        )
+
+        assert spy.summary()["active_editorial_calls"] == []
+        assert spy.abort_reason is None
