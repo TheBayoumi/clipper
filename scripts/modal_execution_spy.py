@@ -87,6 +87,12 @@ class ModalExecutionSpy:
         # FP-30: stream state is evidence the barrier can read, not something
         # only the follower knows.
         self._stream_state: dict[str, str] = {app: "open" for app in apps}
+        # FP-30: the sealed producer inventory the barrier reconciles against, and
+        # the lifecycle identities actually observed. None means no closure
+        # evidence arrived, which is not the same as an empty producer set.
+        self._producer_inventory: dict[str, Any] | None = None
+        self._observed_vision_starts: set[str] = set()
+        self._observed_vision_terminals: set[str] = set()
         self.started_at = datetime.now(UTC).isoformat()
         self._last_request_plan_signature: tuple[object, ...] | None = None
         self._active_editorial_calls: dict[str, tuple[str, str, float]] = {}
@@ -868,6 +874,7 @@ class ModalExecutionSpy:
                     elif invocation_id in self._active_vision_generations:
                         violation = f"vision producer repeated active invocation ID: {compact}"
                     else:
+                        self._observed_vision_starts.add(invocation_id)
                         self._active_vision_generations[invocation_id] = (
                             task,
                             self._positive_int(compact.get("attempt")),
@@ -889,7 +896,11 @@ class ModalExecutionSpy:
                                 f"started={active[0]!r} event={compact}"
                             )
                         else:
+                            self._observed_vision_terminals.add(invocation_id)
                             self._active_vision_generations.pop(invocation_id, None)
+
+            if name.startswith("vision_"):
+                self._reconcile_producer_inventory()
 
             if authoritative and name in {
                 "editorial_remote_call_terminal",
@@ -1016,6 +1027,33 @@ class ModalExecutionSpy:
                 },
             )
 
+    def attach_producer_inventory(self, payload: dict[str, Any]) -> None:
+        """Take the sealed producer inventory the run's own evidence carries."""
+        with self.lock:
+            self._producer_inventory = payload
+            self._reconcile_producer_inventory()
+
+    def _expected_invocations(self) -> set[str] | None:
+        if self._producer_inventory is None:
+            return None
+        return {
+            str(item.get("invocation_id") or "").strip()
+            for item in self._producer_inventory.get("invocations") or []
+            if isinstance(item, dict)
+        }
+
+    def _reconcile_producer_inventory(self) -> None:
+        """An invocation the sealed set does not name is an evidence violation."""
+        expected = self._expected_invocations()
+        if expected is None:
+            return
+        unexpected = (self._observed_vision_starts | self._observed_vision_terminals) - expected
+        if unexpected:
+            self.abort_reason = self.abort_reason or (
+                "vision lifecycle named an invocation outside the sealed producer inventory: "
+                f"{sorted(unexpected)}"
+            )
+
     def wait_for_producer_barrier(
         self,
         *,
@@ -1030,9 +1068,22 @@ class ModalExecutionSpy:
                 active_editorial_calls = bool(self._active_editorial_calls)
                 active_vision_generations = bool(self._active_vision_generations)
                 aborted = self.abort_reason is not None
+                expected = self._expected_invocations()
+                started = set(self._observed_vision_starts)
+                terminated = set(self._observed_vision_terminals)
             if aborted:
                 return False
-            if terminal_seen and not active_editorial_calls and not active_vision_generations:
+            # FP-30: without closure evidence there is nothing to reconcile against,
+            # so the barrier refuses rather than assuming the producer set is empty.
+            if expected is None:
+                return False
+            reconciled = expected == started == terminated
+            if (
+                terminal_seen
+                and reconciled
+                and not active_editorial_calls
+                and not active_vision_generations
+            ):
                 return True
             now = time.monotonic()
             if now >= deadline:
@@ -1067,6 +1118,10 @@ class ModalExecutionSpy:
             "diagnostic_event_counts": self._diagnostic_event_counts,
             "pipeline_cycle_started": self._pipeline_cycle_started,
             "stream_state": dict(self._stream_state),
+            "producer_inventory_present": self._producer_inventory is not None,
+            "expected_invocations": sorted(self._expected_invocations() or []),
+            "observed_vision_starts": sorted(self._observed_vision_starts),
+            "observed_vision_terminals": sorted(self._observed_vision_terminals),
             "terminal_seen": self._terminal_event is not None,
             "terminal_event": self._terminal_event,
             "terminal_seen_at_monotonic": self._terminal_seen_at,

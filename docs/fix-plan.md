@@ -15,7 +15,7 @@ in it.
 | 4.1 | FP-28 authority attribution | Closed: pre-root lines refused; authority requires the root call id |
 | 4.2 | FP-43 vision cancellation, repartition, decision evidence | Closed at 16fe76b8, accepted by the review |
 | 4.3 | FP-27 | Closed: publication failure, missing credentials and a stalled client are recorded degradations the watchdog reports; reporting never blocks the safety path |
-| 4.4 | FP-30 | Closed: a terminal seen before its start is a violation and the barrier cannot pass |
+| 4.4 | FP-30 | Built to the review's ruling: the barrier reconciles against a sealed producer inventory carried by the root result; awaiting the verdict |
 | 4.5 | FP-26 | Closed: the manifest is built from local inputs, remote evidence is allowlisted, provenance is compared not adopted |
 | 5 | FP-54 -> FP-22; FP-36 (editorial lifecycle terminality) | Not started, 3 items |
 | 6 | FP-16, FP-25, FP-18, FP-37, FP-21, FP-44, FP-19, FP-51, FP-38, FP-39, FP-40+41, FP-20 (artifact and media binding) | Not started, 12 items |

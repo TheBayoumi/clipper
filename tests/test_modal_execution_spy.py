@@ -18,6 +18,16 @@ def _module():
     return module
 
 
+def _sealed_inventory(execution_id: str, *invocations: str) -> dict:
+    """A sealed producer inventory, the closure evidence the barrier reconciles."""
+    from clipper import producer_inventory
+
+    producer_inventory.reset(execution_id)
+    for invocation in invocations:
+        producer_inventory.register(execution_id, invocation, "source_policy_visual_scout")
+    return producer_inventory.close_admission(execution_id)
+
+
 def test_spy_parses_prefixed_modal_structured_events(tmp_path: Path) -> None:
     module = _module()
     spy = module.ModalExecutionSpy(
@@ -489,6 +499,8 @@ def test_spy_requires_closed_pipeline_editorial_calls_before_terminal_barrier(
         execution_id="exec-123",
         root_function_call_id="fc-ROOT",
     )
+    spy.attach_producer_inventory(_sealed_inventory("exec-123"))
+
     spy._record(
         "clipper-production-pipeline",
         'fc-ROOT {"execution_id":"exec-123","event":"editorial_remote_call_start","execution_id":"exec-123",'
@@ -543,6 +555,8 @@ def test_late_model_diagnostic_cannot_invalidate_closed_pipeline_barrier(tmp_pat
         execution_id="exec-123",
         root_function_call_id="fc-ROOT",
     )
+    spy.attach_producer_inventory(_sealed_inventory("exec-123"))
+
     spy._record(
         "clipper-production-pipeline",
         'fc-ROOT {"execution_id":"exec-123","event":"editorial_remote_call_start","execution_id":"exec-123",'
@@ -743,6 +757,8 @@ def test_spy_terminal_barrier_waits_for_active_vision_generation(tmp_path: Path)
         execution_id="exec-123",
         root_function_call_id="fc-ROOT",
     )
+    spy.attach_producer_inventory(_sealed_inventory("exec-123", "fc-VISION1"))
+
     spy._record(
         "clipper-open-editor",
         "2026-09-11T13:00:00Z fc-VISION1 "
@@ -1086,6 +1102,8 @@ def test_a_terminal_after_its_start_still_satisfies_the_barrier(tmp_path: Path) 
         root_function_call_id="fc-ROOT",
     )
 
+    spy.attach_producer_inventory(_sealed_inventory("exec-123"))
+
     spy._record(
         "clipper-production-pipeline",
         'fc-ROOT {"execution_id":"exec-123","event":"editorial_model_ready","execution_id":"exec-123",'
@@ -1168,6 +1186,8 @@ def test_a_vision_generation_that_starts_after_the_pipeline_terminal_reopens_the
         execution_id="exec-123",
         root_function_call_id="fc-ROOT",
     )
+    spy.attach_producer_inventory(_sealed_inventory("exec-123", "fc-VISION2"))
+
     spy._record(
         "clipper-production-pipeline",
         'fc-ROOT {"execution_id":"exec-123","event":"editorial_model_ready","execution_id":"exec-123",'
@@ -1178,7 +1198,8 @@ def test_a_vision_generation_that_starts_after_the_pipeline_terminal_reopens_the
         'fc-ROOT {"execution_id":"exec-123","event":"production_cycle_terminal","execution_id":"exec-123",'
         '"status":"PASS","pipeline_status":"SUCCESS"}',
     )
-    assert spy.wait_for_producer_barrier(timeout_seconds=0.1) is True
+    # FP-30 step four: the sealed inventory names V2, whose start has not arrived.
+    assert spy.wait_for_producer_barrier(timeout_seconds=0.1) is False
 
     spy._record(
         "clipper-open-editor",
@@ -1240,3 +1261,103 @@ def test_the_barrier_can_see_whether_each_stream_completed(tmp_path: Path, monke
     spy2._follow("clipper-open-editor")
 
     assert spy2.summary()["stream_state"] == {"clipper-open-editor": "aborted"}
+
+
+def test_the_barrier_refuses_without_closure_evidence(tmp_path: Path) -> None:
+    """FP-30: absent inventory is not an empty one."""
+    module = _module()
+    spy = module.ModalExecutionSpy(
+        ("clipper-production-pipeline",),
+        tmp_path / "no-inventory.ndjson",
+        execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
+    )
+    spy._record(
+        "clipper-production-pipeline",
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_model_ready","execution_id":"exec-123",'
+        '"placement_policy":"local"}',
+    )
+    spy._record(
+        "clipper-production-pipeline",
+        'fc-ROOT {"execution_id":"exec-123","event":"production_cycle_terminal","execution_id":"exec-123",'
+        '"status":"PASS","pipeline_status":"SUCCESS"}',
+    )
+
+    assert spy.wait_for_producer_barrier(timeout_seconds=0.1) is False
+    assert spy.summary()["producer_inventory_present"] is False
+
+
+def test_an_empty_sealed_inventory_is_accepted(tmp_path: Path) -> None:
+    """The positive control: a vision-free execution must not deadlock."""
+    module = _module()
+    spy = module.ModalExecutionSpy(
+        ("clipper-production-pipeline",),
+        tmp_path / "empty-inventory.ndjson",
+        execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
+    )
+    spy.attach_producer_inventory(_sealed_inventory("exec-123"))
+    spy._record(
+        "clipper-production-pipeline",
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_model_ready","execution_id":"exec-123",'
+        '"placement_policy":"local"}',
+    )
+    spy._record(
+        "clipper-production-pipeline",
+        'fc-ROOT {"execution_id":"exec-123","event":"production_cycle_terminal","execution_id":"exec-123",'
+        '"status":"PASS","pipeline_status":"SUCCESS"}',
+    )
+
+    assert spy.summary()["expected_invocations"] == []
+    assert spy.wait_for_producer_barrier(timeout_seconds=0.1) is True
+
+
+def test_a_vision_start_without_its_terminal_keeps_the_barrier_closed(tmp_path: Path) -> None:
+    module = _module()
+    spy = module.ModalExecutionSpy(
+        ("clipper-open-editor", "clipper-production-pipeline"),
+        tmp_path / "open-vision.ndjson",
+        execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
+    )
+    spy.attach_producer_inventory(_sealed_inventory("exec-123", "fc-VISION9"))
+    spy._record(
+        "clipper-production-pipeline",
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_model_ready","execution_id":"exec-123",'
+        '"placement_policy":"local"}',
+    )
+    spy._record(
+        "clipper-open-editor",
+        "2026-09-11T13:00:00Z fc-VISION9 "
+        'fc-ROOT {"execution_id":"exec-123","event":"vision_generation_start","execution_id":"exec-123",'
+        '"worker_lifecycle_id":"vision-9","task":"source_policy_visual_scout","attempt":1,"frames":8}',
+    )
+    spy._record(
+        "clipper-production-pipeline",
+        'fc-ROOT {"execution_id":"exec-123","event":"production_cycle_terminal","execution_id":"exec-123",'
+        '"status":"PASS","pipeline_status":"SUCCESS"}',
+    )
+
+    assert spy.wait_for_producer_barrier(timeout_seconds=0.1) is False
+    assert spy.summary()["observed_vision_terminals"] == []
+
+
+def test_a_vision_invocation_outside_the_sealed_inventory_is_a_violation(tmp_path: Path) -> None:
+    module = _module()
+    spy = module.ModalExecutionSpy(
+        ("clipper-open-editor", "clipper-production-pipeline"),
+        tmp_path / "unsealed-vision.ndjson",
+        execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
+    )
+    spy.attach_producer_inventory(_sealed_inventory("exec-123", "fc-KNOWN"))
+    spy._record(
+        "clipper-open-editor",
+        "2026-09-11T13:00:00Z fc-STRANGER "
+        'fc-ROOT {"execution_id":"exec-123","event":"vision_generation_start","execution_id":"exec-123",'
+        '"worker_lifecycle_id":"vision-x","task":"source_policy_visual_scout","attempt":1,"frames":8}',
+    )
+
+    assert spy.abort_reason is not None
+    assert "outside the sealed producer inventory" in spy.abort_reason
+    assert spy.wait_for_producer_barrier(timeout_seconds=0.1) is False

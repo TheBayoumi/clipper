@@ -150,6 +150,14 @@ def test_scoped_brief_keeps_only_selected_authorized_target(
     assert scoped["rights"]["authorized_channels"] == ["channel"]
 
 
+def _inventory_for(execution_id: str) -> dict[str, object]:
+    """The sealed producer inventory the root result carries (FP-30)."""
+    from clipper import producer_inventory
+
+    producer_inventory.reset(execution_id)
+    return producer_inventory.close_admission(execution_id)
+
+
 class _Spy:
     instance = None
 
@@ -166,6 +174,9 @@ class _Spy:
         while not self.stopped:
             time.sleep(0.001)
         return 0
+
+    def attach_producer_inventory(self, payload: dict[str, object]) -> None:
+        self.producer_inventory = payload
 
     def request_stop(self, *_args) -> None:
         self.stopped = True
@@ -396,6 +407,7 @@ def test_watchdog_returns_successful_editorial_only_result(tmp_path: Path, monke
             "review_status": "NOT_RENDERED",
             "run_volume": "volume",
             "run_path": "/run",
+            "producer_inventory": _inventory_for("e" * 32),
         }
     )
     monkeypatch.setitem(sys.modules, "modal", _modal(call))
@@ -440,6 +452,7 @@ def test_watchdog_rejects_terminal_evidence_drift(
             "review_status": "NOT_RENDERED",
             "run_volume": "volume",
             "run_path": "/run",
+            "producer_inventory": _inventory_for("e" * 32),
         }
     )
     monkeypatch.setitem(sys.modules, "modal", _modal(call))
@@ -607,6 +620,7 @@ def test_watchdog_poll_timeout_is_the_configured_cadence(
                 "review_status": "NOT_RENDERED",
                 "run_volume": "volume",
                 "run_path": "/run",
+                "producer_inventory": _inventory_for("e" * 32),
             }
 
     call = AccountingPollCall()
@@ -847,6 +861,7 @@ def test_watchdog_surfaces_a_degraded_publication(
         "review_status": "NOT_RENDERED",
         "run_volume": "volume",
         "run_path": "/run",
+        "producer_inventory": _inventory_for("e" * 32),
     }
 
     class PassingCall(_Call):
@@ -864,3 +879,68 @@ def test_watchdog_surfaces_a_degraded_publication(
     )
     assert summary["status"] == "DEGRADED"
     assert summary["publication_errors"][0]["error_type"] == "RuntimeError"
+
+
+def test_the_watchdog_hands_the_sealed_inventory_to_the_spy(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """FP-30: closure evidence reaches the barrier, it does not stop at the watchdog."""
+    module = _module()
+    _environment(tmp_path, monkeypatch)
+    monkeypatch.setattr(module, "ModalExecutionSpy", _Spy)
+    monkeypatch.setattr(module.uuid, "uuid4", lambda: SimpleNamespace(hex="e" * 32))
+    passing = {
+        "status": "PASS",
+        "execution_mode": "resume",
+        "execution_id": "e" * 32,
+        "deployed_git_sha": "a" * 40,
+        "pipeline_status": "SUCCESS",
+        "review_status": "NOT_RENDERED",
+        "run_volume": "volume",
+        "run_path": "/run",
+        "producer_inventory": _inventory_for("e" * 32),
+    }
+
+    class PassingCall(_Call):
+        def get(self, *, timeout: float):
+            return passing
+
+    monkeypatch.setitem(sys.modules, "modal", _modal(PassingCall(passing)))
+
+    module.run(render=False)
+
+    attached = getattr(_Spy.instance, "producer_inventory", None)
+    assert isinstance(attached, dict)
+    assert attached["execution_id"] == "e" * 32
+    assert attached["closed"] is True
+
+
+def test_the_watchdog_refuses_a_result_without_producer_inventory(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Absent closure evidence is refused, not read as an empty producer set."""
+    module = _module()
+    _environment(tmp_path, monkeypatch)
+    monkeypatch.setattr(module, "ModalExecutionSpy", _Spy)
+    monkeypatch.setattr(module.uuid, "uuid4", lambda: SimpleNamespace(hex="e" * 32))
+    without = {
+        "status": "PASS",
+        "execution_mode": "resume",
+        "execution_id": "e" * 32,
+        "deployed_git_sha": "a" * 40,
+        "pipeline_status": "SUCCESS",
+        "review_status": "NOT_RENDERED",
+        "run_volume": "volume",
+        "run_path": "/run",
+    }
+
+    class MissingCall(_Call):
+        def get(self, *, timeout: float):
+            return without
+
+    monkeypatch.setitem(sys.modules, "modal", _modal(MissingCall(without)))
+
+    with pytest.raises(RuntimeError, match="producer inventory evidence is not usable"):
+        module.run(render=False)

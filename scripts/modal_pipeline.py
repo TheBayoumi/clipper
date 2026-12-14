@@ -16,6 +16,8 @@ from urllib.parse import parse_qs, urlparse
 
 import modal
 
+from clipper import producer_inventory
+
 APP_NAME = os.getenv("CLIPPER_MODAL_PIPELINE_APP", "clipper-production-pipeline")
 MODEL_APP = os.getenv("CLIPPER_MODAL_APP", "clipper-open-editor")
 DEPLOYED_GIT_SHA = os.getenv("CLIPPER_DEPLOYED_GIT_SHA", "").strip().lower()
@@ -1540,6 +1542,11 @@ def run_full_cycle(payload: dict[str, Any]) -> dict[str, Any]:
     finally:
         brief_path.unlink(missing_ok=True)
 
+    # FP-30: the pipeline cannot create another producer invocation once
+    # run_pipeline has returned, so this is the point the producer set closes and
+    # the sealed inventory travels with the run's own result.
+    producer_inventory_sealed = producer_inventory.close_admission(execution_id.lower())
+
     manifest_path = run_dir / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not isinstance(manifest, dict):
@@ -1587,6 +1594,7 @@ def run_full_cycle(payload: dict[str, Any]) -> dict[str, Any]:
             "rendered": len(manifest.get("rendered_clips") or []),
             "reviewable": len(manifest.get("submission_shortlist") or []),
             "review_status": "NOT_REVIEWABLE",
+            "producer_inventory": producer_inventory_sealed,
         }
 
     editorial_probe_result: dict[str, Any] | None = None
@@ -1671,4 +1679,5 @@ def run_full_cycle(payload: dict[str, Any]) -> dict[str, Any]:
         "reviewable": len(manifest.get("submission_shortlist") or []),
         "review_status": "PENDING_ACTUAL_MP4_REVIEW" if render else "NOT_RENDERED",
         "editorial_acceptance_probe": editorial_probe_result,
+        "producer_inventory": producer_inventory_sealed,
     }

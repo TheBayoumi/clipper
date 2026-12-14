@@ -150,6 +150,7 @@ src/clipper/modality_profile.py
 src/clipper/models.py
 src/clipper/multimodal_timeline.py
 src/clipper/pipeline.py
+src/clipper/producer_inventory.py
 src/clipper/production_request.py
 src/clipper/providers/__init__.py
 src/clipper/providers/base.py
@@ -393,6 +394,7 @@ tests/test_phase_k_cross_content_validation.py
 tests/test_pipeline.py
 tests/test_pipeline_visual_context_concurrency.py
 tests/test_pre_hilp_runtime_trigger_contract.py
+tests/test_producer_inventory.py
 tests/test_production_request.py
 tests/test_production_workflow_contract.py
 tests/test_provider_capacity_edges.py

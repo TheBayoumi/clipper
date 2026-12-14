@@ -11,6 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar
 
+from .. import producer_inventory
 from ..deployment_identity import require_matching_identity
 from .base import EditorialCapacityError, InferenceUsage, ModelIdentity, ProviderResult
 from .local import ProviderUnavailable
@@ -755,6 +756,13 @@ class ModalVisionProvider(ModalJSONProvider):
         )
         deadline = self._call_deadline_seconds()
         call = self._function().spawn(request)
+        # FP-30: the dispatch path is where a producer invocation becomes real, so
+        # it is registered here. The barrier reconciles against this inventory
+        # rather than against whichever log lines it happened to observe.
+        execution_id = os.getenv("CLIPPER_EXECUTION_ID", "").strip()
+        invocation_id = str(getattr(call, "object_id", "") or "").strip()
+        if execution_id and invocation_id:
+            producer_inventory.register(execution_id, invocation_id, task)
         try:
             response = call.get(timeout=deadline)
         except TimeoutError as exc:

@@ -15,6 +15,8 @@ from typing import Any
 import yaml
 from modal_execution_spy import ModalExecutionSpy
 
+from clipper import producer_inventory
+
 from clipper.modal_execution import (
     ProductionCallNotTerminated,
     UsageCeilingExceeded,
@@ -640,6 +642,18 @@ def run(*, render: bool) -> dict[str, Any]:
                         ],
                     ) from None
                 continue
+
+        # FP-30: the root result carries the sealed producer inventory. It is
+        # verified here, then handed to the spy as the closure evidence the
+        # barrier reconciles against.
+        try:
+            sealed_inventory = producer_inventory.verify(
+                result.get("producer_inventory"),
+                execution_id=execution_id,
+            )
+        except producer_inventory.ProducerInventoryError as exc:
+            raise RuntimeError(f"producer inventory evidence is not usable: {exc}") from exc
+        spy.attach_producer_inventory(sealed_inventory)
 
         if not spy.wait_for_producer_barrier(timeout_seconds=barrier_timeout_seconds):
             if spy.abort_reason is not None:

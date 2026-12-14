@@ -570,3 +570,44 @@ have ended would time out on a healthy run. The evidence exists now; what is
 missing is the rule for when a stream counts as complete without waiting for
 `modal app logs --follow` to exit.
 
+## FP-30, the approved design: reconcile against a sealed producer inventory
+
+The review rejected the EOF design and ruled for explicit producer-set closure: a
+run-scoped, authoritative inventory of producer invocations, registered by the
+dispatch path, closed when no further invocation can be created, carried in the
+run's own result, and reconciled by the spy before the barrier can pass.
+
+- `src/clipper/producer_inventory.py` holds the inventory. `register` records one
+  invocation before its work is submitted and refuses once admission is closed;
+  `close_admission` seals it; `sealed` returns None when no closure was recorded
+  and a closed inventory with an empty list when the run genuinely had no
+  producers, because absent and empty are different answers; `verify` checks an
+  inventory that arrived from another process, including its digest.
+- `ModalVisionProvider.inspect` registers the spawned call's own identity, which
+  is the log-visible function-call id the spy reconciles against.
+- `scripts/modal_pipeline.py` closes admission the moment `run_pipeline` returns,
+  which is when no further invocation can be created, and both of its results
+  carry the sealed inventory.
+- `scripts/modal_hilp_watchdog.py` verifies the inventory from the root result and
+  hands it to the spy. A result without usable closure evidence is refused.
+- The spy reconciles: the barrier passes only when the terminal is seen, the
+  sealed set equals the observed starts and the observed terminals, nothing is
+  active, and nothing aborted. An invocation outside the sealed set is a
+  violation. A vision generation that starts after the pipeline terminal is
+  tracked, so the late-start case keeps the barrier closed.
+
+The mutations and what they kill:
+- reconciliation removed: two tests.
+- absent inventory read as empty: two tests.
+- starts after closure ignored: one test.
+- the watchdog skipping verification: one test.
+- an invocation permitted without its terminal: no test kills this on its own,
+  because the active-generation condition already refuses that state. The clause
+  is kept as a second invariant and this limit is recorded rather than claimed as
+  covered.
+
+The delayed-start regression is
+test_a_vision_generation_that_starts_after_the_pipeline_terminal_reopens_the_barrier:
+closed with the inventory naming V2 and no start yet, closed again once the start
+arrives, open only after its terminal.
+

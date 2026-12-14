@@ -14,10 +14,13 @@ to catch.
 
 from __future__ import annotations
 
+import os
 import pathlib
 import sys
 from importlib import import_module
 from importlib.util import find_spec
+
+import pytest
 
 SKIP_REASON: str | None = None
 
@@ -55,3 +58,20 @@ def pytest_configure(*_args: object) -> None:
     SKIP_REASON = check_identity(root)
     if SKIP_REASON:
         print(f"WARNING: {SKIP_REASON}", file=sys.stderr)
+
+
+@pytest.fixture(autouse=True)
+def _reset_producer_inventory() -> object:
+    """Keep the run-scoped producer inventory from leaking between tests.
+
+    FP-30 closes admission per execution id and the registry is process-global, so
+    two tests that share an execution id would otherwise see each other's closure.
+    """
+    from clipper import producer_inventory
+
+    execution_id = os.environ.get("CLIPPER_EXECUTION_ID", "").strip()
+    if execution_id:
+        producer_inventory.reset(execution_id)
+    yield
+    if execution_id:
+        producer_inventory.reset(execution_id)
