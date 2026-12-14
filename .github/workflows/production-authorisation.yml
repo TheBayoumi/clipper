@@ -10,6 +10,11 @@ on:
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
+    inputs:
+      approved_sha:
+        required: true
+      request_sha256:
+        required: true
 
 permissions:
   contents: read
@@ -168,3 +173,506 @@ jobs:
               if comment.get("last_edited_at") is not None:
                   return False
               second = graphql_edit_evidence(f"CommitComment{comment.get('id')}")
+
+  dispatch-production:
+    # C3: the only job that may start a production run, and only on the first
+    # attempt, after revalidating the reservation, the grant and the revocation
+    # state, and after publishing a dispatch tag that carries the pre-dispatch
+    # identity.
+    needs: [record-invalidations, authorise]
+    if: >-
+      ${{ github.run_attempt == '1' &&
+          needs.authorise.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Dispatch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPROVED_SHA: ${{ inputs.approved_sha }}
+          REQUEST_SHA256: ${{ inputs.request_sha256 }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+          from datetime import datetime, timezone
+
+
+          class Refuse(Exception):
+              """No dispatch: nothing is started and the job fails."""
+
+
+          API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          TOKEN = os.environ["GH_TOKEN"]
+          APPROVED_SHA = os.environ["APPROVED_SHA"]
+          REQUEST_SHA256 = os.environ["REQUEST_SHA256"]
+          RUN_ATTEMPT = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
+          RUN_ID = os.environ.get("GITHUB_RUN_ID", "0")
+          WORKFLOW_REF = os.environ.get("GITHUB_WORKFLOW_REF", "")
+          PRODUCTION_WORKFLOW = os.environ.get("PRODUCTION_WORKFLOW", "production-pipeline.yml")
+
+          RESERVATIONS = "refs/clipper-mints/production-request/"
+          TAGS = "refs/tags/clipper-dispatch/"
+          GRANTS = "refs/clipper-grants/"
+          REVOCATIONS = "refs/clipper-grant-revocations/"
+
+          COMMIT = re.compile(r"[0-9a-f]{40}")
+          DIGEST = re.compile(r"[0-9a-f]{64}")
+          APPROVAL_ID = re.compile(r"[1-9][0-9]{0,19}")
+
+
+          def request(path, method="GET", payload=None):
+              data = None if payload is None else json.dumps(payload).encode()
+              req = urllib.request.Request(
+                  API + path,
+                  data=data,
+                  method=method,
+                  headers={
+                      "Authorization": f"Bearer {TOKEN}",
+                      "Accept": "application/vnd.github+json",
+                      "Content-Type": "application/json",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as response:
+                      raw = response.read()
+              except urllib.error.HTTPError as exc:
+                  if exc.code == 422 and method == "POST":
+                      return {"already_exists": True}
+                  if exc.code == 404 and method == "GET":
+                      return None
+                  raise Refuse(f"{method} {path} failed with HTTP {exc.code}") from None
+              except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                  raise Refuse(f"{method} {path} could not be verified: {exc}") from None
+              return json.loads(raw) if raw else {}
+
+
+          def paginate(path):
+              items = []
+              page = 1
+              while True:
+                  joiner = "&" if "?" in path else "?"
+                  chunk = request(f"{path}{joiner}per_page=100&page={page}")
+                  if not isinstance(chunk, list):
+                      raise Refuse(f"{path} did not return a list")
+                  items.extend(chunk)
+                  if len(chunk) < 100:
+                      return items
+                  page += 1
+                  if page > 200:
+                      raise Refuse(f"{path} did not end after 200 pages")
+
+
+          def refs(namespace):
+              tail = namespace.split("refs/", 1)[1]
+              return [r["ref"] for r in paginate(f"/repos/{REPO}/git/matching-refs/{tail}")]
+
+
+          def main():
+              # B1-F02: a rerun of this job is not eligible, and it revalidates in full.
+              if RUN_ATTEMPT != "1":
+                  raise Refuse("this job only runs on the first attempt")
+              if COMMIT.fullmatch(APPROVED_SHA or "") is None:
+                  raise Refuse("the approved SHA is not a full commit SHA")
+              if DIGEST.fullmatch(REQUEST_SHA256 or "") is None:
+                  raise Refuse("the request digest is not a SHA-256")
+
+              reservations = [
+                  ref
+                  for ref in refs(RESERVATIONS)
+                  if ref.startswith(RESERVATIONS) and APPROVAL_ID.fullmatch(ref[len(RESERVATIONS) :])
+              ]
+              if len(reservations) != 1:
+                  raise Refuse("exactly one reservation must exist for this dispatch")
+              reservation_ref = reservations[0]
+              approval_id = reservation_ref[len(RESERVATIONS) :]
+
+              if REVOCATIONS + approval_id in set(refs(REVOCATIONS)):
+                  raise Refuse("the approval's grant is recorded as revoked")
+              if GRANTS + approval_id not in refs(GRANTS):
+                  raise Refuse("no grant exists for this reservation")
+
+              tag = TAGS + approval_id
+              if request(f"/repos/{REPO}/git/ref/{tag}") is not None:
+                  raise Refuse("a dispatch tag already exists for this approval, so this dispatch is spent")
+              head = request(f"/repos/{REPO}/git/ref/heads/main")
+              if not isinstance(head, dict):
+                  raise Refuse("the default branch ref could not be read")
+              created = request(
+                  f"/repos/{REPO}/git/refs", "POST", {"ref": tag, "sha": head["object"]["sha"]}
+              )
+              if not isinstance(created, dict) or created.get("already_exists"):
+                  raise Refuse("the dispatch tag was not created by this attempt")
+              if tag not in refs(TAGS):
+                  raise Refuse("the dispatch tag was not published")
+
+              dispatched = request(
+                  f"/repos/{REPO}/actions/workflows/{PRODUCTION_WORKFLOW}/dispatches",
+                  "POST",
+                  {
+                      "ref": "main",
+                      "inputs": {
+                          "approval_id": approval_id,
+                          "approved_sha": APPROVED_SHA,
+                          "request_sha256": REQUEST_SHA256,
+                          "reservation_ref": reservation_ref,
+                          "dispatch_tag": tag,
+                          "authoriser_run_id": RUN_ID,
+                          "authoriser_run_attempt": RUN_ATTEMPT,
+                          "workflow_ref": WORKFLOW_REF,
+                      },
+                  },
+              )
+              print(
+                  json.dumps(
+                      {
+                          "dispatched": PRODUCTION_WORKFLOW,
+                          "approval_id": approval_id,
+                          "dispatch_tag": tag,
+                          "response": dispatched,
+                      }
+                  )
+              )
+
+
+          try:
+              main()
+          except Refuse as failure:
+              print(json.dumps({"refused": str(failure)}))
+              sys.exit(1)
+          PY
+
+  authorise:
+    # The authorisation job: it joins the recorder in this same file, imports
+    # nothing from the review branch, and re-checks everything it depends on
+    # rather than trusting the recorder's word for it.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Authorise
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPROVAL_OWNER_ID: ${{ vars.APPROVAL_OWNER_ID }}
+          APPROVED_SHA: ${{ inputs.approved_sha }}
+          REQUEST_SHA256: ${{ inputs.request_sha256 }}
+          LIVENESS_MINUTES: "60"
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+          from datetime import datetime, timedelta, timezone
+
+
+          class Refuse(Exception):
+              """No authorisation: the pass records nothing and fails."""
+
+
+          API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          TOKEN = os.environ["GH_TOKEN"]
+          OWNER_ID = int(os.environ["APPROVAL_OWNER_ID"])
+          APPROVED_SHA = os.environ["APPROVED_SHA"]
+          REQUEST_SHA256 = os.environ["REQUEST_SHA256"]
+          LIVENESS = timedelta(minutes=int(os.environ.get("LIVENESS_MINUTES", "60")))
+          MAX_AGE = timedelta(hours=72)
+          NOW = datetime.now(timezone.utc)
+
+          INVALIDATIONS = "refs/clipper-invalidations/"
+          GAPS = "refs/clipper-invalidation-gaps/"
+          MARKERS = "refs/clipper-invalidation-markers/"
+          REVOCATIONS = "refs/clipper-grant-revocations/"
+          RESERVATIONS = "refs/clipper-mints/production-request/"
+
+          APPROVE_BODY = re.compile(r"/clipper approve-production\nrequest_sha256=([0-9a-f]{64})\n?")
+          REVOKE_BODY = re.compile(r"/clipper revoke-production approval_id=([1-9][0-9]{0,19})\n?")
+          COMMAND = re.compile(r"/clipper (?:approve-production|revoke-production)")
+          COMMIT = re.compile(r"[0-9a-f]{40}")
+          DIGEST = re.compile(r"[0-9a-f]{64}")
+          APPROVAL_ID = re.compile(r"[1-9][0-9]{0,19}")
+          MARKER = re.compile(r"refs/clipper-invalidation-markers/([0-9]{1,12})")
+          GAP = re.compile(r"refs/clipper-invalidation-gaps/(bootstrap-)?([0-9]{1,12})(?:-([0-9]{1,12}))?")
+
+
+          def request(path, method="GET", payload=None):
+              data = None if payload is None else json.dumps(payload).encode()
+              req = urllib.request.Request(
+                  API + path,
+                  data=data,
+                  method=method,
+                  headers={
+                      "Authorization": f"Bearer {TOKEN}",
+                      "Accept": "application/vnd.github+json",
+                      "Content-Type": "application/json",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as response:
+                      raw = response.read()
+              except urllib.error.HTTPError as exc:
+                  if exc.code == 422 and method == "POST":
+                      return {"already_exists": True}
+                  if exc.code == 404 and method == "GET":
+                      return None
+                  raise Refuse(f"{method} {path} failed with HTTP {exc.code}") from None
+              except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                  raise Refuse(f"{method} {path} could not be verified: {exc}") from None
+              return json.loads(raw) if raw else {}
+
+
+          def paginate(path):
+              items = []
+              page = 1
+              while True:
+                  joiner = "&" if "?" in path else "?"
+                  chunk = request(f"{path}{joiner}per_page=100&page={page}")
+                  if not isinstance(chunk, list):
+                      raise Refuse(f"{path} did not return a list")
+                  items.extend(chunk)
+                  if len(chunk) < 100:
+                      return items
+                  page += 1
+                  if page > 200:
+                      raise Refuse(f"{path} did not end after 200 pages")
+
+
+          def refs(namespace):
+              tail = namespace.split("refs/", 1)[1]
+              return [r["ref"] for r in paginate(f"/repos/{REPO}/git/matching-refs/{tail}")]
+
+
+          def stamp(value):
+              if not isinstance(value, str):
+                  raise Refuse("a timestamp is missing")
+              try:
+                  parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+              except ValueError:
+                  raise Refuse("a timestamp is not ISO 8601") from None
+              if parsed.tzinfo is None:
+                  raise Refuse("a timestamp carries no timezone")
+              return parsed
+
+
+          def author(comment):
+              user = comment.get("user")
+              if not isinstance(user, dict):
+                  raise Refuse("a comment carries no author metadata")
+              value = user.get("id")
+              if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                  raise Refuse("a comment author has no numeric account id")
+              return value
+
+
+          def unedited(comment):
+              if stamp(comment.get("updated_at")) != stamp(comment.get("created_at")):
+                  return False
+              verified = False
+              if "user_content_edits" in comment:
+                  edits = comment["user_content_edits"]
+                  if not isinstance(edits, list):
+                      raise Refuse("a comment's edit history is malformed")
+                  if edits:
+                      return False
+                  verified = True
+              if "last_edited_at" in comment:
+                  if comment["last_edited_at"] is not None:
+                      return False
+                  verified = True
+              if not verified:
+                  raise Refuse("a comment's edit history cannot be established")
+              return True
+
+
+          def approval_of(comment):
+              if author(comment) != OWNER_ID:
+                  raise Refuse("a comment on this commit is not the owner's")
+              if comment.get("commit_id") != APPROVED_SHA:
+                  raise Refuse("a comment carries a different commit")
+              if not unedited(comment):
+                  raise Refuse("an approval comment has been edited")
+              match = APPROVE_BODY.fullmatch(comment.get("body") or "")
+              if match is None:
+                  raise Refuse("a comment is not an approval command")
+              comment_id = comment.get("id")
+              if isinstance(comment_id, bool) or not isinstance(comment_id, int) or comment_id < 1:
+                  raise Refuse("an approval comment has no numeric id")
+              if APPROVAL_ID.fullmatch(str(comment_id)) is None:
+                  raise Refuse("an approval id is not canonical")
+              return {
+                  "id": str(comment_id),
+                  "digest": match.group(1),
+                  "created": stamp(comment.get("created_at")),
+              }
+
+
+          def evaluate(comments):
+              owned = []
+              for comment in comments:
+                  commit = comment.get("commit_id")
+                  if not isinstance(commit, str) or COMMIT.fullmatch(commit) is None:
+                      raise Refuse("a comment carries no usable commit identity")
+                  if commit != APPROVED_SHA:
+                      continue
+                  if author(comment) != OWNER_ID:
+                      continue
+                  owned.append(comment)
+              owned.sort(key=lambda c: stamp(c.get("created_at")))
+              chosen = None
+              invalidations = set()
+              groups = []
+              for comment in owned:
+                  when = stamp(comment.get("created_at"))
+                  if groups and groups[-1][0] == when:
+                      groups[-1][1].append(comment)
+                  else:
+                      groups.append((when, [comment]))
+              for _, group in groups:
+                  candidates = [c for c in group if COMMAND.match((c.get("body") or "").lstrip())]
+                  if len(candidates) > 1:
+                      for comment in candidates:
+                          if APPROVE_BODY.fullmatch(comment.get("body") or ""):
+                              invalidations.add(str(comment.get("id")))
+                      if chosen is not None:
+                          invalidations.add(chosen["id"])
+                      chosen = None
+                      continue
+                  if not candidates:
+                      continue
+                  body = candidates[0].get("body") or ""
+                  if APPROVE_BODY.fullmatch(body):
+                      if chosen is not None:
+                          invalidations.add(chosen["id"])
+                      chosen = approval_of(candidates[0])
+                      continue
+                  revoke = REVOKE_BODY.fullmatch(body)
+                  if revoke:
+                      if chosen is not None and revoke.group(1) == chosen["id"]:
+                          invalidations.add(chosen["id"])
+                          chosen = None
+                      continue
+                  if chosen is not None:
+                      invalidations.add(chosen["id"])
+                  chosen = None
+              return chosen, invalidations
+
+
+          def coverage():
+              markers = refs(MARKERS)
+              last_success = None
+              for ref in markers:
+                  match = MARKER.fullmatch(ref)
+                  if match is None:
+                      raise Refuse(f"a liveness marker is malformed: {ref}")
+                  when = datetime.fromtimestamp(int(match.group(1)), tz=timezone.utc)
+                  last_success = when if last_success is None else max(last_success, when)
+              if last_success is None:
+                  raise Refuse("the recorder has never completed a pass")
+              if last_success > NOW:
+                  raise Refuse("the recorder's liveness marker is dated in the future")
+              if NOW - last_success > LIVENESS:
+                  raise Refuse("the recorder's liveness marker is stale")
+              newest = None
+              bootstrapped = None
+              for ref in refs(GAPS):
+                  match = GAP.fullmatch(ref)
+                  if match is None:
+                      raise Refuse(f"a coverage ref is malformed: {ref}")
+                  if match.group(1):
+                      bootstrapped = datetime.fromtimestamp(int(match.group(2)), tz=timezone.utc)
+                  else:
+                      began = datetime.fromtimestamp(int(match.group(2)), tz=timezone.utc)
+                      recovered = datetime.fromtimestamp(int(match.group(3)), tz=timezone.utc)
+                      if recovered <= began:
+                          raise Refuse(f"a coverage ref records a reversed interval: {ref}")
+                      newest = recovered if newest is None else max(newest, recovered)
+              moments = [moment for moment in (newest, bootstrapped) if moment is not None]
+              if not moments:
+                  raise Refuse("the recorder has no bootstrap record")
+              return max(moments)
+
+
+          def head_sha():
+              branch = request(f"/repos/{REPO}").get("default_branch", "main")
+              ref = request(f"/repos/{REPO}/git/ref/heads/{branch}")
+              if not isinstance(ref, dict):
+                  raise Refuse("the default branch ref could not be read")
+              return ref["object"]["sha"]
+
+
+          def main():
+              if COMMIT.fullmatch(APPROVED_SHA or "") is None:
+                  raise Refuse("the approved SHA is not a full commit SHA")
+              if DIGEST.fullmatch(REQUEST_SHA256 or "") is None:
+                  raise Refuse("the request digest is not a SHA-256")
+
+              cutoff = coverage()
+              approval, invalidations = evaluate(paginate(f"/repos/{REPO}/comments"))
+              if approval is None:
+                  raise Refuse("the owner has no current approval for this commit")
+              if approval["digest"] != REQUEST_SHA256:
+                  raise Refuse("the approval names a different request digest")
+              if approval["created"] <= cutoff:
+                  raise Refuse("the approval predates the newest coverage gap")
+              if approval["created"] > NOW:
+                  raise Refuse("the approval is dated in the future")
+              if NOW - approval["created"] > MAX_AGE:
+                  raise Refuse("the approval is older than the freshness window")
+
+              ledger = set(refs(INVALIDATIONS))
+              revoked = set(refs(REVOCATIONS))
+              if INVALIDATIONS + approval["id"] in ledger:
+                  raise Refuse("the approval is recorded as invalidated")
+              if REVOCATIONS + approval["id"] in revoked:
+                  raise Refuse("the approval's grant is recorded as revoked")
+
+              sha = head_sha()
+              for approval_id in sorted(invalidations):
+                  ref = INVALIDATIONS + approval_id
+                  if ref in ledger:
+                      continue
+                  request(f"/repos/{REPO}/git/refs", "POST", {"ref": ref, "sha": sha})
+                  if ref not in refs(INVALIDATIONS):
+                      raise Refuse(f"the invalidation ref was not published: {ref}")
+
+              reservation_ref = RESERVATIONS + approval["id"]
+              if request(f"/repos/{REPO}/git/ref/{reservation_ref}") is not None:
+                  raise Refuse("a reservation already exists for this approval")
+              reservation = {
+                  "approval_id": approval["id"],
+                  "approved_sha": APPROVED_SHA,
+                  "request_sha256": REQUEST_SHA256,
+                  "mint_nonce": os.urandom(16).hex(),
+                  "authoriser_run_id": int(os.environ.get("GITHUB_RUN_ID", "0")),
+                  "authoriser_run_attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
+                  "approved_at": approval["created"].isoformat(),
+                  "evaluated_at": NOW.isoformat(),
+                  "coverage_cutoff": cutoff.isoformat(),
+              }
+              created = request(f"/repos/{REPO}/git/refs", "POST", {"ref": reservation_ref, "sha": sha})
+              if not isinstance(created, dict) or created.get("already_exists"):
+                  raise Refuse("the reservation was not created by this mint")
+              if reservation_ref not in refs(RESERVATIONS):
+                  raise Refuse("the reservation was not published")
+              print(json.dumps({"reserved": reservation_ref, "reservation": reservation}))
+
+
+          try:
+              main()
+          except Refuse as failure:
+              print(json.dumps({"refused": str(failure)}))
+              sys.exit(1)
+          PY
