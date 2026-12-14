@@ -416,3 +416,31 @@ fix order in the transcript contradicts it, and the reviewer's recovery was
 incomplete rather than its judgement wrong. FP-30, FP-27 and FP-26 are open, and
 Stage 5 starts after them.
 
+## FP-27: a publication that failed is a degraded state, not a printed line
+
+`_publish_comment` caught every exception from the GitHub comment POST or PATCH
+and printed one line, so a watchdog whose evidence never reached the pull request
+still reported PASS and exited 0. That is the catch-broadly-and-proceed shape
+again, and the review's proving test is "a failed publication is an explicit
+degraded state the watchdog records".
+
+The publication now records `publication_errors` (operation, error type, message),
+the watchdog row reads DEGRADED when any exist and carries the count, `summary()`
+carries `degraded` and the errors, and `run()` returns 3 instead of 0. Abort still
+wins with 2. The record is written to the summary file after the final publication
+attempt, so a failure at the last attempt is still in the file the caller reads.
+
+The mutations and the tests they kill:
+- dropping the record and printing again: fails
+  test_a_failed_publication_is_a_degraded_state_the_spy_records and
+  test_the_degraded_state_reaches_the_status_row_and_the_exit_code.
+- keeping the record but leaving it out of `summary()`: fails three tests.
+- keeping the record but leaving the status row at PASS: fails
+  test_the_degraded_state_reaches_the_status_row_and_the_exit_code.
+- keeping the record but returning 0: fails the same test.
+
+One related path is deliberately unchanged and should be reviewed separately:
+`_resolve_comment` reads the existing comments and a failure there raises out of
+`run()` rather than being recorded. That is resolution, not publication, and it
+fails loudly rather than quietly, so it is outside FP-27's scope.
+

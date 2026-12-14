@@ -75,6 +75,10 @@ class ModalExecutionSpy:
         self.abort_reason: str | None = None
         self.abort_event: dict[str, Any] | None = None
         self.stream_errors: list[str] = []
+        # FP-27: a publication that failed is evidence the watchdog did not
+        # deliver, so it is recorded here rather than printed and dropped.
+        self.publication_errors: list[dict[str, str]] = []
+        self._publication_lock = threading.Lock()
         self.started_at = datetime.now(UTC).isoformat()
         self._last_request_plan_signature: tuple[object, ...] | None = None
         self._active_editorial_calls: dict[str, tuple[str, str, float]] = {}
@@ -661,21 +665,42 @@ class ModalExecutionSpy:
                     "recovery": application.get("recovery_action"),
                 },
             )
+        status = "ABORT" if self.abort_reason else ("DEGRADED" if self.degraded else "PASS")
         row(
             "Watchdog",
             {
-                "status": "ABORT" if self.abort_reason else "PASS",
+                "status": status,
                 "reason": self.abort_reason,
+                "unpublished_evidence": len(self.publication_errors),
             },
         )
         row("Event counts", self.event_counts)
         return "\n".join(lines)
 
+    @property
+    def degraded(self) -> bool:
+        """True when the watchdog could not deliver its own evidence."""
+        return bool(self.publication_errors)
+
+    def _record_publication_error(self, operation: str, exc: BaseException) -> None:
+        record = {
+            "operation": operation,
+            "error_type": type(exc).__name__,
+            "message": str(exc),
+        }
+        with self._publication_lock:
+            self.publication_errors.append(record)
+        print(
+            f"[modal-spy] GitHub comment {operation} failed: {type(exc).__name__}: {exc}",
+            flush=True,
+        )
+
     def _publish_comment(self) -> None:
         if self.pr_number is None:
             return
-        body = self._comment_body()
+        operation = "update" if self.comment_id is not None else "create"
         try:
+            body = self._comment_body()
             if self.comment_id is None:
                 response = self._github_request(
                     "POST",
@@ -693,10 +718,7 @@ class ModalExecutionSpy:
                     {"body": body},
                 )
         except Exception as exc:
-            print(
-                f"[modal-spy] GitHub comment update failed: {type(exc).__name__}: {exc}",
-                flush=True,
-            )
+            self._record_publication_error(operation, exc)
 
     def _record(self, app: str, line: str) -> None:
         payload = self._parse_json(line)
@@ -1006,6 +1028,8 @@ class ModalExecutionSpy:
             "stream_errors": self.stream_errors,
             "pr_number": self.pr_number,
             "comment_id": self.comment_id,
+            "degraded": self.degraded,
+            "publication_errors": list(self.publication_errors),
         }
 
     def run(self) -> int:
@@ -1036,7 +1060,11 @@ class ModalExecutionSpy:
             json.dumps(self.summary(), indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
-        return 2 if self.abort_reason else 0
+        if self.abort_reason:
+            return 2
+        # FP-27: a run whose evidence never reached the pull request is not a
+        # clean pass, and the exit code is what the caller reads.
+        return 3 if self.degraded else 0
 
     def request_stop(self, _signum: int | None = None, _frame: object = None) -> None:
         self.stop.set()

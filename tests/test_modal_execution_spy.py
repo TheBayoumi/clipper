@@ -954,3 +954,89 @@ def test_a_pipeline_line_before_the_root_call_is_known_is_not_attributed(
     # refused, not merely non-authoritative: the line is not seen or counted at all
     assert summary["events_seen"] == 0
     assert summary["diagnostic_event_counts"] == {}
+
+
+def _spy_with_a_pull_request(tmp_path: Path, module: object) -> object:
+    spy = module.ModalExecutionSpy(
+        ("app",),
+        tmp_path / "spy.ndjson",
+        execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
+    )
+    spy.pr_number = 4242
+    return spy
+
+
+def test_a_failed_publication_is_a_degraded_state_the_spy_records(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """FP-27: evidence that never reached the pull request is not a clean pass."""
+    module = _module()
+    spy = _spy_with_a_pull_request(tmp_path, module)
+
+    def refuse(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("502 from api.github.com")
+
+    monkeypatch.setattr(spy, "_github_request", refuse)
+
+    spy._publish_comment()
+
+    assert spy.publication_errors, "the failed publication left no record"
+    recorded = spy.publication_errors[0]
+    assert recorded["error_type"] == "RuntimeError"
+    assert "502" in recorded["message"]
+    summary = spy.summary()
+    assert summary["degraded"] is True
+    assert summary["publication_errors"] == spy.publication_errors
+
+
+def test_the_degraded_state_reaches_the_status_row_and_the_exit_code(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """FP-27: a record the status row does not carry is the same defect one layer up."""
+    module = _module()
+    spy = _spy_with_a_pull_request(tmp_path, module)
+
+    def refuse(method: str, path: str, _payload: object = None) -> object:
+        if method in {"POST", "PATCH"} and "/comments" in path:
+            raise RuntimeError("502 from api.github.com")
+        return None
+
+    def quiet_follower(_app: str) -> None:
+        spy.stop.set()
+
+    monkeypatch.setattr(spy, "_github_request", refuse)
+    monkeypatch.setattr(spy, "_follow", quiet_follower)
+
+    exit_code = spy.run()
+
+    assert exit_code == 3, "a watchdog whose evidence did not publish cannot exit clean"
+    assert "DEGRADED" in spy._comment_body()
+    written = (tmp_path / "spy.summary.json").read_text(encoding="utf-8")
+    assert '"degraded": true' in written
+    assert "publication_errors" in written
+
+
+def test_a_publication_that_succeeded_is_not_degraded(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """The positive control: the degraded state is not simply always set."""
+    module = _module()
+    spy = _spy_with_a_pull_request(tmp_path, module)
+    calls: list[tuple[str, str]] = []
+
+    def accept(method: str, path: str, _payload: object = None) -> object:
+        calls.append((method, path))
+        return {"id": 77}
+
+    monkeypatch.setattr(spy, "_github_request", accept)
+
+    spy._publish_comment()
+
+    assert calls, "the publisher was never called"
+    assert spy.publication_errors == []
+    assert spy.summary()["degraded"] is False
+    assert "DEGRADED" not in spy._comment_body()
