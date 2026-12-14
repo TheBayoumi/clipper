@@ -44,6 +44,10 @@ _COMMIT = re.compile(r"[0-9a-f]{40}")
 _APPROVE_BODY = re.compile(r"/clipper approve-production\nrequest_sha256=([0-9a-f]{64})\n?")
 _REVOKE_BODY = re.compile(r"/clipper revoke-production approval_id=([1-9][0-9]{0,19})\n?")
 _COMMAND = re.compile(r"/clipper (?:approve-production|revoke-production)")
+_EDITED = "the approval comment has been edited"
+_EDIT_HISTORY_UNKNOWN = "the comment's edit history cannot be established"
+_NOT_AN_APPROVAL_REASONS = frozenset({_EDITED, _EDIT_HISTORY_UNKNOWN})
+_REVOKE_PREFIX = re.compile(r"/clipper revoke")
 _APPROVAL_ID = re.compile(r"[1-9][0-9]{0,19}")
 
 
@@ -71,6 +75,7 @@ class ApprovalEvaluation:
     current: Approval | None
     newly_invalidated: frozenset[str]
     rejection_reason: str | None
+    evidence_failure: bool = False
 
 
 def _author_id(comment: Mapping[str, object]) -> int:
@@ -161,6 +166,17 @@ def parse_approval(comment: Mapping[str, object], *, owner_id: int, approved_sha
     )
 
 
+def _author_id_if_known(comment: Mapping[str, object]) -> int | None:
+    """The author's account id, or None when it cannot be established."""
+    user = comment.get("user")
+    if not isinstance(user, Mapping):
+        return None
+    value = user.get("id")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return value
+
+
 def _scoped(
     comments: Iterable[Mapping[str, object]], *, owner_id: int, approved_sha: str
 ) -> list[Mapping[str, object]]:
@@ -178,7 +194,9 @@ def _scoped(
             raise ApprovalError("a comment carries no usable commit identity")
         if commit == approved_sha:
             on_commit.append(comment)
-    owned = [comment for comment in on_commit if _author_id(comment) == owner_id]
+    owned = [
+        comment for comment in on_commit if _author_id_if_known(comment) == owner_id
+    ]
     owned.sort(key=lambda comment: _time(comment, "created_at"))
     return owned
 
@@ -224,7 +242,8 @@ def evaluate_approval(
     owned = _scoped(comments, owner_id=owner_id, approved_sha=approved_sha)
     chosen: Approval | None = None
     newly: set[str] = set()
-    blocked = False
+    refusal: str | None = None
+    evidence_failure = False
     for group in _groups(owned):
         candidates = [c for c in group if _is_command_candidate(_body(c))]
         if len(candidates) > 1:
@@ -235,8 +254,11 @@ def evaluate_approval(
             # not an approval identity and must not be recorded as one.
             approving = [c for c in candidates if _APPROVE_BODY.fullmatch(_body(c)) is not None]
             newly.update(i for i in map(_comment_id, approving) if i is not None)
+            if chosen is not None:
+                newly.add(chosen.approval_id)
             chosen = None
-            blocked = True
+            refusal = "share a timestamp"
+            evidence_failure = False
             continue
         if not candidates:
             continue
@@ -245,30 +267,50 @@ def evaluate_approval(
         if _APPROVE_BODY.fullmatch(body) is not None:
             try:
                 approval = parse_approval(comment, owner_id=owner_id, approved_sha=approved_sha)
-            except ApprovalError:
+            except ApprovalError as exc:
                 if chosen is not None:
                     newly.add(chosen.approval_id)
                 chosen = None
-                blocked = True
+                reason = str(exc)
+                if reason in _NOT_AN_APPROVAL_REASONS:
+                    refusal = "the owner has no current approval for this commit"
+                    evidence_failure = reason == _EDIT_HISTORY_UNKNOWN
+                elif chosen is None:
+                    # A malformed command older than any approval claims nothing
+                    # that a later valid approval cannot establish.
+                    continue
+                else:
+                    refusal = "a newer owner command is malformed or its order is unknown"
+                    evidence_failure = False
             else:
                 if chosen is not None:
                     newly.add(chosen.approval_id)
                 chosen = approval
-                blocked = False
+                refusal = None
+                evidence_failure = False
             continue
-        revoke = _REVOKE_BODY.fullmatch(body)
+        if _REVOKE_PREFIX.match(body.lstrip()) is not None:
+            # A revoke-shaped body that does not parse is not a revoke. It is not
+            # a malformed command either: nothing claims the state it would change.
+            revoke = _REVOKE_BODY.fullmatch(body)
+            if revoke is None:
+                continue
+        else:
+            revoke = None
         if revoke is not None:
             if chosen is not None and revoke.group(1) == chosen.approval_id:
                 newly.add(chosen.approval_id)
                 chosen = None
-                blocked = False
+                refusal = None
             continue
-        if chosen is not None:
-            newly.add(chosen.approval_id)
+        if chosen is None:
+            # An older malformed command cannot block a later valid approval.
+            continue
+        newly.add(chosen.approval_id)
         chosen = None
-        blocked = True
-    if blocked:
-        return ApprovalEvaluation(None, frozenset(newly), "a newer owner command is malformed or its order is unknown")
+        refusal = "a newer owner command is malformed or its order is unknown"
+    if refusal is not None:
+        return ApprovalEvaluation(None, frozenset(newly), refusal, evidence_failure)
     if chosen is None:
         return ApprovalEvaluation(None, frozenset(newly), "the owner has no current approval for this commit")
     if chosen.approval_id in set(invalidated):

@@ -61,6 +61,18 @@ def current(
     return approval.current_approval(comments, **arguments)  # type: ignore[arg-type]
 
 
+def evaluate(
+    comments: list[dict[str, object]], *, invalidated: tuple[str, ...] = ()
+) -> approval.ApprovalEvaluation:
+    return approval.evaluate_approval(
+        comments,
+        owner_id=OWNER,
+        approved_sha=SHA,
+        now=NOW,
+        invalidated=invalidated,
+    )
+
+
 def test_an_owner_approval_of_this_commit_is_current() -> None:
     result = current([comment()])
 
@@ -184,7 +196,10 @@ def test_a_malformed_newer_approval_command_fails_closed() -> None:
 
 
 def test_a_malformed_older_approval_command_does_not_block_a_later_one() -> None:
-    broken = comment(comment_id=3011223409, created=NOW - timedelta(minutes=30))
+    # The malformed command has to be older than the approval for the name of
+    # this test to mean anything; the fixture had it thirty minutes old against an
+    # approval an hour old, which made it the newer command.
+    broken = comment(comment_id=3011223409, created=NOW - timedelta(hours=2))
     broken["body"] = "/clipper approve-production\nrequest_sha256=short"
 
     assert current([broken, comment()]).approval_id == "3011223344"

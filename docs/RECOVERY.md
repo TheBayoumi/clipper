@@ -182,3 +182,30 @@ text, run the test, and restore from a copy. Never restore with `git checkout`.
 - The in-flight ceiling check in `charge` had been spliced twice, byte-identical;
   one copy was removed. That duplicate is why an earlier mutation of "the" check
   changed nothing: it mutated one copy while the other still enforced.
+
+## approval.py, restructured and labelled reconstructed
+
+The reviewed bytes were never posted to the review thread (the threads carry
+prose, not patches), so this file is reconstructed from the reviewer's ruling
+rather than recovered. The ruling, quoted: "Restore the per-case refusal reasons
+and differentiated blocking behaviour, not the single generic reason."
+
+The evaluation now carries four separate outcomes instead of one `blocked` flag:
+the current approval or none; the durable invalidations; a sticky
+`evidence_failure` flag; and a per-case `rejection_reason`. The five cases fall
+out of that shape:
+
+- edited approval, or a same-second edit proved by metadata: "the owner has no
+  current approval for this commit", no evidence failure, superseded invalidated;
+- edit history that cannot be read: the same reason with `evidence_failure` set,
+  so the recorder still collects;
+- same-second command ambiguity: "share a timestamp", ambiguous approvals
+  invalidated, and a later valid approval can recover;
+- malformed command newer than an approval: the generic reason, and it blocks;
+- malformed command older than any approval, or a revoke-shaped body that does
+  not parse: ignored, because nothing claims the state it would change.
+
+Two test fixtures were repaired alongside: the missing `evaluate` helper, and a
+malformed-command fixture that was thirty minutes old against an approval an hour
+old, which made the "older" command the newer one and contradicted the test's own
+name. 36 approval tests pass and mypy is clean on the file.
