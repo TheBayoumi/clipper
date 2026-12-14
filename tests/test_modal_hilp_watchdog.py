@@ -810,3 +810,57 @@ def test_the_polling_loop_charges_and_stops_at_a_ceiling(
 
     # the refusal went through the cancellation barrier, not a clean stop
     assert call.cancel_args, "the call was not cancelled"
+
+
+class _DegradedSpy(_Spy):
+    """A spy whose evidence never reached the pull request."""
+
+    def summary(self) -> dict[str, object]:
+        summary = super().summary()
+        summary["degraded"] = True
+        summary["publication_errors"] = [
+            {
+                "operation": "update",
+                "error_type": "RuntimeError",
+                "message": "502 from api.github.com",
+            }
+        ]
+        return summary
+
+
+def test_watchdog_surfaces_a_degraded_publication(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """FP-27: the watchdog is the consumer that reports the degradation."""
+    module = _module()
+    _environment(tmp_path, monkeypatch)
+    monkeypatch.setattr(module, "ModalExecutionSpy", _DegradedSpy)
+    monkeypatch.setattr(module.uuid, "uuid4", lambda: SimpleNamespace(hex="e" * 32))
+
+    passing = {
+        "status": "PASS",
+        "execution_mode": "resume",
+        "execution_id": "e" * 32,
+        "deployed_git_sha": "a" * 40,
+        "pipeline_status": "SUCCESS",
+        "review_status": "NOT_RENDERED",
+        "run_volume": "volume",
+        "run_path": "/run",
+    }
+
+    class PassingCall(_Call):
+        def get(self, *, timeout: float):
+            return passing
+
+    monkeypatch.setitem(sys.modules, "modal", _modal(PassingCall(passing)))
+
+    result = module.run(render=False)
+
+    assert result["status"] == "DEGRADED"
+    assert result["degraded"] is True
+    summary = json.loads(
+        (tmp_path / "open-evidence" / "modal-spy-summary.json").read_text(encoding="utf-8")
+    )
+    assert summary["status"] == "DEGRADED"
+    assert summary["publication_errors"][0]["error_type"] == "RuntimeError"

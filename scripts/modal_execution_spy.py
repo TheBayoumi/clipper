@@ -79,6 +79,11 @@ class ModalExecutionSpy:
         # deliver, so it is recorded here rather than printed and dropped.
         self.publication_errors: list[dict[str, str]] = []
         self._publication_lock = threading.Lock()
+        # FP-27: reporting is optional work, so it runs on its own thread and the
+        # safety path never waits for GitHub.
+        self._publish_requested = threading.Event()
+        self._publisher_stop = threading.Event()
+        self._publisher: threading.Thread | None = None
         self.started_at = datetime.now(UTC).isoformat()
         self._last_request_plan_signature: tuple[object, ...] | None = None
         self._active_editorial_calls: dict[str, tuple[str, str, float]] = {}
@@ -699,10 +704,30 @@ class ModalExecutionSpy:
             flush=True,
         )
 
+    def _publisher_loop(self) -> None:
+        while not self._publisher_stop.is_set():
+            if self._publish_requested.wait(0.2):
+                self._publish_requested.clear()
+                self._publish_comment()
+        if self._publish_requested.is_set():
+            self._publish_requested.clear()
+            self._publish_comment()
+
     def _publish_comment(self) -> None:
         if self.pr_number is None:
             return
         operation = "update" if self.comment_id is not None else "create"
+        if not (
+            os.environ.get("GITHUB_TOKEN", "").strip()
+            and os.environ.get("GITHUB_REPOSITORY", "").strip()
+        ):
+            self._record_publication_error(
+                operation,
+                type("MissingCredentials", (Exception,), {})(
+                    "GITHUB_TOKEN or GITHUB_REPOSITORY is unset"
+                ),
+            )
+            return
         try:
             body = self._comment_body()
             if self.comment_id is None:
@@ -880,7 +905,7 @@ class ModalExecutionSpy:
                 f"[modal-spy:{app}] {json.dumps(compact, ensure_ascii=False, sort_keys=True)}",
                 flush=True,
             )
-            self._publish_comment()
+            self._publish_requested.set()
             if violation is not None:
                 self._set_abort(violation, compact)
 
@@ -1049,7 +1074,9 @@ class ModalExecutionSpy:
     def run(self) -> int:
         self._resolve_pr()
         self._resolve_comment()
-        self._publish_comment()
+        self._publisher = threading.Thread(target=self._publisher_loop, daemon=True)
+        self._publisher.start()
+        self._publish_requested.set()
         threads = [
             threading.Thread(target=self._follow, args=(app,), daemon=True) for app in self.apps
         ]
@@ -1069,7 +1096,15 @@ class ModalExecutionSpy:
                 process.terminate()
         for thread in threads:
             thread.join(timeout=10)
-        self._publish_comment()
+        self._publish_requested.set()
+        self._publisher_stop.set()
+        if self._publisher is not None:
+            self._publisher.join(timeout=5.0)
+            if self._publisher.is_alive():
+                self._record_publication_error(
+                    "update",
+                    TimeoutError("publication did not finish within the join window"),
+                )
         self.output.with_suffix(".summary.json").write_text(
             json.dumps(self.summary(), indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",

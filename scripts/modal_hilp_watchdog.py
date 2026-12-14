@@ -306,6 +306,7 @@ def _cancellation_confirmation_is_terminal(modal_module: Any, exc: BaseException
 def run(*, render: bool) -> dict[str, Any]:
     import modal
 
+    validated: dict[str, Any] | None = None
     evidence_dir = Path("open-evidence")
     evidence_dir.mkdir(parents=True, exist_ok=True)
     execution_id = uuid.uuid4().hex
@@ -733,6 +734,15 @@ def run(*, render: bool) -> dict[str, Any]:
                 summary["abort_reason"] = (
                     run_failure_reason or "watchdog exited before validated production success"
                 )
+        elif summary.get("degraded"):
+            # FP-27: production succeeded, but the evidence never reached the pull
+            # request, so this run is not a clean pass.
+            summary["status"] = "DEGRADED"
+            summary["degraded_reason"] = "watchdog evidence did not reach the pull request"
+            if isinstance(validated, dict):
+                # The caller reads this return value, not the file.
+                validated["status"] = "DEGRADED"
+                validated["degraded"] = True
         _write_json(evidence_dir / "modal-spy-summary.json", summary)
         print(
             f"[modal-spy:summary] {json.dumps(summary, sort_keys=True)}",

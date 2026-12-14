@@ -982,6 +982,8 @@ def test_a_failed_publication_is_a_degraded_state_the_spy_records(
     """FP-27: evidence that never reached the pull request is not a clean pass."""
     module = _module()
     spy = _spy_with_a_pull_request(tmp_path, module)
+    monkeypatch.setenv("GITHUB_TOKEN", "token")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
 
     def refuse(*_args: object, **_kwargs: object) -> object:
         raise RuntimeError("502 from api.github.com")
@@ -1034,6 +1036,8 @@ def test_a_publication_that_succeeded_is_not_degraded(
     """The positive control: the degraded state is not simply always set."""
     module = _module()
     spy = _spy_with_a_pull_request(tmp_path, module)
+    monkeypatch.setenv("GITHUB_TOKEN", "token")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
     calls: list[tuple[str, str]] = []
 
     def accept(method: str, path: str, _payload: object = None) -> object:
@@ -1096,3 +1100,58 @@ def test_a_terminal_after_its_start_still_satisfies_the_barrier(tmp_path: Path) 
     assert spy.abort_reason is None
     assert spy.summary()["terminal_seen"] is True
     assert spy.wait_for_producer_barrier(timeout_seconds=0.1) is True
+
+
+def test_missing_credentials_are_a_recorded_degradation(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """FP-27: no token is not a silent no-op when there is a pull request to report to."""
+    module = _module()
+    spy = _spy_with_a_pull_request(tmp_path, module)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+
+    spy._publish_comment()
+
+    assert spy.degraded is True
+    assert spy.publication_errors[0]["error_type"] == "MissingCredentials"
+
+
+def test_a_stalled_publication_does_not_hold_up_the_safety_path(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """FP-27: reporting is optional; abort signalling and stream startup are not."""
+    module = _module()
+    spy = _spy_with_a_pull_request(tmp_path, module)
+    monkeypatch.setenv("GITHUB_TOKEN", "token")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    release = threading.Event()
+    started = threading.Event()
+
+    def stall(method: str, path: str, _payload: object = None) -> object:
+        if method in {"POST", "PATCH"} and "/comments" in path:
+            started.set()
+            release.wait(10)
+            raise RuntimeError("stalled then failed")
+        return None
+
+    followers: list[str] = []
+
+    def follower(app: str) -> None:
+        followers.append(app)
+        spy.stop.set()
+
+    monkeypatch.setattr(spy, "_github_request", stall)
+    monkeypatch.setattr(spy, "_follow", follower)
+
+    begin = time.monotonic()
+    exit_code = spy.run()
+    elapsed = time.monotonic() - begin
+    release.set()
+
+    assert started.is_set(), "the publisher never attempted the comment"
+    assert followers, "the log followers never started"
+    assert elapsed < 8.0, f"run() waited on the stalled publication for {elapsed:.1f}s"
+    assert exit_code == 3

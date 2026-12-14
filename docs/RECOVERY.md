@@ -439,6 +439,28 @@ The mutations and the tests they kill:
   test_the_degraded_state_reaches_the_status_row_and_the_exit_code.
 - keeping the record but returning 0: fails the same test.
 
+The finding asked for three more things, all of them now built:
+- **Missing credentials.** `_github_request` returned None when the token or the
+  repository was unset, so a watchdog with a pull request to report to published
+  nothing and said nothing. That is now a recorded `MissingCredentials`
+  degradation.
+- **Reporting must not hold up the safety path.** The spy published synchronously
+  before the log followers started and inside the record lock, so a stalled
+  GitHub request delayed abort signalling. Publication now runs on its own thread
+  that the safety path only signals; the run joins it with a five second bound and
+  records a `TimeoutError` degradation if it is still blocked.
+- **The watchdog consumes and reports it.** The watchdog writes the spy summary,
+  so it now marks the run DEGRADED when the spy could not publish, in the
+  evidence file and in the value `run()` returns, not only in the spy's own
+  fields. Production success with unpublished evidence is not a clean pass.
+
+The mutations and the tests they kill:
+- no credentials check: fails test_missing_credentials_are_a_recorded_degradation.
+- publication back on the startup path: fails
+  test_a_stalled_publication_does_not_hold_up_the_safety_path.
+- the watchdog ignoring the degraded flag: fails
+  test_watchdog_surfaces_a_degraded_publication.
+
 One related path is deliberately unchanged and should be reviewed separately:
 `_resolve_comment` reads the existing comments and a failure there raises out of
 `run()` rather than being recorded. That is resolution, not publication, and it
