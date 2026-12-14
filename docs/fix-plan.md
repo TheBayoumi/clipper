@@ -8,6 +8,21 @@ requalified against the reconstructed tree at a812ba56; Stage 4 closed at
 numbering and implementation order are separate; it is not Stage 4.3, and nothing
 here authorises starting it.
 
+### What that CLEAR does and does not mean
+
+The review's own limits, quoted as it stated them, because a CLEAR quoted later
+without its caveats is how a limitation becomes a claim:
+
+- "I have not independently inspected or executed commits 16fe76b8 and 7d37e265.
+  Acceptance rests on the cumulative behavioural review and reported mutation
+  results."
+- "The latest test run excludes book shards, so it must not be described as
+  full-repository verification."
+- "The reconstructed-tree provenance limitation also remains unchanged."
+
+The first of those has since been answered: the book shards have now run (see
+below). The other two stand.
+
 | Stage | Item | State |
 | --- | --- | --- |
 | 1-3 | Contracts as reviewed | Requalified at a812ba56 (0 P1, 0 P2) |
@@ -54,6 +69,10 @@ suite.
 
 ## The rules a proving test has to meet
 
+Read these before writing the proof for the next finding. They came from two of
+FP-43's tests being unable to fail, and the review asked for them to be recorded
+rather than turned into another guard.
+
 The review asked for these to be recorded after two of FP-43's tests turned out
 to be unable to fail: one mocked the enforcement mechanism it was meant to test,
 the other could satisfy its negative assertion on a failure unrelated to the
@@ -66,3 +85,17 @@ because the invariant was violated, and not merely because something raised.
   come from malformed evidence.
 - Demonstrate that removing the intended protection kills the named regression,
   and that the mutation applied at all.
+- A run whose output was cut short is not a pass. Confirm the run reached its own
+  summary or produced its report file before reading it as green.
+
+## The book gate
+
+The book tests are 129 files plus `tests/test_book_modal_cpu_launcher.py`. They
+need the `niche-models` extra installed (`torch`, `transformers`, `accelerate`,
+`soundfile`, `kokoro`); without it they fail on import, which is what a missing
+environment looks like, not a code defect.
+
+Run on the reconstructed tree at 0d38177e with those installed:
+3939 tests passed, 0 failed, 10 skipped, plus the known pre-existing failure in
+`tests/test_book_modal_cpu_launcher.py::test_real_child_cli_proves_source_pin_before_remote_compaction`,
+which reproduces at the Stage 0 tip.
