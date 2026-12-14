@@ -553,6 +553,8 @@ def _comment_id(comment: Mapping[str, object]) -> str | None:
     value = comment.get("id")
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         return None
+    if _APPROVAL_ID.fullmatch(str(value)) is None:
+        return None
     return str(value)
 
 
@@ -590,6 +592,9 @@ def evaluate_approval(
             # not an approval identity and must not be recorded as one.
             approving = [c for c in candidates if _APPROVE_BODY.fullmatch(_body(c)) is not None]
             newly.update(i for i in map(_comment_id, approving) if i is not None)
+            if chosen is not None:
+                # The approval this group replaced can never be trusted again.
+                newly.add(chosen.approval_id)
             chosen = None
             blocked = True
             continue

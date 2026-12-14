@@ -566,3 +566,22 @@ def test_a_structurally_malformed_comment_record_refuses_the_evaluation() -> Non
 def test_a_structurally_malformed_comment_record_refuses_the_evaluation() -> None:
     with pytest.raises(approval.ApprovalError, match="structurally malformed"):
         current([comment(), "not a comment"])  # type: ignore[list-item]
+
+
+def test_an_ambiguous_group_also_invalidates_the_approval_it_replaced() -> None:
+    stamp = NOW - timedelta(minutes=30)
+    first = comment(
+        comment_id=3011223420, created=NOW - timedelta(hours=1), updated=NOW - timedelta(hours=1)
+    )
+    approving = comment(comment_id=3011223421, created=stamp, updated=stamp)
+    revoking = comment(
+        "/clipper revoke-production approval_id=3011223421",
+        comment_id=3011223422,
+        created=stamp,
+        updated=stamp,
+    )
+
+    evaluation = evaluate([first, approving, revoking])
+
+    assert evaluation.current is None
+    assert evaluation.newly_invalidated == frozenset({"3011223420", "3011223421"})
