@@ -9,12 +9,13 @@ the privileged job that already writes the reservation, and consulted before any
 authorisation: an approval id found here is refused whatever the comments say.
 
 What it guarantees, and no more: resurrection is closed for every invalidation
-the authoriser observed, which is every one it could have acted on. A
-supersession or revoke created and deleted entirely between two reads leaves no
-trace in the ledger, and no reader of the comment collection can see it either;
-that window is covered by two other rules, not by this one: no dispatch can be
-authorised from a comment the authoriser never read, and a reservation can only
-be consumed once. This module does not claim to close that window.
+the recorder has written down. A supersession or revoke created and deleted
+entirely between two recorder passes leaves no trace here, and no reader of the
+comment collection can see it either; nothing else covers that window. Single
+consumption prevents a second consumption of an approval, not the first
+consumption of one whose revocation was never seen. The recorder narrows that
+window to its own interval and no further, and the owner has not yet answered
+whether the remaining window is acceptable.
 
 Refs are never updated or deleted. A deleted ref is a lost guarantee, which is
 why the namespace is treated as append-only and a namespace ref that is not a

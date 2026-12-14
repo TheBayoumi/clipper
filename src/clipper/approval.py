@@ -223,35 +223,15 @@ def _groups(owned: list[Mapping[str, object]]) -> list[list[Mapping[str, object]
     return groups
 
 
-def _comment_id(comment: Mapping[str, object]) -> str | None:
-    value = comment.get("id")
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        return None
-    if _APPROVAL_ID.fullmatch(str(value)) is None:
-        return None
-    return str(value)
+def walk(
+    owned: list[Mapping[str, object]], *, owner_id: int, approved_sha: str
+) -> tuple[Approval | None, frozenset[str], bool]:
+    """Walk the owner's ordered comments.
 
-
-def evaluate_approval(
-    comments: Iterable[Mapping[str, object]],
-    *,
-    owner_id: int,
-    approved_sha: str,
-    now: datetime,
-    invalidated: Collection[str],
-    max_age: timedelta = MAX_AGE,
-) -> ApprovalEvaluation:
-    """Read the comments, and report both the live approval and new invalidations."""
-    if not _COMMIT.fullmatch(approved_sha):
-        raise ApprovalError("the approved commit is not a full SHA")
-    if isinstance(owner_id, bool) or not isinstance(owner_id, int) or owner_id < 1:
-        raise ApprovalError("the owner id is not a numeric account id")
-    if now.tzinfo is None:
-        raise ApprovalError("the evaluation clock carries no timezone")
-    if not timedelta(0) < max_age <= MAX_AGE:
-        raise ApprovalError("the freshness window is fixed at 72 hours")
-
-    owned = _scoped(comments, owner_id=owner_id, approved_sha=approved_sha)
+    Returns the live approval, every approval id the walk saw superseded,
+    revoked or made untrustworthy, and whether the tail of the history could not
+    be read. Freshness and the ledger are the caller's business.
+    """
     chosen: Approval | None = None
     newly: set[str] = set()
     blocked = False
@@ -261,12 +241,10 @@ def evaluate_approval(
             # Two commands in the same second: their order, and so the state
             # they leave behind, cannot be established, and neither approval can
             # ever be trusted again.
-            # Only an approval has an approval id. A revoke's own comment id is
-            # not an approval identity and must not be recorded as one.
             approving = [c for c in candidates if _APPROVE_BODY.fullmatch(_body(c)) is not None]
             newly.update(i for i in map(_comment_id, approving) if i is not None)
             if chosen is not None:
-                # The approval it replaced can never be trusted again either.
+                # The approval this group replaced can never be trusted again.
                 newly.add(chosen.approval_id)
             chosen = None
             blocked = True
@@ -296,13 +274,25 @@ def evaluate_approval(
                 chosen = None
                 blocked = False
             continue
-        if _COMMAND.search(body) is None:
-            # A plain comment is not a command, so it cannot block a later one.
-            continue
         if chosen is not None:
             newly.add(chosen.approval_id)
         chosen = None
         blocked = True
+    return chosen, frozenset(newly), blocked
+
+
+def observed_invalidations(
+    comments: Iterable[Mapping[str, object]], *, owner_id: int, approved_sha: str
+) -> frozenset[str]:
+    """Every approval id this collection shows as invalidated, whatever its age.
+
+    The recorder uses this: it must not care whether the approval it is
+    recording is still current or still inside the freshness window.
+    """
+    if not _COMMIT.fullmatch(approved_sha):
+        raise ApprovalError("the approved commit is not a full SHA")
+    owned = _scoped(comments, owner_id=owner_id, approved_sha=approved_sha)
+    chosen, newly, blocked = walk(owned, owner_id=owner_id, approved_sha=approved_sha)
     if blocked:
         return ApprovalEvaluation(
             None, frozenset(newly), "a newer owner command is malformed or its order is unknown"
@@ -323,6 +313,148 @@ def evaluate_approval(
             None, frozenset(newly), "the owner's approval is older than the freshness window"
         )
     return ApprovalEvaluation(chosen, frozenset(newly), None)
+
+
+def walk(
+    owned: list[Mapping[str, object]], *, owner_id: int, approved_sha: str
+) -> tuple[Approval | None, frozenset[str], bool]:
+    """Walk the owner's ordered comments.
+
+    Returns the live approval, every approval id the walk saw superseded,
+    revoked or made untrustworthy, and whether the tail of the history could not
+    be read. Freshness and the ledger are the caller's business.
+    """
+    chosen: Approval | None = None
+    newly: set[str] = set()
+    blocked = False
+    for group in _groups(owned):
+        candidates = [c for c in group if _is_command_candidate(_body(c))]
+        if len(candidates) > 1:
+            # Two commands in the same second: their order, and so the state
+            # they leave behind, cannot be established, and neither approval can
+            # ever be trusted again.
+            approving = [c for c in candidates if _APPROVE_BODY.fullmatch(_body(c)) is not None]
+            newly.update(i for i in map(_comment_id, approving) if i is not None)
+            if chosen is not None:
+                # The approval this group replaced can never be trusted again.
+                newly.add(chosen.approval_id)
+            chosen = None
+            blocked = True
+            continue
+        if not candidates:
+            continue
+        comment = candidates[0]
+        body = _body(comment)
+        if _APPROVE_BODY.fullmatch(body) is not None:
+            try:
+                approval = parse_approval(comment, owner_id=owner_id, approved_sha=approved_sha)
+            except ApprovalError:
+                if chosen is not None:
+                    newly.add(chosen.approval_id)
+                chosen = None
+                blocked = True
+            else:
+                if chosen is not None:
+                    newly.add(chosen.approval_id)
+                chosen = approval
+                blocked = False
+            continue
+        revoke = _REVOKE_BODY.fullmatch(body)
+        if revoke is not None:
+            if chosen is not None and revoke.group(1) == chosen.approval_id:
+                newly.add(chosen.approval_id)
+                chosen = None
+                blocked = False
+            continue
+        if chosen is not None:
+            newly.add(chosen.approval_id)
+        chosen = None
+        blocked = True
+    return chosen, frozenset(newly), blocked
+
+
+def observed_invalidations(
+    comments: Iterable[Mapping[str, object]], *, owner_id: int, approved_sha: str
+) -> frozenset[str]:
+    """Every approval id this collection shows as invalidated, whatever its age.
+
+    The recorder uses this: it must not care whether the approval it is
+    recording is still current or still inside the freshness window.
+    """
+    if not _COMMIT.fullmatch(approved_sha):
+        raise ApprovalError("the approved commit is not a full SHA")
+    owned = _scoped(comments, owner_id=owner_id, approved_sha=approved_sha)
+    _, newly, _ = walk(owned, owner_id=owner_id, approved_sha=approved_sha)
+    return newly
+
+
+def walk(
+    owned: list[Mapping[str, object]], *, owner_id: int, approved_sha: str
+) -> tuple[Approval | None, frozenset[str], bool]:
+    """Walk the owner's ordered comments.
+
+    Returns the live approval, every approval id the walk saw superseded,
+    revoked or made untrustworthy, and whether the tail of the history could not
+    be read. Freshness and the ledger are the caller's business.
+    """
+    chosen: Approval | None = None
+    newly: set[str] = set()
+    blocked = False
+    for group in _groups(owned):
+        candidates = [c for c in group if _is_command_candidate(_body(c))]
+        if len(candidates) > 1:
+            approving = [c for c in candidates if _APPROVE_BODY.fullmatch(_body(c)) is not None]
+            newly.update(i for i in map(_comment_id, approving) if i is not None)
+            if chosen is not None:
+                newly.add(chosen.approval_id)
+            chosen = None
+            blocked = True
+            continue
+        if not candidates:
+            continue
+        comment = candidates[0]
+        body = _body(comment)
+        if _APPROVE_BODY.fullmatch(body) is not None:
+            try:
+                approval = parse_approval(comment, owner_id=owner_id, approved_sha=approved_sha)
+            except ApprovalError:
+                if chosen is not None:
+                    newly.add(chosen.approval_id)
+                chosen = None
+                blocked = True
+            else:
+                if chosen is not None:
+                    newly.add(chosen.approval_id)
+                chosen = approval
+                blocked = False
+            continue
+        revoke = _REVOKE_BODY.fullmatch(body)
+        if revoke is not None:
+            if chosen is not None and revoke.group(1) == chosen.approval_id:
+                newly.add(chosen.approval_id)
+                chosen = None
+                blocked = False
+            continue
+        if chosen is not None:
+            newly.add(chosen.approval_id)
+        chosen = None
+        blocked = True
+    return chosen, frozenset(newly), blocked
+
+
+def observed_invalidations(
+    comments: Iterable[Mapping[str, object]], *, owner_id: int, approved_sha: str
+) -> frozenset[str]:
+    """Every approval id this collection shows as invalidated, whatever its age.
+
+    The recorder uses this: it must not care whether the approval it records is
+    still current or still inside the freshness window.
+    """
+    if not _COMMIT.fullmatch(approved_sha):
+        raise ApprovalError("the approved commit is not a full SHA")
+    owned = _scoped(comments, owner_id=owner_id, approved_sha=approved_sha)
+    _, newly, _ = walk(owned, owner_id=owner_id, approved_sha=approved_sha)
+    return newly
 
 
 def _comment_id(comment: Mapping[str, object]) -> str | None:
