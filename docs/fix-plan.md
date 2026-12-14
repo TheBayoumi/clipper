@@ -1,23 +1,40 @@
 # Fix plan
 
 The order the review agreed, and where each item stands. Stage 1-3 were
-requalified against the reconstructed tree at a812ba56; Stage 4 closed at
-16fe76b8 with 2 of 2 findings accepted.
+requalified against the reconstructed tree at a812ba56. Stage 4 has five items;
+two of them, FP-28 and FP-43, are closed.
 
-Stages 5 to 7 and the closeout come from the reviewed fix order of December 12:
-Stage 5 editorial lifecycle terminality (FP-54 -> FP-22, FP-36), Stage 6 artifact
-and media binding (12 items), Stage 7 the review gate and push path (FP-14 ->
-FP-13 -> FP-12 -> FP-09), then the closeout. That order is the one to follow, not
-the finding numbers.
+The order below is the reviewed fix order of December 12, recovered from the
+transcript, not the finding numbers. FP-44 follows FP-43 numerically and is not
+in it.
 
-**Stage 4 CLEAR: 0 P1, 0 P2.** FP-44 follows FP-43 numerically, but finding
-numbering and implementation order are separate; it is not Stage 4.3, and nothing
-here authorises starting it.
+| Stage | Item | State |
+| --- | --- | --- |
+| 1-3 | Contracts as reviewed | Requalified at a812ba56 (0 P1, 0 P2) |
+| 4.1 | FP-28 authority attribution | Closed: pre-root lines refused; authority requires the root call id |
+| 4.2 | FP-43 vision cancellation, repartition, decision evidence | Closed at 16fe76b8, accepted by the review |
+| 4.3 | FP-30 | Open |
+| 4.4 | FP-27 | Open |
+| 4.5 | FP-26 | Open |
+| 5 | FP-54 -> FP-22; FP-36 (editorial lifecycle terminality) | Not started, 3 items |
+| 6 | FP-16, FP-25, FP-18, FP-37, FP-21, FP-44, FP-19, FP-51, FP-38, FP-39, FP-40+41, FP-20 (artifact and media binding) | Not started, 12 items |
+| 7 | FP-14 -> FP-13 -> FP-12 -> FP-09 (review gate and push path) | Not started, 4 items |
+| Closeout | Whole-stage review, push, CI green, backup | Not started |
 
-### What that CLEAR does and does not mean
+**Stage 4 is not clear.** Two of its five items are closed. The review's message
+of 14 December said FP-43 was the final Stage 4 entry; that recovery was
+incomplete, and the recovered fix order in the transcript contradicts it:
+Stage 4 is FP-28 -> FP-43 -> FP-30, then FP-27, then FP-26. FP-30, FP-27 and
+FP-26 are open, and Stage 5 starts only after them.
 
-The review's own limits, quoted as it stated them, because a CLEAR quoted later
-without its caveats is how a limitation becomes a claim:
+A CLEAR that covers two of five items is not evidence that the stage is done.
+Anyone quoting the FP-43 verdict later should read it as: FP-43 closed, Stage 4
+still open.
+
+### What the FP-43 verdict does and does not mean
+
+The review's own limits on that verdict, quoted as it stated them, because a
+verdict quoted later without its caveats is how a limitation becomes a claim:
 
 - "I have not independently inspected or executed commits 16fe76b8 and 7d37e265.
   Acceptance rests on the cumulative behavioural review and reported mutation
@@ -27,15 +44,15 @@ without its caveats is how a limitation becomes a claim:
 - "The reconstructed-tree provenance limitation also remains unchanged."
 
 The first of those has since been answered: the book shards have now run (see
-below). The other two stand.
+below). The other two stand. Separately from these caveats, the verdict's scope
+was FP-43 and not Stage 4: it closed one item of five.
 
 | Stage | Item | State |
 | --- | --- | --- |
 | 1-3 | Contracts as reviewed | Requalified at a812ba56 (0 P1, 0 P2) |
 | 4.1 | FP-28 authority attribution | Accepted and closed: pre-root lines refused; authority requires the root call id |
-| 4.2 | FP-43 | Closed at 16fe76b8, accepted by the review; Stage 4 CLEAR |
-| 4.3 | No recorded entry | FP-43 was the final Stage 4 entry; the review confirms there is no 4.3 |
-| 5 | FP-54 -> FP-22; then FP-36 | Not started. Editorial lifecycle terminality, 3 items |
+
+
 
 ## FP-43's three layers
 

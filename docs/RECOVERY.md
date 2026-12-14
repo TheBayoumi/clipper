@@ -403,14 +403,16 @@ Both behavioural tests go through `planner.plan()` and read the record back off
 disk after it returns, so they prove the runner's call and not only the callee's
 behaviour.
 
-## Stage 4 closure
+## Stage 4: FP-43 closed, the stage still open
 
-FP-43 closed and Stage 4 CLEAR at 16fe76b8 on the reconstructed tree, with 0 P1
-and 0 P2 outstanding. The review accepted all three layers and the three
-persistence mutations, and asked for the testing rules above to be recorded
-because two of the proofs could not have failed.
+FP-43 closed at 16fe76b8 on the reconstructed tree. The review accepted all three
+layers and the three persistence mutations, and asked for the testing rules above
+to be recorded because two of the proofs could not have failed.
 
-The review also recovered the original fix order and confirmed there is no Stage
-4.3: FP-43 was the last Stage 4 entry. FP-44 exists in the numbered findings
-inventory and concerns `youtube.py`, but the numbering is not the order.
+**That verdict is not a Stage 4 CLEAR.** Stage 4 has five items - FP-28, FP-43,
+FP-30, FP-27, FP-26 - and two are closed. The review's message of 14 December
+said FP-43 was the final Stage 4 entry and that there was no 4.3; the recovered
+fix order in the transcript contradicts it, and the reviewer's recovery was
+incomplete rather than its judgement wrong. FP-30, FP-27 and FP-26 are open, and
+Stage 5 starts after them.
 
