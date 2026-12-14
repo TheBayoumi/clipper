@@ -4,6 +4,12 @@ The order the review agreed, and where each item stands. Stage 1-3 were
 requalified against the reconstructed tree at a812ba56; Stage 4 closed at
 16fe76b8 with 2 of 2 findings accepted.
 
+Stages 5 to 7 and the closeout come from the reviewed fix order of December 12:
+Stage 5 editorial lifecycle terminality (FP-54 -> FP-22, FP-36), Stage 6 artifact
+and media binding (12 items), Stage 7 the review gate and push path (FP-14 ->
+FP-13 -> FP-12 -> FP-09), then the closeout. That order is the one to follow, not
+the finding numbers.
+
 **Stage 4 CLEAR: 0 P1, 0 P2.** FP-44 follows FP-43 numerically, but finding
 numbering and implementation order are separate; it is not Stage 4.3, and nothing
 here authorises starting it.
@@ -29,6 +35,7 @@ below). The other two stand.
 | 4.1 | FP-28 authority attribution | Accepted and closed: pre-root lines refused; authority requires the root call id |
 | 4.2 | FP-43 | Closed at 16fe76b8, accepted by the review; Stage 4 CLEAR |
 | 4.3 | No recorded entry | FP-43 was the final Stage 4 entry; the review confirms there is no 4.3 |
+| 5 | FP-54 -> FP-22; then FP-36 | Not started. Editorial lifecycle terminality, 3 items |
 
 ## FP-43's three layers
 
