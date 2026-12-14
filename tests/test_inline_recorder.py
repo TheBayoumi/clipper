@@ -269,5 +269,3 @@ def test_a_failed_gap_publication_never_refreshes_the_marker(
 
     assert result.returncode == 1
     assert [item["ref"] for item in fake.created] == []
-
-

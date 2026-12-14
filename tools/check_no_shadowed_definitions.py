@@ -26,9 +26,19 @@ def defined_names(body: list[ast.stmt], *, bindings: bool) -> list[tuple[str, in
     """
     names: list[tuple[str, int]] = []
     for node in body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            # A property's setter deliberately shares its getter's name.
+            if any(
+                isinstance(d, ast.Attribute) and d.attr in {"setter", "getter", "deleter"}
+                for d in node.decorator_list
+            ):
+                continue
+            names.append((node.name, node.lineno))
+        elif isinstance(node, ast.ClassDef):
             names.append((node.name, node.lineno))
         elif bindings and isinstance(node, (ast.Assign, ast.AnnAssign)):
+            if isinstance(node, ast.AnnAssign) and node.value is None:
+                continue  # an annotation alone binds nothing
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:
                 if isinstance(target, ast.Name):
@@ -41,6 +51,8 @@ def scopes(tree: ast.Module) -> list[tuple[str, list[ast.stmt]]]:
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             found.append((f"{node.name}()", node.body))
+        elif isinstance(node, ast.ClassDef):
+            found.append((f"class {node.name}", node.body))
     return found
 
 
@@ -61,7 +73,7 @@ def main(paths: list[str]) -> int:
             offenders += 1
             continue
         for scope, body in scopes(tree):
-            bound = defined_names(body, bindings=scope == "<module>")
+            bound = defined_names(body, bindings=scope == "<module>" or scope.startswith("class "))
             counts = Counter(name for name, _ in bound)
             for name, count in counts.items():
                 if count > 1:

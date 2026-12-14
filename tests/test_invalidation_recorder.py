@@ -20,41 +20,7 @@ APPROVED = f"/clipper approve-production\nrequest_sha256={DIGEST}"
 def listing(
     commit_sha: str, comments: list[dict[str, object]], *, complete: bool = True
 ) -> recorder.Listing:
-    return listing(commit_sha=commit_sha, comments=comments, complete=complete)
-
-
-def listing(
-    commit_sha: str, comments: list[dict[str, object]], *, complete: bool = True
-) -> recorder.Listing:
     return recorder.Listing(commit_sha=commit_sha, comments=comments, complete=complete)
-
-
-def snapshot(*listings: recorder.Listing, discovery_complete: bool = True) -> recorder.Snapshot:
-    return recorder.Snapshot(
-        discovered_commits=frozenset(item.commit_sha for item in listings),
-        listings=tuple(listings),
-        discovery_complete=discovery_complete,
-    )
-
-
-def listing(
-    commit_sha: str, comments: list[dict[str, object]], *, complete: bool = True
-) -> recorder.Listing:
-    return listing(commit_sha=commit_sha, comments=comments, complete=complete)
-
-
-def listing(
-    commit_sha: str, comments: list[dict[str, object]], *, complete: bool = True
-) -> recorder.Listing:
-    return recorder.Listing(commit_sha=commit_sha, comments=comments, complete=complete)
-
-
-def snapshot(*listings: recorder.Listing, discovery_complete: bool = True) -> recorder.Snapshot:
-    return recorder.Snapshot(
-        discovered_commits=frozenset(item.commit_sha for item in listings),
-        listings=tuple(listings),
-        discovery_complete=discovery_complete,
-    )
 
 
 def snapshot(*listings: recorder.Listing, discovery_complete: bool = True) -> recorder.Snapshot:
@@ -262,7 +228,8 @@ def test_a_gap_is_published_and_verified_before_the_marker_is_refreshed() -> Non
 def test_discovery_that_did_not_finish_refuses_the_pass() -> None:
     with pytest.raises(recorder.RecorderError, match="discovery is incomplete"):
         recorder.plan(
-            snapshot(recorder.Listing(SHA, [comment()], complete=True), discovery_complete=False), owner_id=OWNER
+            snapshot(recorder.Listing(SHA, [comment()], complete=True), discovery_complete=False),
+            owner_id=OWNER,
         )
 
 

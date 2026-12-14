@@ -254,28 +254,6 @@ def _authenticated_deployment_identities(
     return identities
 
 
-def _authenticated_deployment_identities(
-    *, model_app: str, pipeline_app: str
-) -> dict[str, dict[str, str]]:
-    """The identity records the live applications answer with, checked for completeness.
-
-    FP-07: these are what execution carries. A record missing a field is refused
-    here rather than travelling as a partial identity that compares equal to
-    another partial one.
-    """
-    identities: dict[str, dict[str, str]] = {}
-    for label, app_name in (("model", model_app), ("pipeline", pipeline_app)):
-        record = _function(app_name, "deployment_identity").remote()
-        if not isinstance(record, dict):
-            raise RuntimeError(f"{label} deployment identity is not an object: {record!r}")
-        for field in ("app", "deployed_git_sha", "deployment_run_id"):
-            value = record.get(field)
-            if not isinstance(value, str) or not value.strip():
-                raise RuntimeError(f"{label} deployment identity carries no {field}")
-        identities[label] = {str(k): str(v) for k, v in record.items()}
-    return identities
-
-
 class ProductionCallNotTerminated(RuntimeError):
     """Cancellation could not be confirmed for an exact spawned Modal call."""
 
@@ -1104,26 +1082,6 @@ def _load_reviewed_resume_provenance(
         raise RuntimeError("resume provenance target does not match explicit targets")
     record["source_hashes"] = normalized_hashes
     return record
-
-
-def _load_ceilings(ceilings_path: Path) -> Any:
-    """The validated ceilings the committed request declares. Absent means refuse."""
-    from .budgets import Ceilings
-
-    if not ceilings_path.is_file():
-        raise RuntimeError("the committed request is absent, so its ceilings cannot be enforced")
-    payload = json.loads(ceilings_path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise RuntimeError("the committed request is not an object")
-    missing = [name for name in ("max_gpu_seconds", "max_estimated_usd") if name not in payload]
-    if missing:
-        raise RuntimeError(
-            "the committed request declares no " + ", ".join(missing) + ", so nothing is enforced"
-        )
-    return Ceilings(
-        max_gpu_seconds=float(payload["max_gpu_seconds"]),
-        max_estimated_usd=float(payload["max_estimated_usd"]),
-    )
 
 
 def _load_ceilings(ceilings_path: Path) -> Any:

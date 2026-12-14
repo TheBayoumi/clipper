@@ -767,10 +767,6 @@ def test_end_to_end_with_the_section_switch_on_batches_then_one_final_call(
 # 10. Codex review of 6b673843 ----------------------------------------------------------------
 
 
-class _ContextLimit(Exception):
-    pass
-
-
 def test_by_section_never_counts_a_whole_oversized_section() -> None:
     entries = _sectioned([48])
 
