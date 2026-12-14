@@ -21,7 +21,10 @@ def _module():
 def test_spy_parses_prefixed_modal_structured_events(tmp_path: Path) -> None:
     module = _module()
     spy = module.ModalExecutionSpy(
-        ("clipper-open-editor",), tmp_path / "spy.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT"
+        ("clipper-open-editor",),
+        tmp_path / "spy.ndjson",
+        execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
     )
     payload = spy._parse_json(
         "2026-08-28T02:21:28Z fc-123 ta-456 "
@@ -78,7 +81,9 @@ def test_spy_summary_surfaces_projection_repartition_and_oom(tmp_path: Path) -> 
 
 def test_spy_tracks_only_known_structured_fields(tmp_path: Path) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "spy.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
+    spy = module.ModalExecutionSpy(
+        ("app",), tmp_path / "spy.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT"
+    )
     compact = spy._compact_event(
         {
             "event": "editorial_repartition",
@@ -95,7 +100,9 @@ def test_spy_tracks_only_known_structured_fields(tmp_path: Path) -> None:
 
 def test_spy_treats_capacity_rejection_as_recoverable(tmp_path: Path) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "spy.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
+    spy = module.ModalExecutionSpy(
+        ("app",), tmp_path / "spy.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT"
+    )
     spy._record(
         "app",
         'fc-ROOT {"execution_id":"exec-123","event":"application_result","application_status":"CAPACITY_REJECTED",'
@@ -106,7 +113,9 @@ def test_spy_treats_capacity_rejection_as_recoverable(tmp_path: Path) -> None:
 
 def test_spy_aborts_nonrecoverable_application_failure(tmp_path: Path) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "spy.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
+    spy = module.ModalExecutionSpy(
+        ("app",), tmp_path / "spy.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT"
+    )
     spy._record(
         "app",
         'fc-ROOT {"execution_id":"exec-123","event":"application_result","application_status":"FAILED","error_type":"ValueError"}',
@@ -117,7 +126,9 @@ def test_spy_aborts_nonrecoverable_application_failure(tmp_path: Path) -> None:
 
 def test_spy_aborts_underpartitioned_measured_request(tmp_path: Path) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "spy.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
+    spy = module.ModalExecutionSpy(
+        ("app",), tmp_path / "spy.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT"
+    )
     spy._record(
         "app",
         'fc-ROOT {"execution_id":"exec-123","event":"editorial_repartition","observed_input_tokens":1000000,'
@@ -130,7 +141,9 @@ def test_spy_aborts_underpartitioned_measured_request(tmp_path: Path) -> None:
 
 def test_spy_accepts_valid_multiway_repartition(tmp_path: Path) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "spy.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
+    spy = module.ModalExecutionSpy(
+        ("app",), tmp_path / "spy.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT"
+    )
     spy._record(
         "app",
         'fc-ROOT {"execution_id":"exec-123","event":"editorial_repartition","observed_input_tokens":1000000,'
@@ -143,7 +156,10 @@ def test_spy_accepts_valid_multiway_repartition(tmp_path: Path) -> None:
 def test_spy_aborts_projection_expansion_and_nonshrinking_context(tmp_path: Path) -> None:
     module = _module()
     projection = module.ModalExecutionSpy(
-        ("app",), tmp_path / "projection.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT"
+        ("app",),
+        tmp_path / "projection.ndjson",
+        execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
     )
     projection._record(
         "app",
@@ -154,7 +170,10 @@ def test_spy_aborts_projection_expansion_and_nonshrinking_context(tmp_path: Path
     assert projection.abort_reason is not None
 
     context = module.ModalExecutionSpy(
-        ("app",), tmp_path / "context.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT"
+        ("app",),
+        tmp_path / "context.ndjson",
+        execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
     )
     context._record(
         "app",
@@ -165,7 +184,12 @@ def test_spy_aborts_projection_expansion_and_nonshrinking_context(tmp_path: Path
 
 def test_spy_aborts_repeated_identical_request_plan_without_progress(tmp_path: Path) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "repeat.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
+    spy = module.ModalExecutionSpy(
+        ("app",),
+        tmp_path / "repeat.ndjson",
+        execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
+    )
     plan = (
         'fc-ROOT {"execution_id":"exec-123","event":"editorial_request_plan","task":"source_hazards:w0-w9",'
         '"input_tokens":1000,"context_limit_tokens":2000,'
@@ -181,7 +205,12 @@ def test_spy_aborts_repeated_identical_request_plan_without_progress(tmp_path: P
 
 def test_spy_allows_same_plan_after_producer_terminal_progress(tmp_path: Path) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "progress.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
+    spy = module.ModalExecutionSpy(
+        ("app",),
+        tmp_path / "progress.ndjson",
+        execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
+    )
     plan = (
         'fc-ROOT {"execution_id":"exec-123","event":"editorial_request_plan","task":"semantic_cores:w0-w9",'
         '"input_tokens":1000,"context_limit_tokens":2000,'
@@ -211,7 +240,10 @@ def test_spy_allows_same_plan_after_producer_terminal_progress(tmp_path: Path) -
 def test_spy_aborts_invalid_generation_plan(tmp_path: Path) -> None:
     module = _module()
     context = module.ModalExecutionSpy(
-        ("app",), tmp_path / "context-plan.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT"
+        ("app",),
+        tmp_path / "context-plan.ndjson",
+        execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
     )
     context._record(
         "app",
@@ -222,7 +254,10 @@ def test_spy_aborts_invalid_generation_plan(tmp_path: Path) -> None:
     assert context.abort_reason is not None
 
     output = module.ModalExecutionSpy(
-        ("app",), tmp_path / "output-plan.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT"
+        ("app",),
+        tmp_path / "output-plan.ndjson",
+        execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
     )
     output._record(
         "app",
@@ -238,7 +273,9 @@ def test_spy_log_follow_uses_live_stream_without_historical_range(
     monkeypatch,
 ) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "spy.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
+    spy = module.ModalExecutionSpy(
+        ("app",), tmp_path / "spy.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT"
+    )
 
     class _Process:
         stdout = iter(())
@@ -275,7 +312,12 @@ def test_spy_aborts_if_active_log_follower_reaches_clean_eof(
     monkeypatch,
 ) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "spy-eof.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
+    spy = module.ModalExecutionSpy(
+        ("app",),
+        tmp_path / "spy-eof.ndjson",
+        execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
+    )
 
     class _Process:
         stdout = iter(())
@@ -302,7 +344,12 @@ def test_spy_aborts_if_active_log_follower_reaches_clean_eof(
 
 def test_spy_accepts_measured_capacity_probe(tmp_path: Path) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "probe.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
+    spy = module.ModalExecutionSpy(
+        ("app",),
+        tmp_path / "probe.ndjson",
+        execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
+    )
     spy._record(
         "app",
         'fc-ROOT {"execution_id":"exec-123","event":"editorial_capacity_probe","status":"CAPACITY_REJECTED",'
@@ -315,7 +362,12 @@ def test_spy_accepts_measured_capacity_probe(tmp_path: Path) -> None:
 
 def test_spy_rejects_capacity_probe_without_measured_context(tmp_path: Path) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "bad-probe.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
+    spy = module.ModalExecutionSpy(
+        ("app",),
+        tmp_path / "bad-probe.ndjson",
+        execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
+    )
     spy._record(
         "app",
         'fc-ROOT {"execution_id":"exec-123","event":"editorial_capacity_probe","status":"CAPACITY_REJECTED","input_tokens":4239373}',
@@ -375,7 +427,12 @@ def test_spy_rejects_non_finite_generation_stall_timeout(
     module = _module()
     monkeypatch.setenv("CLIPPER_MODAL_GENERATION_STALL_SECONDS", value)
     with pytest.raises(ValueError, match="finite and positive"):
-        module.ModalExecutionSpy(("app",), tmp_path / "bad-stall.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
+        module.ModalExecutionSpy(
+            ("app",),
+            tmp_path / "bad-stall.ndjson",
+            execution_id="exec-123",
+            root_function_call_id="fc-ROOT",
+        )
 
 
 def test_spy_aborts_editorial_remote_call_that_exceeds_progress_deadline(
@@ -407,7 +464,12 @@ def test_spy_aborts_editorial_remote_call_that_exceeds_progress_deadline(
 
 def test_spy_aborts_explicit_editorial_execution_timeout(tmp_path: Path) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "timeout.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
+    spy = module.ModalExecutionSpy(
+        ("app",),
+        tmp_path / "timeout.ndjson",
+        execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
+    )
     spy._record(
         "app",
         'fc-ROOT {"execution_id":"exec-123","event":"editorial_execution_timeout","task":"source_hazards:x",'
@@ -521,7 +583,10 @@ def test_spy_cannot_pass_terminal_drain_without_terminal_event(
         lambda seconds: clock.__setitem__("now", clock["now"] + seconds),
     )
     spy = module.ModalExecutionSpy(
-        ("app",), tmp_path / "missing-terminal.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT"
+        ("app",),
+        tmp_path / "missing-terminal.ndjson",
+        execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
     )
 
     assert spy.wait_for_producer_barrier(timeout_seconds=0.5) is False

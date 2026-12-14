@@ -556,3 +556,13 @@ def test_a_missing_timestamp_is_unverifiable_evidence() -> None:
         approval.current_approval(
             [broken], owner_id=OWNER, approved_sha=SHA, now=NOW, invalidated=frozenset()
         )
+
+
+def test_a_structurally_malformed_comment_record_refuses_the_evaluation() -> None:
+    with pytest.raises(approval.ApprovalError, match="structurally malformed"):
+        current([comment(), "not a comment"])  # type: ignore[list-item]
+
+
+def test_a_structurally_malformed_comment_record_refuses_the_evaluation() -> None:
+    with pytest.raises(approval.ApprovalError, match="structurally malformed"):
+        current([comment(), "not a comment"])  # type: ignore[list-item]
