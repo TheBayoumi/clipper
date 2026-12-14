@@ -290,7 +290,26 @@ def align(target: Path) -> None:
     print(json.dumps({"whisper_word_matches": len(stamps), "strict": True}))
 
 
+def verified_brief(target: Path) -> dict[str, Any]:
+    """The approved brief, proven unchanged since contract time (FP-18)."""
+    brief = load(target / "brief.json")
+    recorded = brief.get(BRIEF_DIGEST_FIELD)
+    if not isinstance(recorded, str) or not recorded:
+        raise EpisodeTwoError("approved director briefs carry no contract-time identity")
+    if brief_identity(brief) != recorded:
+        raise EpisodeTwoError("approved director briefs changed after the contract was sealed")
+    return brief
+
+
+def render_jobs_payload(
+    jobs: list[dict[str, Any]], edl_fingerprint: str, brief_sha256: str
+) -> dict[str, Any]:
+    """The render matrix the workflow renders and keys its cache on (FP-18)."""
+    return {"jobs": jobs, "edl_fingerprint": edl_fingerprint, "brief_sha256": brief_sha256}
+
+
 def seal(target: Path) -> None:
+    brief = verified_brief(target)
     request = load(target / "director-request.json")
     plan = load(target / "director-plan.json")
     audio = target / "full-kokoro.wav"
@@ -301,12 +320,6 @@ def seal(target: Path) -> None:
         load(target / "voice.json"),
         load(target / "alignment.json"),
     )
-    brief = load(target / "brief.json")
-    recorded_brief = brief.get(BRIEF_DIGEST_FIELD)
-    if not isinstance(recorded_brief, str) or not recorded_brief:
-        raise EpisodeTwoError("approved director briefs carry no contract-time identity")
-    if brief_identity(brief) != recorded_brief:
-        raise EpisodeTwoError("approved director briefs changed after the contract was sealed")
     briefs = brief["shot_briefs"]
     if len(briefs) != len(edl["shots"]):
         raise EpisodeTwoError("sealed shot count differs from approved director briefs")
@@ -360,11 +373,7 @@ def seal(target: Path) -> None:
         )
     write(
         target / "render-jobs.json",
-        {
-            "jobs": render_jobs,
-            "edl_fingerprint": edl["fingerprint"],
-            "brief_sha256": recorded_brief,
-        },
+        render_jobs_payload(render_jobs, edl["fingerprint"], brief[BRIEF_DIGEST_FIELD]),
     )
     print(
         json.dumps(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -12,7 +13,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import book_episode_two_assemble as assemble  # noqa: E402
 import book_episode_two_prepare as pilot  # noqa: E402
+import book_timeline_assemble as editor  # noqa: E402
 import niche_video  # noqa: E402
 
 BRIEF = json.loads((ROOT / "niches/atomic-habits-episode-02.json").read_text())
@@ -75,3 +78,62 @@ def test_word_normalization_only_ignores_punctuation_not_content() -> None:
     assert pilot.normalize("two-minute") == "twominute"
     assert pilot.normalize("Two minute") == "twominute"
     assert pilot.normalize("thirty") != pilot.normalize("twenty")
+
+
+def _sealed_brief(tmp_path: Path) -> dict:
+    pilot.contract(
+        ROOT / "niches/atomic-habits-episode-02.json",
+        ROOT / "niches/book-editorial-catalog.json",
+        tmp_path,
+    )
+    return pilot.load(tmp_path / "brief.json")
+
+
+def test_a_brief_field_edited_after_the_contract_is_refused_by_the_seal(
+    tmp_path: Path,
+) -> None:
+    """FP-18: the count matching is not the approval; the content is."""
+    brief = _sealed_brief(tmp_path)
+    brief["shot_briefs"][0]["character_action"] = "a different approved action"
+    (tmp_path / "brief.json").write_text(json.dumps(brief), encoding="utf-8")
+
+    with pytest.raises(pilot.EpisodeTwoError, match="changed after the contract was sealed"):
+        pilot.verified_brief(tmp_path)
+
+
+def test_the_render_matrix_identity_changes_when_a_bound_field_changes() -> None:
+    """FP-18: the cache key is derived from the brief, so a brief edit moves it."""
+    first = copy.deepcopy(BRIEF)
+    second = copy.deepcopy(BRIEF)
+    second["shot_briefs"][1]["camera"] = "a different camera move"
+    assert len(first["shot_briefs"]) == len(second["shot_briefs"])
+
+    first_payload = pilot.render_jobs_payload([], "edl", pilot.brief_identity(first))
+    second_payload = pilot.render_jobs_payload([], "edl", pilot.brief_identity(second))
+
+    def key(payload: dict) -> str:
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+    assert key(first_payload) != key(second_payload)
+
+
+def test_the_assembler_refuses_render_jobs_built_from_a_different_brief(
+    tmp_path: Path,
+) -> None:
+    """FP-18: the assembler holds the render matrix to the approved brief."""
+    source = tmp_path / "source"
+    source.mkdir()
+    brief = _sealed_brief(source)
+    edl = {"fingerprint": "e" * 64, "shots": [{"id": "shot-00"}]}
+    jobs = [{"id": "shot-00", "index": 0}]
+
+    (source / "audio-locked-edl.json").write_text(json.dumps(edl), encoding="utf-8")
+    (source / "render-jobs.json").write_text(
+        json.dumps(pilot.render_jobs_payload(jobs, edl["fingerprint"], "0" * 64)),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(editor.AssemblyError, match="built from a different brief"):
+        assemble.build_assets(tmp_path)
+
+    assert brief["brief_sha256"] != "0" * 64
