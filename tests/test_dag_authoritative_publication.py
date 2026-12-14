@@ -392,7 +392,7 @@ def test_endpoint_committed_read_does_not_flush_dirty_mount(tmp_path: Path, impl
     )
     dirty.parent.mkdir()
     dirty.write_text('{"schema":"clipper-dag-authoritative-terminal-v1","record":{},"output":5}')
-    assert call(_request(identity, "read")) == {"terminal": None, "deployment_identity": ANY}
+    assert call(_request(identity, "read")) == {"terminal": None}
     assert volume.commit_calls == 0
     assert volume.reload_calls == 0
     # Reload is *not* a passive read on an implicit-persistence backend.
@@ -791,7 +791,7 @@ def test_legacy_committed_type_alteration_does_not_block_recovery(
     changed_bytes = json.dumps(changed, sort_keys=True).encode("utf-8")
     volume.durable[relative_record] = changed_bytes
     record_path.write_bytes(changed_bytes)
-    assert call(_request(identity, "read")) == {"terminal": None, "deployment_identity": ANY}
+    assert call(_request(identity, "read")) == {"terminal": None}
     # A type-altered legacy PASS must not falsely prevent the owner from claiming.
     acquired = call(_request(identity, "claim", "a" * 32))
     assert acquired["acquired"] is True
@@ -878,7 +878,7 @@ def test_endpoint_rejects_unbound_canonical_identity_before_terminal_publication
 
     with pytest.raises(ValueError, match="DAG terminal publication identity mismatch"):
         call(_request(identity, "publish", owner, record=mutated, output=output))
-    assert call(_request(identity, "read")) == {"terminal": None, "deployment_identity": ANY}
+    assert call(_request(identity, "read")) == {"terminal": None}
     assert not list((tmp_path / "_dag-authority").glob("*.json"))
     assert not any(key.startswith("_dag-authority/") for key in volume.durable)
 

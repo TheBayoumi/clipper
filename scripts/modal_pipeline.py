@@ -1245,7 +1245,7 @@ def _deployment_identity_record() -> dict[str, Any]:
     FP-53: a check that asked another container what deployment this is could be
     answered by the deployment it is trying to detect.
     """
-    return {**_identity_answer, 
+    return {
         "app": APP_NAME,
         "deployed_git_sha": DEPLOYED_GIT_SHA,
         "deployment_run_id": DEPLOYMENT_RUN_ID,
@@ -1654,7 +1654,6 @@ def run_full_cycle(payload: dict[str, Any]) -> dict[str, Any]:
         "execution_mode": execution_mode,
         "execution_id": execution_id.lower(),
         "deployed_git_sha": DEPLOYED_GIT_SHA,
-        "deployment_identity": _deployment_identity_record(),
         "deployment_identity": _deployment_identity_record(),
         "run_volume": "clipper-production-artifacts",
         "run_path": run_relative,
