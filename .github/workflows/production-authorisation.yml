@@ -99,7 +99,8 @@ jobs:
                   with urllib.request.urlopen(req, timeout=30) as response:
                       raw = response.read()
               except urllib.error.HTTPError as exc:
-                  if exc.code == 422 and method == "POST":
+                  if exc.code == 422 and method == "POST" and path.endswith("/git/refs"):
+                      # Only a ref-creation conflict is a possible existing publication.
                       return {"already_exists": True}
                   raise Refuse(f"{method} {path} failed with HTTP {exc.code}") from None
               except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
