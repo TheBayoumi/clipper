@@ -41,6 +41,16 @@ def _remote_evidence(response: dict[str, Any], mode: str) -> dict[str, Any]:
     return {key: response[key] for key in allowed if key in response}
 
 
+def response_digest(payload: bytes, response: dict[str, Any]) -> str:
+    """The answer's own digest, computed here from what actually arrived.
+
+    FP-26: this binds the received bytes together with the evidence the answer
+    carried. It is never taken from the answer, which is the point of it.
+    """
+    rendered = json.dumps(response, sort_keys=True, default=repr).encode("utf-8")
+    return sha(payload + rendered)
+
+
 def render_keyframes(args: argparse.Namespace) -> None:
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
@@ -65,6 +75,7 @@ def render_keyframes(args: argparse.Namespace) -> None:
         evidence: dict[str, Any] = {**request, "status": "INCOMPLETE"}
         try:
             response = function.remote(source, request)
+            received = dict(response)
             png = response.pop("png")
             png_file.write_bytes(png)
             if sha(png) != response.get("image_sha256"):
@@ -72,6 +83,7 @@ def render_keyframes(args: argparse.Namespace) -> None:
             evidence.update(_remote_evidence(response, "keyframe"))
             evidence.update(
                 image_sha256=sha(png),
+                response_sha256=response_digest(png, received),
                 status="FRAME_GENERATED_TECHNICAL_CANDIDATE",
                 stage="KEYFRAME_AWAITING_VISUAL_REVIEW",
                 creative_review="PENDING",
@@ -129,6 +141,7 @@ def render_speaking(args: argparse.Namespace) -> None:
             environment_name=os.environ.get("MODAL_ENVIRONMENT", "main"),
         )
         response = function.remote(reference, audio, source_sha, audio_sha, args.prompt, args.seed)
+        received = dict(response)
         video = response.pop("video")
         if sha(video) != response.get("video_sha256"):
             raise RuntimeError("Modal returned video SHA mismatch")
@@ -141,6 +154,7 @@ def render_speaking(args: argparse.Namespace) -> None:
         evidence.update(_remote_evidence(response, "speaking"))
         evidence.update(
             video_sha256=sha(video),
+            response_sha256=response_digest(video, received),
             status="CANDIDATE_GENERATED_NOT_VISUALLY_APPROVED",
         )
     except Exception as exc:

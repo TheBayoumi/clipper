@@ -250,3 +250,65 @@ def test_a_keyframe_response_cannot_overwrite_local_evidence(
     assert manifest["status"] == "FRAME_GENERATED_TECHNICAL_CANDIDATE"
     assert manifest["image_sha256"] == _sha(png)
     assert "grant_publish" not in manifest
+
+
+def test_the_response_digest_is_computed_here_and_not_taken_from_the_answer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FP-26: a digest the answer asserts about itself proves nothing."""
+    video = _video()
+    response = _passing_response(video)
+    response["response_sha256"] = "f" * 64
+    module = _load(monkeypatch, response)
+    args, _reference, _narration = _speaking_inputs(tmp_path)
+
+    module.render_speaking(args)
+
+    manifest = json.loads((tmp_path / "shot" / "model-evidence.json").read_text(encoding="utf-8"))
+    received = {key: value for key, value in response.items() if key != "video"}
+    received["video"] = video
+    assert manifest["response_sha256"] == module.response_digest(video, received)
+    assert manifest["response_sha256"] != "f" * 64
+
+
+def test_the_keyframe_response_digest_is_computed_here(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    png = b"p" * 2048
+    response = {
+        "png": png,
+        "image_sha256": _sha(png),
+        "response_sha256": "e" * 64,
+    }
+    module = _load(monkeypatch, response)
+    request = {"shot": "shot-1", "prompt": "a still", "image_sha256": "local"}
+    monkeypatch.setattr(module, "prepare", lambda *_a, **_k: dict(request))
+    monkeypatch.setattr(module, "verified_local_keyframe", lambda *_a, **_k: False)
+    reference = tmp_path / "reference.png"
+    reference.write_bytes(b"r" * 100)
+    storyboard = tmp_path / "storyboard.json"
+    storyboard.write_text("{}", encoding="utf-8")
+    output = tmp_path / "keyframes"
+    args = SimpleNamespace(
+        app="clipper-qwen",
+        reference=str(reference),
+        storyboard=str(storyboard),
+        shot_ids="shot-1",
+        output=str(output),
+    )
+
+    module.render_keyframes(args)
+
+    manifest = json.loads((output / "shot-1.json").read_text(encoding="utf-8"))
+    received = {key: value for key, value in response.items() if key != "png"}
+    received["png"] = png
+    assert manifest["response_sha256"] == module.response_digest(png, received)
+    assert manifest["response_sha256"] != "e" * 64
+    for key, value in request.items():
+        if key == "image_sha256":
+            # The digest is the locally computed one, never the request's claim.
+            assert manifest[key] == _sha(png)
+            continue
+        assert manifest[key] == value, key

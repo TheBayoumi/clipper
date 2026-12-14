@@ -522,3 +522,26 @@ The mutations and the tests they kill:
 test_a_response_claiming_another_model_is_refused is the provenance case: a lie
 about the model is refused rather than recorded.
 
+### The response's own digest
+
+The review's remaining FP-26 requirement: the digest of the remote answer must be
+computed here, from the bytes that arrived, and recorded in a field distinct from
+the locally established identity, never taken from the answer.
+
+`response_digest(payload, response)` hashes the received bytes together with the
+answer's own fields, and both paths record it as `response_sha256`. The local
+digests stay what they were: source, narration and prompt are computed from the
+local inputs, and the media digest is recomputed from the bytes this process
+wrote.
+
+The mutation and the test that kills it: taking `response_sha256` from the answer
+when it supplies one fails
+test_the_response_digest_is_computed_here_and_not_taken_from_the_answer and
+test_the_keyframe_response_digest_is_computed_here.
+
+Consumer compatibility is asserted the way the consumers read the manifest, not
+by checking that fields exist: the speaking test runs the real
+`verified_wan_output` over the written manifest, and the keyframe test asserts
+every field of the request the consumer supplies survives unchanged, with the
+media digest replaced by the locally computed one.
+
