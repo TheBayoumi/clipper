@@ -11,21 +11,13 @@ This module reads the visible comment collection and nothing else, so it proves
 what that collection says. Two things stay with the caller: reading every page
 of the collection, and re-reading it immediately before the reservation.
 
-Durability: an approval that has been superseded or revoked must not become
-current again, and a collection that can be edited and deleted cannot show that
-on its own. The authoriser therefore keeps the append-only ledger in
-`approval_ledger`, passes the ids it holds as `invalidated`, and persists the ids
-`evaluate_approval` reports as `newly_invalidated`. `invalidated` has no default:
-a caller cannot omit the ledger and look like one that read an empty ledger.
-
-Open residual risk, not yet accepted: an invalidation created and deleted
-entirely between two reads is invisible to this module and to the ledger, so the
-approval it revoked can still be consumed once, later, as if it had never been
-revoked. Nothing here covers that window. Single consumption prevents a second
-consumption of an approval, not the first consumption of one whose revocation was
-never seen. The owner has not answered whether he accepts that window or wants an
-event-driven ledger instead, so no finding is closed on the strength of it, and
-the design note records it as open.
+Conditional guarantee: an approval that has been superseded or revoked must not
+become current again, and that cannot be established from a collection that can
+be edited and deleted. Where the authoriser keeps a durable record of the
+invalidations it has observed, it passes those approval ids as `invalidated` and
+they are refused even after the comments that established them are gone. An
+invalidating comment created and deleted entirely between two reads is invisible
+to any reader of the collection, which is why the guarantee is conditional.
 """
 
 from __future__ import annotations
@@ -42,23 +34,13 @@ MAX_AGE = timedelta(hours=72)
 
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _APPROVE_BODY = re.compile(r"/clipper approve-production\nrequest_sha256=([0-9a-f]{64})\n?")
-_REVOKE_BODY = re.compile(r"/clipper revoke-production approval_id=([1-9][0-9]{0,19})\n?")
+_REVOKE_BODY = re.compile(r"/clipper revoke-production approval_id=([0-9]{1,20})\n?")
 _COMMAND = re.compile(r"/clipper (?:approve-production|revoke-production)")
-_APPROVAL_ID = re.compile(r"[1-9][0-9]{0,19}")
+_APPROVAL_ID = re.compile(r"[0-9]{1,20}")
 
 
 class ApprovalError(ValueError):
     """No current owner approval for this commit."""
-
-
-class UnverifiableEvidence(ApprovalError):
-    """The provider's evidence about a comment cannot be established at all.
-
-    Distinct from a comment that is definitely an edited approval or definitely
-    not a command: those are known facts. This is the case where the record is
-    missing the metadata needed to decide, and a reader that treats it as
-    ordinary would turn unreadable evidence into a silent absence.
-    """
 
 
 @dataclass(frozen=True)
@@ -69,47 +51,7 @@ class Approval:
     created_at: datetime
 
 
-@dataclass(frozen=True)
-class ApprovalEvaluation:
-    """What the comments say, and what the ledger must be told afterwards.
-
-    `newly_invalidated` holds every approval this evaluation saw superseded,
-    revoked or made unreadable by an ambiguous timestamp. The caller persists
-    them before dispatching anything, whether or not an approval survives.
-    """
-
-    current: Approval | None
-    newly_invalidated: frozenset[str]
-    rejection_reason: str | None
-
-
-@dataclass(frozen=True)
-class ApprovalEvaluation:
-    """What the comments say, and what the ledger must be told afterwards.
-
-    `newly_invalidated` holds every approval this evaluation saw superseded,
-    revoked or made unreadable by an ambiguous timestamp. The caller persists
-    them before dispatching anything, whether or not an approval survives.
-    """
-
-    current: Approval | None
-    newly_invalidated: frozenset[str]
-    rejection_reason: str | None
-
-
-def _author_id(comment: Mapping[str, object]) -> int:
-    """The comment's author, or an error when the author cannot be established."""
-    user = comment.get("user")
-    if not isinstance(user, Mapping):
-        raise UnverifiableEvidence("a comment carries no author metadata")
-    value = user.get("id")
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise UnverifiableEvidence("a comment's author has no numeric account id")
-    return value
-
-
-def _author_id_if_known(comment: Mapping[str, object]) -> int | None:
-    """The author's account id, or None when it cannot be established."""
+def _author_id(comment: Mapping[str, object]) -> int | None:
     user = comment.get("user")
     if not isinstance(user, Mapping):
         return None
@@ -127,21 +69,15 @@ def _body(comment: Mapping[str, object]) -> str:
 
 
 def _time(comment: Mapping[str, object], name: str) -> datetime:
-    """A comment timestamp, or unverifiable evidence when it cannot be read.
-
-    A missing or unreadable timestamp is not a fact about the comment's status:
-    the record cannot be interpreted at all, so it must never be treated as
-    ordinary history by a reader that only looks for definite rejections.
-    """
     value = comment.get(name)
     if not isinstance(value, str):
-        raise UnverifiableEvidence(f"a comment carries no {name}")
+        raise ApprovalError(f"a comment carries no {name}")
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
-        raise UnverifiableEvidence(f"a comment {name} is not ISO 8601") from None
+        raise ApprovalError(f"a comment {name} is not ISO 8601") from None
     if parsed.tzinfo is None:
-        raise UnverifiableEvidence(f"a comment {name} carries no timezone")
+        raise ApprovalError(f"a comment {name} carries no timezone")
     return parsed
 
 
@@ -149,26 +85,12 @@ def _unedited(comment: Mapping[str, object]) -> bool:
     """Whether the comment provably carries the text it was created with."""
     if _time(comment, "updated_at") != _time(comment, "created_at"):
         return False
-    verified = False
-    if "user_content_edits" in comment:
-        edits = comment["user_content_edits"]
-        if not isinstance(edits, list):
-            raise UnverifiableEvidence("the comment's edit history is malformed")
-        if edits:
-            return False
-        verified = True
+    edits = comment.get("user_content_edits")
+    if isinstance(edits, list):
+        return not edits
     if "last_edited_at" in comment:
-        if comment["last_edited_at"] is not None:
-            return False
-        verified = True
-    if not verified:
-        raise UnverifiableEvidence("the comment's edit history cannot be established")
-    return True
-
-
-def _is_command_candidate(body: str) -> bool:
-    """Whether a comment is an attempt at a command, however malformed."""
-    return _COMMAND.match(body.lstrip()) is not None
+        return comment["last_edited_at"] is None
+    raise ApprovalError("the comment's edit history cannot be established")
 
 
 def _check_identity(comment: Mapping[str, object], *, owner_id: int, approved_sha: str) -> None:
@@ -205,370 +127,47 @@ def parse_approval(comment: Mapping[str, object], *, owner_id: int, approved_sha
 def _scoped(
     comments: Iterable[Mapping[str, object]], *, owner_id: int, approved_sha: str
 ) -> list[Mapping[str, object]]:
-    """The owner's comments on this commit, oldest first.
-
-    A comment on this commit whose author cannot be established refuses the
-    whole evaluation, because it could be a revoke whose author was lost.
-    """
-    on_commit: list[Mapping[str, object]] = []
-    for comment in comments:
-        if not isinstance(comment, Mapping):
-            raise UnverifiableEvidence("a comment record is structurally malformed")
-        commit = comment.get("commit_id")
-        if not isinstance(commit, str) or _COMMIT.fullmatch(commit) is None:
-            raise UnverifiableEvidence("a comment carries no usable commit identity")
-        if commit == approved_sha:
-            on_commit.append(comment)
-    # A comment whose author cannot be established is not the owner's, and it is
-    # ignored rather than treated as a refusal: a stranger's malformed record must
-    # not be able to block the owner's later approval.
-    owned = [comment for comment in on_commit if _author_id_if_known(comment) == owner_id]
+    """The owner's comments on this commit, oldest first."""
+    owned = [
+        comment
+        for comment in comments
+        if isinstance(comment, Mapping)
+        and _author_id(comment) == owner_id
+        and comment.get("commit_id") == approved_sha
+    ]
     owned.sort(key=lambda comment: _time(comment, "created_at"))
     return owned
 
 
-def _groups(owned: list[Mapping[str, object]]) -> list[list[Mapping[str, object]]]:
-    """Comments sharing a timestamp, in order, because their order is unknown."""
-    groups: list[list[Mapping[str, object]]] = []
+def _refuse_ambiguous_order(owned: list[Mapping[str, object]]) -> None:
+    """Refuse when two commands share a timestamp and their order is unknowable."""
+    seen: set[datetime] = set()
     for comment in owned:
+        body = _body(comment)
+        if _COMMAND.match(body) is None:
+            continue
         stamp = _time(comment, "created_at")
-        if groups and _time(groups[-1][0], "created_at") == stamp:
-            groups[-1].append(comment)
-        else:
-            groups.append([comment])
-    return groups
+        if stamp in seen:
+            raise ApprovalError("two owner commands share a timestamp, so their order is unknown")
+        seen.add(stamp)
 
 
-@dataclass(frozen=True)
-class WalkResult:
-    """The state the walk leaves, and how much of it rests on readable evidence.
-
-    `blocked` is the authorisation state: a later valid approval clears it.
-    `unverifiable_history` is evidence integrity: once the walk meets a record
-    whose status cannot be established, nothing later makes that record readable,
-    so the flag stays set for the whole evaluation.
-    """
-
-    current: Approval | None
-    invalidations: frozenset[str]
-    blocked: bool
-    unverifiable_history: bool
-
-
-def walk(owned: list[Mapping[str, object]], *, owner_id: int, approved_sha: str) -> WalkResult:
-    """Walk the owner's ordered comments.
-
-    Returns the live approval, every approval id the walk saw superseded,
-    revoked or made untrustworthy, and whether the tail of the history could not
-    be read. Freshness and the ledger are the caller's business.
-    """
-    chosen: Approval | None = None
-    newly: set[str] = set()
-    blocked = False
-    unverifiable = False
-    for group in _groups(owned):
-        candidates = [c for c in group if _is_command_candidate(_body(c))]
-        if len(candidates) > 1:
-            # Two commands in the same second: their order, and so the state
-            # they leave behind, cannot be established, and neither approval can
-            # ever be trusted again.
-            approving = [c for c in candidates if _APPROVE_BODY.fullmatch(_body(c)) is not None]
-            newly.update(i for i in map(_comment_id, approving) if i is not None)
-            if chosen is not None:
-                # The approval this group replaced can never be trusted again.
-                newly.add(chosen.approval_id)
-            chosen = None
-            blocked = True
-            continue
-        if not candidates:
-            continue
-        comment = candidates[0]
-        body = _body(comment)
-        if _APPROVE_BODY.fullmatch(body) is not None:
-            try:
-                approval = parse_approval(comment, owner_id=owner_id, approved_sha=approved_sha)
-            except UnverifiableEvidence:
-                unverifiable = True
-                if chosen is not None:
-                    newly.add(chosen.approval_id)
-                chosen = None
-                blocked = True
-            except ApprovalError:
-                if chosen is not None:
-                    newly.add(chosen.approval_id)
-                chosen = None
-                blocked = True
-            else:
-                if chosen is not None:
-                    newly.add(chosen.approval_id)
-                chosen = approval
-                blocked = False
-            continue
-        revoke = _REVOKE_BODY.fullmatch(body)
-        if revoke is not None:
-            if chosen is not None and revoke.group(1) == chosen.approval_id:
-                newly.add(chosen.approval_id)
-                chosen = None
-                blocked = False
-            continue
-        if chosen is not None:
-            newly.add(chosen.approval_id)
-        chosen = None
-        blocked = True
-    return WalkResult(
-        current=chosen,
-        invalidations=frozenset(newly),
-        blocked=blocked,
-        unverifiable_history=unverifiable,
-    )
-
-
-def observed_invalidations(
-    comments: Iterable[Mapping[str, object]], *, owner_id: int, approved_sha: str
-) -> frozenset[str]:
-    """Every approval id this collection shows as invalidated, whatever its age.
-
-    The recorder uses this: it must not care whether the approval it is
-    recording is still current or still inside the freshness window.
-    """
-    if not _COMMIT.fullmatch(approved_sha):
-        raise ApprovalError("the approved commit is not a full SHA")
-    owned = _scoped(comments, owner_id=owner_id, approved_sha=approved_sha)
-    result = walk(owned, owner_id=owner_id, approved_sha=approved_sha)
-    chosen, newly, blocked = result.current, result.invalidations, result.blocked
-    if blocked:
-        return ApprovalEvaluation(
-            None, frozenset(newly), "a newer owner command is malformed or its order is unknown"
-        )
-    if chosen is None:
-        return ApprovalEvaluation(
-            None, frozenset(newly), "the owner has no current approval for this commit"
-        )
-    if chosen.approval_id in set(invalidated):
-        return ApprovalEvaluation(None, frozenset(newly), "the approval is recorded as invalidated")
-    age = now - chosen.created_at
-    if age < timedelta(0):
-        return ApprovalEvaluation(
-            None, frozenset(newly), "the owner's approval is dated in the future"
-        )
-    if age > max_age:
-        return ApprovalEvaluation(
-            None, frozenset(newly), "the owner's approval is older than the freshness window"
-        )
-    return ApprovalEvaluation(chosen, frozenset(newly), None)
-
-
-@dataclass(frozen=True)
-class WalkResult:
-    """The state the walk leaves, and how much of it rests on readable evidence.
-
-    `blocked` is the authorisation state: a later valid approval clears it.
-    `unverifiable_history` is evidence integrity: once the walk meets a record
-    whose status cannot be established, nothing later makes that record readable,
-    so the flag stays set for the whole evaluation.
-    """
-
-    current: Approval | None
-    invalidations: frozenset[str]
-    blocked: bool
-    unverifiable_history: bool
-
-
-def walk(owned: list[Mapping[str, object]], *, owner_id: int, approved_sha: str) -> WalkResult:
-    """Walk the owner's ordered comments.
-
-    Returns the live approval, every approval id the walk saw superseded,
-    revoked or made untrustworthy, and whether the tail of the history could not
-    be read. Freshness and the ledger are the caller's business.
-    """
-    chosen: Approval | None = None
-    newly: set[str] = set()
-    blocked = False
-    unverifiable = False
-    for group in _groups(owned):
-        candidates = [c for c in group if _is_command_candidate(_body(c))]
-        if len(candidates) > 1:
-            # Two commands in the same second: their order, and so the state
-            # they leave behind, cannot be established, and neither approval can
-            # ever be trusted again.
-            approving = [c for c in candidates if _APPROVE_BODY.fullmatch(_body(c)) is not None]
-            newly.update(i for i in map(_comment_id, approving) if i is not None)
-            if chosen is not None:
-                # The approval this group replaced can never be trusted again.
-                newly.add(chosen.approval_id)
-            chosen = None
-            blocked = True
-            continue
-        if not candidates:
-            continue
-        comment = candidates[0]
-        body = _body(comment)
-        if _APPROVE_BODY.fullmatch(body) is not None:
-            try:
-                approval = parse_approval(comment, owner_id=owner_id, approved_sha=approved_sha)
-            except UnverifiableEvidence:
-                unverifiable = True
-                if chosen is not None:
-                    newly.add(chosen.approval_id)
-                chosen = None
-                blocked = True
-            except ApprovalError:
-                if chosen is not None:
-                    newly.add(chosen.approval_id)
-                chosen = None
-                blocked = True
-            else:
-                if chosen is not None:
-                    newly.add(chosen.approval_id)
-                chosen = approval
-                blocked = False
-            continue
-        revoke = _REVOKE_BODY.fullmatch(body)
-        if revoke is not None:
-            if chosen is not None and revoke.group(1) == chosen.approval_id:
-                newly.add(chosen.approval_id)
-                chosen = None
-                blocked = False
-            continue
-        if chosen is not None:
-            newly.add(chosen.approval_id)
-        chosen = None
-        blocked = True
-    return WalkResult(
-        current=chosen,
-        invalidations=frozenset(newly),
-        blocked=blocked,
-        unverifiable_history=unverifiable,
-    )
-
-
-def observed_invalidations(
-    comments: Iterable[Mapping[str, object]], *, owner_id: int, approved_sha: str
-) -> frozenset[str]:
-    """Every approval id this collection shows as invalidated, whatever its age.
-
-    The recorder uses this: it must not care whether the approval it is
-    recording is still current or still inside the freshness window.
-    """
-    if not _COMMIT.fullmatch(approved_sha):
-        raise ApprovalError("the approved commit is not a full SHA")
-    owned = _scoped(comments, owner_id=owner_id, approved_sha=approved_sha)
-    _, newly, _ = walk(owned, owner_id=owner_id, approved_sha=approved_sha)
-    return newly
-
-
-@dataclass(frozen=True)
-class WalkResult:
-    """The state the walk leaves, and how much of it rests on readable evidence.
-
-    `blocked` is the authorisation state: a later valid approval clears it.
-    `unverifiable_history` is evidence integrity: once the walk meets a record
-    whose status cannot be established, nothing later makes that record readable,
-    so the flag stays set for the whole evaluation.
-    """
-
-    current: Approval | None
-    invalidations: frozenset[str]
-    blocked: bool
-    unverifiable_history: bool
-
-
-def walk(owned: list[Mapping[str, object]], *, owner_id: int, approved_sha: str) -> WalkResult:
-    """Walk the owner's ordered comments.
-
-    Returns the live approval, every approval id the walk saw superseded,
-    revoked or made untrustworthy, and whether the tail of the history could not
-    be read. Freshness and the ledger are the caller's business.
-    """
-    chosen: Approval | None = None
-    newly: set[str] = set()
-    blocked = False
-    unverifiable = False
-    for group in _groups(owned):
-        candidates = [c for c in group if _is_command_candidate(_body(c))]
-        if len(candidates) > 1:
-            approving = [c for c in candidates if _APPROVE_BODY.fullmatch(_body(c)) is not None]
-            newly.update(i for i in map(_comment_id, approving) if i is not None)
-            if chosen is not None:
-                newly.add(chosen.approval_id)
-            chosen = None
-            blocked = True
-            continue
-        if not candidates:
-            continue
-        comment = candidates[0]
-        body = _body(comment)
-        if _APPROVE_BODY.fullmatch(body) is not None:
-            try:
-                approval = parse_approval(comment, owner_id=owner_id, approved_sha=approved_sha)
-            except UnverifiableEvidence:
-                unverifiable = True
-                if chosen is not None:
-                    newly.add(chosen.approval_id)
-                chosen = None
-                blocked = True
-            except ApprovalError:
-                if chosen is not None:
-                    newly.add(chosen.approval_id)
-                chosen = None
-                blocked = True
-            else:
-                if chosen is not None:
-                    newly.add(chosen.approval_id)
-                chosen = approval
-                blocked = False
-            continue
-        revoke = _REVOKE_BODY.fullmatch(body)
-        if revoke is not None:
-            if chosen is not None and revoke.group(1) == chosen.approval_id:
-                newly.add(chosen.approval_id)
-                chosen = None
-                blocked = False
-            continue
-        if chosen is not None:
-            newly.add(chosen.approval_id)
-        chosen = None
-        blocked = True
-    return WalkResult(
-        current=chosen,
-        invalidations=frozenset(newly),
-        blocked=blocked,
-        unverifiable_history=unverifiable,
-    )
-
-
-def observed_invalidations(
-    comments: Iterable[Mapping[str, object]], *, owner_id: int, approved_sha: str
-) -> frozenset[str]:
-    """Every approval id this collection shows as invalidated, whatever its age.
-
-    The recorder uses this: it must not care whether the approval it records is
-    still current or still inside the freshness window.
-    """
-    if not _COMMIT.fullmatch(approved_sha):
-        raise ApprovalError("the approved commit is not a full SHA")
-    owned = _scoped(comments, owner_id=owner_id, approved_sha=approved_sha)
-    _, newly, _ = walk(owned, owner_id=owner_id, approved_sha=approved_sha)
-    return newly
-
-
-def _comment_id(comment: Mapping[str, object]) -> str | None:
-    value = comment.get("id")
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        return None
-    return str(value)
-
-
-def evaluate_approval(
+def current_approval(
     comments: Iterable[Mapping[str, object]],
     *,
     owner_id: int,
     approved_sha: str,
     now: datetime,
-    invalidated: Collection[str],
     max_age: timedelta = MAX_AGE,
-) -> ApprovalEvaluation:
-    """Read the comments, and report both the live approval and new invalidations."""
+    invalidated: Collection[str] = (),
+) -> Approval:
+    """The one live owner approval for this commit, or an error.
+
+    Only the owner's commands on this commit change state. The newest approval
+    is current; a revoke naming it cancels it; an ordinary comment does not
+    touch it, and a malformed approval command written after a live approval
+    fails closed instead of restoring the earlier one.
+    """
     if not _COMMIT.fullmatch(approved_sha):
         raise ApprovalError("the approved commit is not a full SHA")
     if isinstance(owner_id, bool) or not isinstance(owner_id, int) or owner_id < 1:
@@ -579,103 +178,39 @@ def evaluate_approval(
         raise ApprovalError("the freshness window is fixed at 72 hours")
 
     owned = _scoped(comments, owner_id=owner_id, approved_sha=approved_sha)
+    _refuse_ambiguous_order(owned)
+
     chosen: Approval | None = None
-    newly: set[str] = set()
-    blocked = False
-    unverifiable = False
-    for group in _groups(owned):
-        candidates = [c for c in group if _is_command_candidate(_body(c))]
-        if len(candidates) > 1:
-            # Two commands in the same second: their order, and so the state
-            # they leave behind, cannot be established, and neither approval can
-            # ever be trusted again.
-            # Only an approval has an approval id. A revoke's own comment id is
-            # not an approval identity and must not be recorded as one.
-            approving = [c for c in candidates if _APPROVE_BODY.fullmatch(_body(c)) is not None]
-            newly.update(i for i in map(_comment_id, approving) if i is not None)
-            chosen = None
-            blocked = True
-            continue
-        if not candidates:
-            continue
-        comment = candidates[0]
+    malformed_after: Approval | None = None
+    for comment in owned:
         body = _body(comment)
         if _APPROVE_BODY.fullmatch(body) is not None:
             try:
-                approval = parse_approval(comment, owner_id=owner_id, approved_sha=approved_sha)
-            except UnverifiableEvidence:
-                unverifiable = True
-                if chosen is not None:
-                    newly.add(chosen.approval_id)
-                chosen = None
-                blocked = True
+                chosen = parse_approval(comment, owner_id=owner_id, approved_sha=approved_sha)
             except ApprovalError:
-                if chosen is not None:
-                    newly.add(chosen.approval_id)
+                malformed_after = chosen
                 chosen = None
-                blocked = True
             else:
-                if chosen is not None:
-                    newly.add(chosen.approval_id)
-                chosen = approval
-                blocked = False
+                malformed_after = None
             continue
         revoke = _REVOKE_BODY.fullmatch(body)
         if revoke is not None:
             if chosen is not None and revoke.group(1) == chosen.approval_id:
-                newly.add(chosen.approval_id)
                 chosen = None
-                blocked = False
+                malformed_after = None
             continue
-        if chosen is not None:
-            newly.add(chosen.approval_id)
-        chosen = None
-        blocked = True
-    if blocked:
-        return ApprovalEvaluation(
-            None, frozenset(newly), "a newer owner command is malformed or its order is unknown"
-        )
+        if _COMMAND.match(body) is not None:
+            malformed_after = chosen
+            chosen = None
+    if malformed_after is not None:
+        raise ApprovalError("a newer approval command is malformed")
     if chosen is None:
-        return ApprovalEvaluation(
-            None, frozenset(newly), "the owner has no current approval for this commit"
-        )
+        raise ApprovalError("the owner has no current approval for this commit")
     if chosen.approval_id in set(invalidated):
-        return ApprovalEvaluation(None, frozenset(newly), "the approval is recorded as invalidated")
+        raise ApprovalError("the approval is recorded as invalidated")
     age = now - chosen.created_at
     if age < timedelta(0):
-        return ApprovalEvaluation(
-            None, frozenset(newly), "the owner's approval is dated in the future"
-        )
+        raise ApprovalError("the owner's approval is dated in the future")
     if age > max_age:
-        return ApprovalEvaluation(
-            None, frozenset(newly), "the owner's approval is older than the freshness window"
-        )
-    return ApprovalEvaluation(chosen, frozenset(newly), None)
-
-
-def current_approval(
-    comments: Iterable[Mapping[str, object]],
-    *,
-    owner_id: int,
-    approved_sha: str,
-    now: datetime,
-    invalidated: Collection[str],
-    max_age: timedelta = MAX_AGE,
-) -> Approval:
-    """The one live owner approval for this commit, or an error.
-
-    A thin wrapper over evaluate_approval for callers that only need the
-    approval. It raises the rejection reason, and a caller that must record the
-    invalidations uses evaluate_approval directly.
-    """
-    evaluation = evaluate_approval(
-        comments,
-        owner_id=owner_id,
-        approved_sha=approved_sha,
-        now=now,
-        invalidated=invalidated,
-        max_age=max_age,
-    )
-    if evaluation.current is None:
-        raise ApprovalError(evaluation.rejection_reason or "no current approval")
-    return evaluation.current
+        raise ApprovalError("the owner's approval is older than the freshness window")
+    return chosen

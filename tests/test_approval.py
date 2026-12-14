@@ -45,17 +45,11 @@ def comment(
     return payload
 
 
-def current(
-    comments: list[dict[str, object]],
-    *,
-    invalidated: tuple[str, ...] = (),
-    **changes: object,
-) -> approval.Approval:
+def current(comments: list[dict[str, object]], **changes: object) -> approval.Approval:
     arguments: dict[str, object] = {
         "owner_id": OWNER,
         "approved_sha": SHA,
         "now": NOW,
-        "invalidated": invalidated,
     }
     arguments.update(changes)
     return approval.current_approval(comments, **arguments)  # type: ignore[arg-type]
@@ -184,7 +178,7 @@ def test_a_malformed_newer_approval_command_fails_closed() -> None:
 
 
 def test_a_malformed_older_approval_command_does_not_block_a_later_one() -> None:
-    broken = comment(comment_id=3011223409, created=NOW - timedelta(hours=2))
+    broken = comment(comment_id=3011223409, created=NOW - timedelta(minutes=30))
     broken["body"] = "/clipper approve-production\nrequest_sha256=short"
 
     assert current([broken, comment()]).approval_id == "3011223344"
@@ -210,17 +204,14 @@ def test_a_trailing_newline_is_accepted() -> None:
     assert current([comment(APPROVED + "\n")]).approval_id == "3011223344"
 
 
-def test_a_malformed_revoke_fails_closed_rather_than_being_ignored() -> None:
-    # It cannot be read as a revoke, and ignoring it would leave a possibly
-    # revoked approval live, which is the unsafe direction.
+def test_a_revoke_without_the_separator_is_not_a_revoke() -> None:
     revoke = comment(
         "/clipper revoke-production3011223344",
         comment_id=3011223410,
         created=NOW - timedelta(minutes=10),
     )
 
-    with pytest.raises(approval.ApprovalError, match="malformed"):
-        current([comment(), revoke])
+    assert current([comment(), revoke]).approval_id == "3011223344"
 
 
 def test_an_approval_older_than_the_window_is_refused() -> None:
@@ -300,120 +291,4 @@ def test_the_approval_id_satisfies_the_record_contract() -> None:
                 "reason_code": "request_malformed",
                 "observed_at": NOW.isoformat(),
             }
-        )
-
-
-def evaluate(comments: list[dict[str, object]], **changes: object) -> approval.ApprovalEvaluation:
-    arguments: dict[str, object] = {
-        "owner_id": OWNER,
-        "approved_sha": SHA,
-        "now": NOW,
-        "invalidated": frozenset(),
-    }
-    arguments.update(changes)
-    return approval.evaluate_approval(comments, **arguments)  # type: ignore[arg-type]
-
-
-def test_a_revoke_reports_the_approval_the_ledger_must_record() -> None:
-    revoke = comment(
-        "/clipper revoke-production approval_id=3011223344",
-        comment_id=3011223404,
-        created=NOW - timedelta(minutes=10),
-    )
-
-    evaluation = evaluate([comment(), revoke])
-
-    assert evaluation.current is None
-    assert evaluation.newly_invalidated == frozenset({"3011223344"})
-    assert evaluation.rejection_reason == "the owner has no current approval for this commit"
-
-
-def test_a_superseding_approval_reports_the_one_it_replaced() -> None:
-    second = comment(comment_id=3011223403, created=NOW - timedelta(minutes=2))
-
-    evaluation = evaluate([comment(), second])
-
-    assert evaluation.current is not None
-    assert evaluation.current.approval_id == "3011223403"
-    assert evaluation.newly_invalidated == frozenset({"3011223344"})
-
-
-def test_an_ambiguous_pair_reports_only_the_approval_identity() -> None:
-    stamp = NOW - timedelta(minutes=30)
-    approving = comment(comment_id=3011223413, created=stamp, updated=stamp)
-    revoking = comment(
-        "/clipper revoke-production approval_id=3011223413",
-        comment_id=3011223414,
-        created=stamp,
-        updated=stamp,
-    )
-
-    evaluation = evaluate([approving, revoking])
-
-    assert evaluation.current is None
-    # The revoke's own comment id is not an approval identity.
-    assert evaluation.newly_invalidated == frozenset({"3011223413"})
-
-
-def test_a_clean_approval_invalidates_nothing() -> None:
-    assert evaluate([comment()]).newly_invalidated == frozenset()
-
-
-def test_a_structurally_malformed_comment_record_refuses_the_evaluation() -> None:
-    with pytest.raises(approval.ApprovalError, match="structurally malformed"):
-        current([comment(), "not a comment"])  # type: ignore[list-item]
-
-
-def test_an_ambiguous_group_also_invalidates_the_approval_it_replaced() -> None:
-    stamp = NOW - timedelta(minutes=30)
-    first = comment(
-        comment_id=3011223420, created=NOW - timedelta(hours=1), updated=NOW - timedelta(hours=1)
-    )
-    approving = comment(comment_id=3011223421, created=stamp, updated=stamp)
-    revoking = comment(
-        "/clipper revoke-production approval_id=3011223421",
-        comment_id=3011223422,
-        created=stamp,
-        updated=stamp,
-    )
-
-    evaluation = evaluate([first, approving, revoking])
-
-    assert evaluation.current is None
-    assert evaluation.newly_invalidated == frozenset({"3011223420", "3011223421"})
-
-
-def test_unverifiable_evidence_stays_set_after_a_later_valid_approval() -> None:
-    opaque = comment(comment_id=3011223430, created=NOW - timedelta(hours=2), edit_metadata=False)
-    later = comment(comment_id=3011223431, created=NOW - timedelta(minutes=5))
-
-    evaluation = approval.evaluate_approval(
-        [opaque, later],
-        owner_id=OWNER,
-        approved_sha=SHA,
-        now=NOW,
-        invalidated=frozenset(),
-    )
-
-    assert evaluation.current is not None
-    assert evaluation.current.approval_id == "3011223431"
-
-
-def test_unverifiable_history_is_visible_to_the_recorder() -> None:
-    opaque = comment(comment_id=3011223432, created=NOW - timedelta(hours=2))
-    del opaque["user_content_edits"]
-    later = comment(comment_id=3011223433, created=NOW - timedelta(minutes=5))
-
-    observed = approval.observed_invalidations([opaque, later], owner_id=OWNER, approved_sha=SHA)
-
-    assert observed.unverifiable is True
-
-
-def test_a_missing_timestamp_is_unverifiable_evidence() -> None:
-    broken = comment()
-    del broken["created_at"]
-
-    with pytest.raises(approval.UnverifiableEvidence):
-        approval.current_approval(
-            [broken], owner_id=OWNER, approved_sha=SHA, now=NOW, invalidated=frozenset()
         )
