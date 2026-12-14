@@ -65,8 +65,10 @@ jobs:
           COMMAND = re.compile(r"/clipper (?:approve-production|revoke-production)")
           COMMIT = re.compile(r"[0-9a-f]{40}")
           APPROVAL_ID = re.compile(r"[1-9][0-9]{0,19}")
-          GAP = re.compile(r"refs/clipper-invalidation-gaps/(bootstrap-)?([0-9]{1,12})(?:-([0-9]{1,12}))?")
-          MARKER = re.compile(r"refs/clipper-invalidation-markers/([0-9]{1,12})")
+          EPOCH = r"([1-9][0-9]{0,11})"
+          BOOTSTRAP = re.compile(rf"refs/clipper-invalidation-gaps/bootstrap-{EPOCH}")
+          GAP = re.compile(rf"refs/clipper-invalidation-gaps/{EPOCH}-{EPOCH}")
+          MARKER = re.compile(rf"refs/clipper-invalidation-markers/{EPOCH}")
 
 
           def request(path, method="GET", payload=None):
