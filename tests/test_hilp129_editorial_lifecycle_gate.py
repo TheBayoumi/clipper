@@ -358,3 +358,78 @@ def test_lifecycle_gate_accepts_a_forward_ordered_chain_that_terminates() -> Non
     )
 
     assert result["reconciled_invocation_ids"] == ["inv-a"]
+
+
+def test_lifecycle_gate_refuses_a_longer_reconciliation_cycle() -> None:
+    """FP-22: A -> B -> C -> A, not only the reciprocal pair."""
+    reconciliations = _chain(
+        ("inv-a", "producer-a", "producer-b"),
+        ("inv-b", "producer-b", "producer-c"),
+        ("inv-c", "producer-c", "producer-a"),
+    )
+    records = [
+        _start("inv-a", "producer-a"),
+        _start("inv-b", "producer-b"),
+        _start("inv-c", "producer-c"),
+        _application_result("inv-a"),
+        _application_result("inv-b"),
+        _application_result("inv-c"),
+        _terminal("inv-a", "producer-a"),
+        _terminal("inv-b", "producer-b"),
+        _terminal("inv-c", "producer-c"),
+        *reconciliations,
+    ]
+
+    with pytest.raises(RuntimeError, match="names itself"):
+        validate_editorial_call_closure(
+            summary=_summary(starts=3, terminals=3, reconciliations=reconciliations),
+            records=records,
+        )
+
+
+def test_lifecycle_gate_refuses_a_second_replacement_for_one_lifecycle() -> None:
+    """FP-22: a lifecycle cannot be replaced twice.
+
+    The refusal arrives from the pairwise identity check - a reconciliation whose
+    named producer lifecycle is not its own invocation's start - because producer
+    lifecycles are unique per start. The branch check behind it is defensive and
+    not independently reachable through this validator.
+    """
+    reconciliations = _chain(
+        ("inv-a", "producer-a", "producer-b"),
+        ("inv-b", "producer-a", "producer-c"),
+    )
+    records = [
+        _start("inv-a", "producer-a"),
+        _start("inv-b", "producer-b"),
+        _start("inv-c", "producer-c"),
+        _application_result("inv-a"),
+        _application_result("inv-b"),
+        _terminal("inv-a", "producer-a"),
+        _terminal("inv-b", "producer-b"),
+        _terminal("inv-c", "producer-c"),
+        *reconciliations,
+    ]
+
+    with pytest.raises(RuntimeError, match="lifecycle does not match its producer start"):
+        validate_editorial_call_closure(
+            summary=_summary(starts=3, terminals=3, reconciliations=reconciliations),
+            records=records,
+        )
+
+
+def test_lifecycle_gate_refuses_a_lifecycle_that_resolves_to_no_invocation() -> None:
+    """FP-22: endpoint identities must bind to validated invocations."""
+    reconciliations = _chain(("inv-a", "producer-a", "producer-ghost"))
+    records = [
+        _start("inv-a", "producer-a"),
+        _application_result("inv-a"),
+        _terminal("inv-a", "producer-a"),
+        *reconciliations,
+    ]
+
+    with pytest.raises(RuntimeError, match="no authoritative producer start"):
+        validate_editorial_call_closure(
+            summary=_summary(starts=1, terminals=1, reconciliations=reconciliations),
+            records=records,
+        )

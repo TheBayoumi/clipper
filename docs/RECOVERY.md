@@ -684,3 +684,26 @@ The mutations and what they kill:
 test_lifecycle_gate_accepts_a_forward_ordered_chain_that_terminates is the
 positive control, so the chain rules cannot pass by refusing every chain.
 
+### FP-22's cycle and branch confirmations
+
+The review asked which cycle lengths the tests exercise and whether a lifecycle
+can be replaced twice. All four are now covered:
+- self-reference is refused by the pairwise check (a reconciliation may not name
+  its own lifecycle as its replacement);
+- a reciprocal cycle A -> B -> A is refused by the graph walk;
+- a longer cycle A -> B -> C -> A is refused by the same walk
+  (test_lifecycle_gate_refuses_a_longer_reconciliation_cycle);
+- a second replacement for one lifecycle is refused, but by the pairwise identity
+  check rather than the branch check, because producer lifecycles are unique per
+  start: a reconciliation naming another invocation's lifecycle fails
+  "lifecycle does not match its producer start" first. The branch check behind it
+  is defensive and not independently reachable through this validator
+  (test_lifecycle_gate_refuses_a_second_replacement_for_one_lifecycle records
+  that).
+
+Endpoint identity binding is asserted by
+test_lifecycle_gate_refuses_a_lifecycle_that_resolves_to_no_invocation: a
+replacement lifecycle that names no observed start is refused, so the endpoint
+check cannot be satisfied by a lifecycle identifier that FP-54's start/terminal
+validation never saw.
+
