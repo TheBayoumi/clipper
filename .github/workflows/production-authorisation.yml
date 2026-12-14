@@ -46,6 +46,9 @@ jobs:
           class Refuse(Exception):
               """The pass cannot be trusted, so it records nothing and fails."""
 
+          class EditedApproval(Refuse):
+              """An approval that is positively established as edited."""
+
 
           API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
           REPO = os.environ["GITHUB_REPOSITORY"]
