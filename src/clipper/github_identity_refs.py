@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import json
 import re
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from clipper.identity_store import IdentityError
+
+
+_MAX_BODY_BYTES = 65_536
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -40,9 +44,19 @@ class GitHubRefs:
         )
         try:
             with self._opener.open(request, timeout=15) as response:
-                if response.status != (200 if data is None else 201):
+                raw = response.read(_MAX_BODY_BYTES + 1)
+                status = getattr(response, "status", None)
+                if status is None:
+                    getcode = getattr(response, "getcode", None)
+                    status = getcode() if callable(getcode) else None
+                if status != (200 if data is None else 201):
                     raise IdentityError("GitHub did not confirm the ref operation")
-                body = json.loads(response.read(65537))
+                if len(raw) > _MAX_BODY_BYTES:
+                    raise IdentityError("GitHub response is oversized")
+                declared = getattr(response, "length", None)
+                if isinstance(declared, int) and declared != len(raw):
+                    raise IdentityError("GitHub response ended early and is incomplete")
+                body = json.loads(raw)
         except IdentityError:
             raise
         except HTTPError as exc:
@@ -55,7 +69,7 @@ class GitHubRefs:
             if exc.code in {409, 422}:
                 raise IdentityError("GitHub refused the create; duplicate or invalid ref") from None
             raise IdentityError(f"GitHub ref request failed (HTTP {exc.code})") from None
-        except (URLError, TimeoutError, OSError, ValueError):
+        except (URLError, TimeoutError, OSError, ValueError, HTTPException):
             raise IdentityError("GitHub ref request could not be verified") from None
         if not isinstance(body, dict):
             raise IdentityError("GitHub returned malformed object metadata")

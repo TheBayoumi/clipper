@@ -126,3 +126,14 @@ how completeness was judged.
   reverted with `git checkout`. Recorded because the lesson is the one this
   recovery keeps teaching: spliced files are rebuilt from the transcript's edits
   in order, never patched by pattern.
+- `src/clipper/github_identity_refs.py`: replayed its 103 edits in order, then the
+  three bounded-response cases were reconstructed rather than replayed, because
+  the module had no oversize or truncated-body handling at all and the edits that
+  added it no-opped against this base. The behaviour was taken from the tests the
+  reviewer kept: an oversize body is refused as "oversized", a body shorter than
+  the length it declared is refused as "incomplete", and an IncompleteRead is
+  unverifiable. 61 tests pass. Marked reconstructed, not recovered.
+- mypy went 25 to 27 during the spy work. The two extra errors are in
+  `src/clipper/approval.py`, which is the spliced file still carrying duplicate
+  definitions; they are not new defects, they are the same file counted after the
+  spy's own errors cleared from the total.
