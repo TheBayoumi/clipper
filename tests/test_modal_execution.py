@@ -687,34 +687,27 @@ def test_acquire_remote_source_uses_modal_egress_and_validates_quality() -> None
 
 
 def test_acquire_remote_source_exhausts_invalid_and_failed_egress() -> None:
-    class FailedCall:
-        def __init__(self) -> None:
-            self.cancelled = False
+    """Every egress failing in a way it can prove exhausts the acquisition.
 
-        def hydrate(self) -> None:
-            return None
+    A returned result is a proven failure: the call finished and answered the
+    wrong thing, so the next egress may be tried. An exception that leaves the
+    call's termination unproven is a different case, and it stops the
+    acquisition instead - see the regression below.
+    """
 
-        def get(self, *, timeout: float) -> object:
-            assert timeout > 0
-            if self.cancelled:
-                raise InputCancellation("cancelled")
-            raise RuntimeError("blocked")
-
-        def cancel(self, *, terminate_containers: bool) -> None:
-            assert terminate_containers is False
-            self.cancelled = True
-
-    class AlwaysBad:
-        def with_options(self, **_kwargs: object) -> AlwaysBad:
+    class ProvenFailure:
+        def with_options(self, **_kwargs: object) -> ProvenFailure:
             return self
 
-        def spawn(self, _payload: dict[str, object]) -> FailedCall:
-            return FailedCall()
+        def spawn(self, _payload: dict[str, object]) -> Mock:
+            call = Mock()
+            call.get.return_value = {"video_id": "other", "channel_id": "UC1"}
+            return call
 
     candidate = VideoCandidate("v1", "Title", "UC1", "Channel", "https://youtu.be/v1")
     with pytest.raises(RuntimeError, match="source acquisition failed"):
         _acquire_remote_source(
-            AlwaysBad(),
+            ProvenFailure(),
             candidate,
             expected_git_sha="a" * 40,
             budget=_UsageLedger(),
@@ -735,6 +728,64 @@ def test_acquire_remote_source_exhausts_invalid_and_failed_egress() -> None:
             expected_git_sha="a" * 40,
             budget=_UsageLedger(),
         )
+
+
+def test_a_cancelled_call_that_is_not_proven_terminated_stops_the_acquisition() -> None:
+    """FP-33: requesting cancellation is not proving termination.
+
+    The reviewer's ruling: a bounded cancellation attempt is not, by itself,
+    proof that the remote call has ended, so no later egress may start and the
+    failure is escalated as unproven termination.
+    """
+
+    class UnprovenCall:
+        def __init__(self) -> None:
+            self.cancelled = False
+
+        def hydrate(self) -> None:
+            return None
+
+        def get(self, *, timeout: float) -> object:
+            assert timeout > 0
+            if self.cancelled:
+                raise InputCancellation("cancelled")
+            raise RuntimeError("blocked")
+
+        def cancel(self, *, terminate_containers: bool) -> None:
+            assert terminate_containers is False
+            self.cancelled = True
+
+    calls: list[UnprovenCall] = []
+
+    class AlwaysBad:
+        def __init__(self) -> None:
+            self.spawned = 0
+
+        def with_options(self, **_kwargs: object) -> AlwaysBad:
+            return self
+
+        def spawn(self, _payload: dict[str, object]) -> UnprovenCall:
+            self.spawned += 1
+            call = UnprovenCall()
+            calls.append(call)
+            return call
+
+    function = AlwaysBad()
+    attempts: list[dict[str, object]] = []
+    with pytest.raises(ProductionCallNotTerminated):
+        _acquire_remote_source(
+            function,
+            VideoCandidate("v1", "Title", "UC1", "Channel", "https://youtu.be/v1"),
+            expected_git_sha="a" * 40,
+            budget=_UsageLedger(),
+            attempt_evidence=attempts,
+            execution_id="e" * 32,
+        )
+
+    assert [item["status"] for item in attempts] == ["FAIL"]
+    assert attempts[0]["error_type"] == "RuntimeError"
+    assert calls[0].cancelled is True, "cancellation was requested before giving up"
+    assert function.spawned == 1, "no later egress may start on unproven termination"
 
 
 def test_acquire_remote_source_skips_invalid_response_and_uses_default_budget() -> None:
@@ -948,8 +999,10 @@ def test_source_acquisition_records_failed_clouds_before_region_success() -> Non
     failed_calls = []
     variants = []
     for label in ("gcp", "aws", "oci"):
+        # A cloud that answers the wrong source has failed provably, so the next
+        # egress may be tried; only an unproven termination would stop the pass.
         call = Mock()
-        call.get.side_effect = [RuntimeError(f"{label} blocked"), InputCancellation("cancelled")]
+        call.get.return_value = {"video_id": f"other-{label}", "channel_id": "UC1"}
         failed_calls.append(call)
         variants.append(SimpleNamespace(spawn=Mock(return_value=call)))
     success_call = Mock()
@@ -984,7 +1037,7 @@ def test_source_acquisition_records_failed_clouds_before_region_success() -> Non
         mock_call(region="eu", timeout=1800),
     ]
     for call in failed_calls:
-        call.cancel.assert_called_once_with(terminate_containers=False)
+        call.cancel.assert_not_called()
     payload = variants[-1].spawn.call_args.args[0]
     assert payload["execution_id"] == "e" * 32
 
