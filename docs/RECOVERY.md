@@ -209,16 +209,19 @@ text, run the test, and restore from a copy. Never restore with `git checkout`.
   test_a_pipeline_line_without_the_root_call_id_cannot_start_an_editorial_call
   pins the behaviour end to end without being able to say which of the two
   guards enforces it.
-- FP-42, proved: removing the in-flight ceiling check from `_UsageLedger.charge`
-  adds two failures.
+- FP-42, proved against the restored inventory: disabling the in-flight check in
+  `_UsageLedger.charge` fails
+  test_a_ceiling_passed_mid_execution_stops_the_call_through_the_barrier and
+  test_the_aggregate_covers_both_dimensions_and_both_accounting_sources by name.
 - FP-34, proved, and the proof had to move one level up. The aggregate function
   was already covered by unit tests, so deleting the runner's call to it failed
   nothing at all; the runner also called it twice, byte-identical, which hid the
   gap. The call is now single and a structural test asserts it runs before
   `_materialize_remote_run`; deleting it fails that test by name.
-- FP-46, proved: weakening the workflow's GPU guard adds three failures.
-- FP-11 and FP-50, partly proved: mutating `_usage` fails two parametrised cases;
-  the full per-record matrix has not been shown to catch every case.
+- FP-46, proved against the restored inventory: disabling the workflow's GPU
+  ceiling comparison fails test_production_workflow_enforces_current_model_and_budget_evidence
+  and test_the_workflow_validator_itself_enforces_the_ceiling by name. An earlier
+  note said three failures; the count is two, and the names are what matter.
 - The in-flight ceiling check in `charge` had been spliced twice, byte-identical;
   one copy was removed. That duplicate is why an earlier mutation of "the" check
   changed nothing: it mutated one copy while the other still enforced.
