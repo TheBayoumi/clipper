@@ -715,6 +715,7 @@ class ModalVisionProvider(ModalJSONProvider):
             "RemoteError",
         }
     )
+
     @staticmethod
     def _cancel_confirmation_seconds() -> float:
         timeout = float(os.getenv("CLIPPER_VISION_CANCEL_CONFIRM_SECONDS", "30"))

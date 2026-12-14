@@ -202,7 +202,9 @@ def test_a_read_must_be_confirmed_with_200(monkeypatch: pytest.MonkeyPatch) -> N
 def test_every_redirect_is_refused_by_the_handler(code: int) -> None:
     request = Request(f"{ROOT}refs")
 
-    assert _NoRedirect().redirect_request(request, None, code, "moved", {}, f"{ROOT}elsewhere") is None
+    assert (
+        _NoRedirect().redirect_request(request, None, code, "moved", {}, f"{ROOT}elsewhere") is None
+    )
 
 
 def test_the_adapter_installs_the_redirect_refusing_handler() -> None:

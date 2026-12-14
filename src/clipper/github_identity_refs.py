@@ -47,7 +47,9 @@ class GitHubRefs:
             if missing_ok and exc.code == 404:
                 return None
             if exc.code in {401, 403, 404} and data is not None:
-                raise IdentityError("GitHub write refused; check repository and contents: write") from None
+                raise IdentityError(
+                    "GitHub write refused; check repository and contents: write"
+                ) from None
             if exc.code in {409, 422}:
                 raise IdentityError("GitHub refused the create; duplicate or invalid ref") from None
             raise IdentityError(f"GitHub ref request failed (HTTP {exc.code})") from None
@@ -73,7 +75,13 @@ class GitHubRefs:
 
     def create_tag(self, head: str, message: str) -> str:
         body = self._request(
-            "tags", {"tag": "clipper-identity", "message": message, "object": self._sha(head), "type": "commit"}
+            "tags",
+            {
+                "tag": "clipper-identity",
+                "message": message,
+                "object": self._sha(head),
+                "type": "commit",
+            },
         )
         return self._sha((body or {}).get("sha"))
 

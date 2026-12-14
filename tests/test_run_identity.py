@@ -234,9 +234,7 @@ def test_deploy_evidence_refuses_a_push_run() -> None:
 
 
 def test_the_gate_accepts_the_two_runs_its_receipt_names() -> None:
-    evidence = run_identity.correlate_gate(
-        [run(11)], [run(21, workflow=SMOKE)], receipt()
-    )
+    evidence = run_identity.correlate_gate([run(11)], [run(21, workflow=SMOKE)], receipt())
     record = run_identity.gate_record(evidence)
 
     assert record["status"] == "PASS"
@@ -264,9 +262,7 @@ def test_the_gate_refuses_an_unrelated_run_alongside_the_authorised_one() -> Non
     ("status", "conclusion"),
     [("completed", "failure"), ("completed", None), ("in_progress", None)],
 )
-def test_the_gate_refuses_an_unsuccessful_participant(
-    status: str, conclusion: str | None
-) -> None:
+def test_the_gate_refuses_an_unsuccessful_participant(status: str, conclusion: str | None) -> None:
     with pytest.raises(run_identity.RunIdentityError, match="completed success"):
         run_identity.correlate_gate(
             [run(11, status=status, conclusion=conclusion)],

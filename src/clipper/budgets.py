@@ -24,7 +24,9 @@ class Ceilings:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "max_gpu_seconds", _limit(self.max_gpu_seconds, "max_gpu_seconds"))
-        object.__setattr__(self, "max_estimated_usd", _limit(self.max_estimated_usd, "max_estimated_usd"))
+        object.__setattr__(
+            self, "max_estimated_usd", _limit(self.max_estimated_usd, "max_estimated_usd")
+        )
 
     def exceeded_by(self, gpu_seconds: float, estimated_usd: float) -> tuple[str, ...]:
         """Return the names of the ceilings a usage figure breaks."""

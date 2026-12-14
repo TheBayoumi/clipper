@@ -73,5 +73,7 @@ def reconcile(identity: PreDispatchIdentity, candidates: Iterable[Mapping[str, o
     if len(matched) > 1:
         raise ReconciliationError(f"{len(matched)} runs match this dispatch identity")
     if not matched:
-        raise ReconciliationError("no run matches this dispatch identity; the dispatch is uncertain")
+        raise ReconciliationError(
+            "no run matches this dispatch identity; the dispatch is uncertain"
+        )
     return f"run {matched[0]}"

@@ -73,13 +73,11 @@ def test_no_job_imports_the_review_branch() -> None:
 def test_the_recorder_writes_no_marker_before_it_refuses() -> None:
     script = DOCUMENT["jobs"]["record-invalidations"]["steps"][0]["run"]
     refusal = script.index("except Refuse as failure:")
-    marker = script.index("create(f\"{MARKERS}")
+    marker = script.index('create(f"{MARKERS}')
     assert marker < refusal
 
 
-PIPELINE = (
-    Path(__file__).resolve().parents[1] / ".github" / "workflows" / "production-pipeline.yml"
-)
+PIPELINE = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "production-pipeline.yml"
 GUARDED_STEPS = (
     "Prepare budget-accounted source acquisition",
     "Run current-model pipeline with cancellable Modal spy",
@@ -90,11 +88,7 @@ GUARDED_STEPS = (
 def guarded_bodies() -> dict[str, str]:
     document = yaml.safe_load(PIPELINE.read_text())
     job = document["jobs"]["production-render-evidence"]
-    return {
-        step["name"]: step["run"]
-        for step in job["steps"]
-        if step.get("name") in GUARDED_STEPS
-    }
+    return {step["name"]: step["run"] for step in job["steps"] if step.get("name") in GUARDED_STEPS}
 
 
 def test_every_guarded_step_is_present() -> None:

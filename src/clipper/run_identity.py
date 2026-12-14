@@ -260,13 +260,17 @@ def correlate_gate(
     """FP-05: the gate accepts exactly the two runs its receipt names, both successful."""
     deploy = bind(
         deploy_runs,
-        RunKey(receipt.repository, receipt.deploy_workflow, receipt.event, receipt.ref, receipt.head),
+        RunKey(
+            receipt.repository, receipt.deploy_workflow, receipt.event, receipt.ref, receipt.head
+        ),
         receipt.deploy_run_id,
         created_after=created_after,
     )
     smoke = bind(
         smoke_runs,
-        RunKey(receipt.repository, receipt.smoke_workflow, receipt.event, receipt.ref, receipt.head),
+        RunKey(
+            receipt.repository, receipt.smoke_workflow, receipt.event, receipt.ref, receipt.head
+        ),
         receipt.smoke_run_id,
         created_after=created_after,
     )

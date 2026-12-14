@@ -85,7 +85,9 @@ def test_an_approval_of_another_commit_does_not_count() -> None:
 
 
 def test_a_later_comment_on_another_commit_does_not_touch_the_approval() -> None:
-    unrelated = comment("thanks", comment_id=3011223400, commit=OTHER, created=NOW - timedelta(minutes=5))
+    unrelated = comment(
+        "thanks", comment_id=3011223400, commit=OTHER, created=NOW - timedelta(minutes=5)
+    )
 
     assert current([comment(), unrelated]).approval_id == "3011223344"
 
@@ -172,7 +174,9 @@ def test_a_same_second_approval_and_revoke_are_ambiguous(order: str) -> None:
 
 
 def test_a_malformed_newer_approval_command_fails_closed() -> None:
-    broken = comment("request_sha256=" + DIGEST, comment_id=3011223408, created=NOW - timedelta(minutes=5))
+    broken = comment(
+        "request_sha256=" + DIGEST, comment_id=3011223408, created=NOW - timedelta(minutes=5)
+    )
     broken["body"] = "/clipper approve-production\nrequest_sha256=short"
 
     with pytest.raises(approval.ApprovalError, match="malformed"):
@@ -220,7 +224,9 @@ def test_a_malformed_revoke_fails_closed_rather_than_being_ignored() -> None:
 
 
 def test_an_approval_older_than_the_window_is_refused() -> None:
-    stale = comment(created=NOW - timedelta(hours=72, seconds=1), updated=NOW - timedelta(hours=72, seconds=1))
+    stale = comment(
+        created=NOW - timedelta(hours=72, seconds=1), updated=NOW - timedelta(hours=72, seconds=1)
+    )
 
     with pytest.raises(approval.ApprovalError, match="older than the freshness window"):
         current([stale])
@@ -421,7 +427,9 @@ def test_a_structurally_malformed_comment_record_refuses_the_evaluation() -> Non
 
 def test_an_ambiguous_group_also_invalidates_the_approval_it_replaced() -> None:
     stamp = NOW - timedelta(minutes=30)
-    first = comment(comment_id=3011223420, created=NOW - timedelta(hours=1), updated=NOW - timedelta(hours=1))
+    first = comment(
+        comment_id=3011223420, created=NOW - timedelta(hours=1), updated=NOW - timedelta(hours=1)
+    )
     approving = comment(comment_id=3011223421, created=stamp, updated=stamp)
     revoking = comment(
         "/clipper revoke-production approval_id=3011223421",
@@ -457,9 +465,7 @@ def test_unverifiable_history_is_visible_to_the_recorder() -> None:
     del opaque["user_content_edits"]
     later = comment(comment_id=3011223433, created=NOW - timedelta(minutes=5))
 
-    observed = approval.observed_invalidations(
-        [opaque, later], owner_id=OWNER, approved_sha=SHA
-    )
+    observed = approval.observed_invalidations([opaque, later], owner_id=OWNER, approved_sha=SHA)
 
     assert observed.unverifiable is True
 

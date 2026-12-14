@@ -130,8 +130,6 @@ def test_overflow_of_valid_rows_fails_closed() -> None:
         budgets.require_usage_within_ceilings(ceilings, records, require_evidence=True)
 
 
-
-
 @pytest.mark.parametrize(
     ("gpu", "money"),
     [

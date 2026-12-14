@@ -20,7 +20,9 @@ def _module():
 
 def test_spy_parses_prefixed_modal_structured_events(tmp_path: Path) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("clipper-open-editor",), tmp_path / "spy.ndjson", execution_id="exec-123")
+    spy = module.ModalExecutionSpy(
+        ("clipper-open-editor",), tmp_path / "spy.ndjson", execution_id="exec-123"
+    )
     payload = spy._parse_json(
         "2026-08-28T02:21:28Z fc-123 ta-456 "
         '{"event":"editorial_request_plan","task":"source_hazards:x","input_tokens":100}'
@@ -140,7 +142,9 @@ def test_spy_accepts_valid_multiway_repartition(tmp_path: Path) -> None:
 
 def test_spy_aborts_projection_expansion_and_nonshrinking_context(tmp_path: Path) -> None:
     module = _module()
-    projection = module.ModalExecutionSpy(("app",), tmp_path / "projection.ndjson", execution_id="exec-123")
+    projection = module.ModalExecutionSpy(
+        ("app",), tmp_path / "projection.ndjson", execution_id="exec-123"
+    )
     projection._record(
         "app",
         '{"execution_id":"exec-123","event":"editorial_evidence_projection","raw_event_count":10,'
@@ -149,7 +153,9 @@ def test_spy_aborts_projection_expansion_and_nonshrinking_context(tmp_path: Path
     )
     assert projection.abort_reason is not None
 
-    context = module.ModalExecutionSpy(("app",), tmp_path / "context.ndjson", execution_id="exec-123")
+    context = module.ModalExecutionSpy(
+        ("app",), tmp_path / "context.ndjson", execution_id="exec-123"
+    )
     context._record(
         "app",
         '{"execution_id":"exec-123","event":"editorial_context_repartition","previous_range":[0,100],"next_range":[0,100]}',
@@ -204,7 +210,9 @@ def test_spy_allows_same_plan_after_producer_terminal_progress(tmp_path: Path) -
 
 def test_spy_aborts_invalid_generation_plan(tmp_path: Path) -> None:
     module = _module()
-    context = module.ModalExecutionSpy(("app",), tmp_path / "context-plan.ndjson", execution_id="exec-123")
+    context = module.ModalExecutionSpy(
+        ("app",), tmp_path / "context-plan.ndjson", execution_id="exec-123"
+    )
     context._record(
         "app",
         '{"execution_id":"exec-123","event":"editorial_request_plan","task":"x","input_tokens":100,'
@@ -213,7 +221,9 @@ def test_spy_aborts_invalid_generation_plan(tmp_path: Path) -> None:
     )
     assert context.abort_reason is not None
 
-    output = module.ModalExecutionSpy(("app",), tmp_path / "output-plan.ndjson", execution_id="exec-123")
+    output = module.ModalExecutionSpy(
+        ("app",), tmp_path / "output-plan.ndjson", execution_id="exec-123"
+    )
     output._record(
         "app",
         '{"execution_id":"exec-123","event":"editorial_request_plan","task":"x","input_tokens":50,'
@@ -506,7 +516,9 @@ def test_spy_cannot_pass_terminal_drain_without_terminal_event(
         "sleep",
         lambda seconds: clock.__setitem__("now", clock["now"] + seconds),
     )
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "missing-terminal.ndjson", execution_id="exec-123")
+    spy = module.ModalExecutionSpy(
+        ("app",), tmp_path / "missing-terminal.ndjson", execution_id="exec-123"
+    )
 
     assert spy.wait_for_producer_barrier(timeout_seconds=0.5) is False
 

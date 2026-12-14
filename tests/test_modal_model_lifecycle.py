@@ -93,7 +93,9 @@ def test_modal_vision_provider_reuses_class_handle_and_surfaces_runtime(
     assert runtime["worker_lifecycle_id"] == "worker-a"
     assert modal.Cls.from_name.call_count == 1
     class_handle.assert_called_once_with(
-        deployment_identity=json.dumps(_AUTHENTICATED_IDENTITY, sort_keys=True, separators=(",", ":"))
+        deployment_identity=json.dumps(
+            _AUTHENTICATED_IDENTITY, sort_keys=True, separators=(",", ":")
+        )
     )
     assert inspect.spawn.call_count == 2
     first_call.get.assert_called_once_with(timeout=360.0)

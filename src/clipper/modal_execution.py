@@ -907,9 +907,7 @@ def _acquire_remote_source(
         if deployment_identity is not None:
             # FP-07/T8: the source the acquisition returned has to come from the
             # deployment this run verified, not merely from one that accepted it.
-            require_matching_identity(
-                result, deployment_identity, consumer="source acquisition"
-            )
+            require_matching_identity(result, deployment_identity, consumer="source acquisition")
         if str(result.get("quality_policy")) != "highest_available_no_transcode":
             record_failure(
                 label=label,

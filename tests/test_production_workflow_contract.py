@@ -181,9 +181,7 @@ def test_production_workflow_enforces_current_model_and_budget_evidence() -> Non
     assert "GPU budget exceeded" in workflow
     assert "estimated cost budget exceeded" in workflow
     assert "recorded {usage_name} usage is not finite and nonnegative" in workflow
-    assert (
-        "the committed request is absent, so its ceilings cannot be enforced" in workflow
-    )
+    assert "the committed request is absent, so its ceilings cannot be enforced" in workflow
 
 
 def test_production_workflow_requires_exact_head_modal_deployment_without_mutation() -> None:
@@ -474,7 +472,10 @@ def test_the_model_identity_reaches_every_provider_call() -> None:
     assert 'os.environ["CLIPPER_MODEL_DEPLOYMENT_IDENTITY"] = json.dumps(' in pipeline
 
     # Every provider call carries it.
-    assert 'request.setdefault("deployment_identity", self._authenticated_deployment_identity())' in modal_provider
+    assert (
+        'request.setdefault("deployment_identity", self._authenticated_deployment_identity())'
+        in modal_provider
+    )
     assert 'context["deployment_identity"] = model_identity' in speech_provider
 
 
@@ -485,7 +486,13 @@ def test_the_model_worker_refuses_a_call_for_another_deployment() -> None:
     assert "def require_carried_identity(payload: dict[str, Any]) -> None:" in models
     assert "the request carries no model deployment identity" in models
     assert "this model deployment is not the one the request was verified" in models
-    for entry in ("transcribe", "align", "diarize", "editorial_capacity_state_writer", "acquire_source"):
+    for entry in (
+        "transcribe",
+        "align",
+        "diarize",
+        "editorial_capacity_state_writer",
+        "acquire_source",
+    ):
         start = models.index(f"def {entry}(payload: dict[str, Any]) -> dict[str, Any]:")
         body = models[start : start + 900]
         assert "require_carried_identity(payload)" in body, entry
@@ -496,7 +503,9 @@ def test_a_missing_identity_field_fails_closed() -> None:
     models = Path("scripts/modal_open_models.py").read_text(encoding="utf-8")
 
     assert "class DeploymentIdentityError(RuntimeError):" in models
-    assert "the request carries no {field} for the model deployment it was verified against" in models
+    assert (
+        "the request carries no {field} for the model deployment it was verified against" in models
+    )
     assert "this model deployment does not know its own {field}" in models
     # the internal capacity-state writer carries the executing deployment's identity
     assert '"deployment_identity": _deployment_identity_record(),' in models
@@ -531,9 +540,7 @@ def _pipeline_identity_functions() -> dict[str, object]:
     module = ast.parse(source)
     names = {"_deployment_identity_record", "deployment_identity", "require_carried_identity"}
     functions = [
-        node
-        for node in module.body
-        if isinstance(node, ast.FunctionDef) and node.name in names
+        node for node in module.body if isinstance(node, ast.FunctionDef) and node.name in names
     ]
     assert {node.name for node in functions} == names
     for node in functions:
@@ -639,19 +646,64 @@ def test_the_workflow_validator_itself_enforces_the_ceiling(tmp_path: Path) -> N
 
         os.chdir(tmp_path)
         # at the ceiling: accepted
-        run([{"provider": "modal", "gpu_seconds": 100.0, "estimated_cost_usd": 5.0, "duration_seconds": 1.0}])
+        run(
+            [
+                {
+                    "provider": "modal",
+                    "gpu_seconds": 100.0,
+                    "estimated_cost_usd": 5.0,
+                    "duration_seconds": 1.0,
+                }
+            ]
+        )
         # over the GPU ceiling: refused
         with pytest.raises(RuntimeError, match="GPU budget exceeded"):
-            run([{"provider": "modal", "gpu_seconds": 100.5, "estimated_cost_usd": 1.0, "duration_seconds": 1.0}])
+            run(
+                [
+                    {
+                        "provider": "modal",
+                        "gpu_seconds": 100.5,
+                        "estimated_cost_usd": 1.0,
+                        "duration_seconds": 1.0,
+                    }
+                ]
+            )
         # over the cost ceiling: refused
         with pytest.raises(RuntimeError, match="estimated cost budget exceeded"):
-            run([{"provider": "modal", "gpu_seconds": 1.0, "estimated_cost_usd": 5.5, "duration_seconds": 1.0}])
+            run(
+                [
+                    {
+                        "provider": "modal",
+                        "gpu_seconds": 1.0,
+                        "estimated_cost_usd": 5.5,
+                        "duration_seconds": 1.0,
+                    }
+                ]
+            )
         # a record that is not finite: refused before aggregation
         with pytest.raises(RuntimeError, match="not a finite number"):
-            run([{"provider": "modal", "gpu_seconds": float("nan"), "estimated_cost_usd": 1.0, "duration_seconds": 1.0}])
+            run(
+                [
+                    {
+                        "provider": "modal",
+                        "gpu_seconds": float("nan"),
+                        "estimated_cost_usd": 1.0,
+                        "duration_seconds": 1.0,
+                    }
+                ]
+            )
         # a negative record: refused before aggregation
         with pytest.raises(RuntimeError, match="is negative"):
-            run([{"provider": "modal", "gpu_seconds": -1.0, "estimated_cost_usd": 1.0, "duration_seconds": 1.0}])
+            run(
+                [
+                    {
+                        "provider": "modal",
+                        "gpu_seconds": -1.0,
+                        "estimated_cost_usd": 1.0,
+                        "duration_seconds": 1.0,
+                    }
+                ]
+            )
         # a record that looks like usage but is missing a field: refused, not skipped
         with pytest.raises(RuntimeError, match="usage record is missing"):
             run(
@@ -665,10 +717,28 @@ def test_the_workflow_validator_itself_enforces_the_ceiling(tmp_path: Path) -> N
             )
         # a boolean standing in for a number: refused, because bool is an int subclass
         with pytest.raises(RuntimeError, match="not a finite number"):
-            run([{"provider": "modal", "gpu_seconds": True, "estimated_cost_usd": 1.0, "duration_seconds": 1.0}])
+            run(
+                [
+                    {
+                        "provider": "modal",
+                        "gpu_seconds": True,
+                        "estimated_cost_usd": 1.0,
+                        "duration_seconds": 1.0,
+                    }
+                ]
+            )
         # text standing in for a number: not collected, so no record and no passing total
         with pytest.raises(RuntimeError, match="fresh inference persisted no current-model usage"):
-            run([{"provider": "modal", "gpu_seconds": "1.0", "estimated_cost_usd": 1.0, "duration_seconds": 1.0}])
+            run(
+                [
+                    {
+                        "provider": "modal",
+                        "gpu_seconds": "1.0",
+                        "estimated_cost_usd": 1.0,
+                        "duration_seconds": 1.0,
+                    }
+                ]
+            )
     finally:
         import os
 

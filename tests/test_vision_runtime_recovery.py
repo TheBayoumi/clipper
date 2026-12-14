@@ -342,6 +342,7 @@ def test_modal_vision_deadline_fails_closed_on_confirmation_transport_error(
     assert call.get.call_count == 2
     call.cancel.assert_called_once_with()
 
+
 def _vision_provider() -> ModalVisionProvider:
     return ModalVisionProvider(app_name="app", identity=_identity(), function_name="vision")
 

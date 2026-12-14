@@ -79,9 +79,7 @@ class FakeGitHub:
                     # Honour the page the caller asked for, so a collection that
                     # needs a second page really is served in two.
                     query = self.path.split("?", 1)[1] if "?" in self.path else ""
-                    params = dict(
-                        part.split("=", 1) for part in query.split("&") if "=" in part
-                    )
+                    params = dict(part.split("=", 1) for part in query.split("&") if "=" in part)
                     page = int(params.get("page", "1"))
                     per_page = int(params.get("per_page", "100"))
                     start = (page - 1) * per_page
@@ -95,7 +93,9 @@ class FakeGitHub:
                 if "/git/ref/" in path and "/git/refs" not in path:
                     wanted = path.split("/git/ref/", 1)[1]
                     if wanted in fake.existing_refs or f"refs/{wanted}" in fake.existing_refs:
-                        self._send(200, {"ref": f"refs/{wanted}", "object": {"type": "commit", "sha": SHA}})
+                        self._send(
+                            200, {"ref": f"refs/{wanted}", "object": {"type": "commit", "sha": SHA}}
+                        )
                         return
                     self._send(404, {"message": "not found"})
                     return
@@ -105,7 +105,9 @@ class FakeGitHub:
                 if "/git/ref/" in path and "/git/refs" not in path:
                     wanted = path.split("/git/ref/", 1)[1]
                     if wanted in fake.existing_refs or f"refs/{wanted}" in fake.existing_refs:
-                        self._send(200, {"ref": f"refs/{wanted}", "object": {"type": "commit", "sha": SHA}})
+                        self._send(
+                            200, {"ref": f"refs/{wanted}", "object": {"type": "commit", "sha": SHA}}
+                        )
                         return
                     self._send(404, {"message": "not found"})
                     return
@@ -249,7 +251,9 @@ def test_a_clean_approval_records_no_invalidation(
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert [item["ref"] for item in fake.created] == [
-        ref for ref in [item["ref"] for item in fake.created] if ref.startswith("refs/clipper-invalidation-markers/")
+        ref
+        for ref in [item["ref"] for item in fake.created]
+        if ref.startswith("refs/clipper-invalidation-markers/")
     ]
 
 
@@ -288,8 +292,7 @@ def test_a_command_on_a_later_page_is_still_seen(
 ) -> None:
     """C4-F09: a full page means another page, and the collection is complete."""
     filler = [
-        comment(body="a note from the owner", comment_id=3011225000 + index)
-        for index in range(100)
+        comment(body="a note from the owner", comment_id=3011225000 + index) for index in range(100)
     ]
     # The approval is on the first page and its revoke on the second.
     fake = FakeGitHub([comment(), *filler, REVOKE], bootstrap_and_marker())
@@ -297,9 +300,7 @@ def test_a_command_on_a_later_page_is_still_seen(
     result = run_inline(serve(fake), tmp_path)
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "refs/clipper-invalidations/3011223344" in [
-        item["ref"] for item in fake.created
-    ]
+    assert "refs/clipper-invalidations/3011223344" in [item["ref"] for item in fake.created]
 
 
 def test_a_failed_listing_refuses_the_whole_pass(
@@ -376,7 +377,12 @@ def test_a_failed_gap_publication_never_refreshes_the_marker(
 
 
 def authorise_env(sha: str = SHA, digest: str = DIGEST) -> dict[str, str]:
-    return {"APPROVED_SHA": sha, "REQUEST_SHA256": digest, "GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "1"}
+    return {
+        "APPROVED_SHA": sha,
+        "REQUEST_SHA256": digest,
+        "GITHUB_RUN_ID": "42",
+        "GITHUB_RUN_ATTEMPT": "1",
+    }
 
 
 def bootstrap_and_marker() -> list[str]:
@@ -391,8 +397,12 @@ def test_the_authorise_job_is_in_the_same_workflow() -> None:
     assert "import clipper" not in inline_script("authorise")
 
 
-def test_authorisation_refuses_without_a_liveness_marker(serve: Callable[[FakeGitHub], str], tmp_path: Path) -> None:
-    fake = FakeGitHub([comment()], [f"refs/clipper-invalidation-gaps/bootstrap-{int(time.time()) - 86400}"])
+def test_authorisation_refuses_without_a_liveness_marker(
+    serve: Callable[[FakeGitHub], str], tmp_path: Path
+) -> None:
+    fake = FakeGitHub(
+        [comment()], [f"refs/clipper-invalidation-gaps/bootstrap-{int(time.time()) - 86400}"]
+    )
 
     result = run_inline(serve(fake), tmp_path, job="authorise", extra_env=authorise_env())
 
@@ -400,7 +410,9 @@ def test_authorisation_refuses_without_a_liveness_marker(serve: Callable[[FakeGi
     assert "never completed a pass" in result.stdout
 
 
-def test_authorisation_refuses_a_stale_marker(serve: Callable[[FakeGitHub], str], tmp_path: Path) -> None:
+def test_authorisation_refuses_a_stale_marker(
+    serve: Callable[[FakeGitHub], str], tmp_path: Path
+) -> None:
     fake = FakeGitHub(
         [comment()],
         [
@@ -415,7 +427,9 @@ def test_authorisation_refuses_a_stale_marker(serve: Callable[[FakeGitHub], str]
     assert "stale" in result.stdout
 
 
-def test_authorisation_refuses_without_a_bootstrap_record(serve: Callable[[FakeGitHub], str], tmp_path: Path) -> None:
+def test_authorisation_refuses_without_a_bootstrap_record(
+    serve: Callable[[FakeGitHub], str], tmp_path: Path
+) -> None:
     fake = FakeGitHub([comment()], [FRESH_MARKER])
 
     result = run_inline(serve(fake), tmp_path, job="authorise", extra_env=authorise_env())
@@ -424,7 +438,9 @@ def test_authorisation_refuses_without_a_bootstrap_record(serve: Callable[[FakeG
     assert "bootstrap" in result.stdout
 
 
-def test_authorisation_refuses_a_revoked_approval(serve: Callable[[FakeGitHub], str], tmp_path: Path) -> None:
+def test_authorisation_refuses_a_revoked_approval(
+    serve: Callable[[FakeGitHub], str], tmp_path: Path
+) -> None:
     fake = FakeGitHub([comment(), REVOKE], bootstrap_and_marker())
 
     result = run_inline(serve(fake), tmp_path, job="authorise", extra_env=authorise_env())
@@ -433,7 +449,9 @@ def test_authorisation_refuses_a_revoked_approval(serve: Callable[[FakeGitHub], 
     assert "no current approval" in result.stdout
 
 
-def test_authorisation_refuses_a_digest_that_does_not_match(serve: Callable[[FakeGitHub], str], tmp_path: Path) -> None:
+def test_authorisation_refuses_a_digest_that_does_not_match(
+    serve: Callable[[FakeGitHub], str], tmp_path: Path
+) -> None:
     fake = FakeGitHub([comment()], bootstrap_and_marker())
 
     result = run_inline(
@@ -444,8 +462,12 @@ def test_authorisation_refuses_a_digest_that_does_not_match(serve: Callable[[Fak
     assert "different request digest" in result.stdout
 
 
-def test_authorisation_refuses_an_approval_the_ledger_holds(serve: Callable[[FakeGitHub], str], tmp_path: Path) -> None:
-    fake = FakeGitHub([comment()], bootstrap_and_marker() + ["refs/clipper-invalidations/3011223344"])
+def test_authorisation_refuses_an_approval_the_ledger_holds(
+    serve: Callable[[FakeGitHub], str], tmp_path: Path
+) -> None:
+    fake = FakeGitHub(
+        [comment()], bootstrap_and_marker() + ["refs/clipper-invalidations/3011223344"]
+    )
 
     result = run_inline(serve(fake), tmp_path, job="authorise", extra_env=authorise_env())
 
@@ -453,7 +475,9 @@ def test_authorisation_refuses_an_approval_the_ledger_holds(serve: Callable[[Fak
     assert "invalidated" in result.stdout
 
 
-def test_authorisation_refuses_a_second_reservation(serve: Callable[[FakeGitHub], str], tmp_path: Path) -> None:
+def test_authorisation_refuses_a_second_reservation(
+    serve: Callable[[FakeGitHub], str], tmp_path: Path
+) -> None:
     fake = FakeGitHub(
         [comment()],
         bootstrap_and_marker() + ["refs/clipper-mints/production-request/3011223344"],
@@ -466,7 +490,9 @@ def test_authorisation_refuses_a_second_reservation(serve: Callable[[FakeGitHub]
     assert "reservation already exists" in result.stdout
 
 
-def test_authorisation_creates_the_reservation(serve: Callable[[FakeGitHub], str], tmp_path: Path) -> None:
+def test_authorisation_creates_the_reservation(
+    serve: Callable[[FakeGitHub], str], tmp_path: Path
+) -> None:
     fake = FakeGitHub([comment()], bootstrap_and_marker())
 
     result = run_inline(serve(fake), tmp_path, job="authorise", extra_env=authorise_env())
@@ -764,7 +790,9 @@ def test_dispatch_refuses_without_a_grant(
 def test_dispatch_refuses_a_spent_dispatch_tag(
     serve: Callable[[FakeGitHub], str], tmp_path: Path
 ) -> None:
-    fake = FakeGitHub([comment()], dispatch_ready_refs() + ["refs/tags/clipper-dispatch/3011223344"])
+    fake = FakeGitHub(
+        [comment()], dispatch_ready_refs() + ["refs/tags/clipper-dispatch/3011223344"]
+    )
     fake.existing_refs = {"refs/tags/clipper-dispatch/3011223344"}
 
     result = run_inline(serve(fake), tmp_path, job="dispatch-production", extra_env=dispatch_env())

@@ -82,9 +82,7 @@ def _call_as_the_provider_would() -> dict[str, object]:
             return_value={
                 "value": {"ok": True},
                 "model": _identity().to_dict(),
-                "deployment_identity": json.loads(
-                    os.environ["CLIPPER_MODEL_DEPLOYMENT_IDENTITY"]
-                ),
+                "deployment_identity": json.loads(os.environ["CLIPPER_MODEL_DEPLOYMENT_IDENTITY"]),
                 "usage": {},
                 "runtime": {"worker_lifecycle_id": "w", "model_load_count": 1},
             }
@@ -246,9 +244,7 @@ def test_a_provider_keeps_the_identity_it_was_built_for(
             return_value={
                 "value": {"ok": True},
                 "model": _identity().to_dict(),
-                "deployment_identity": json.loads(
-                    os.environ["CLIPPER_MODEL_DEPLOYMENT_IDENTITY"]
-                ),
+                "deployment_identity": json.loads(os.environ["CLIPPER_MODEL_DEPLOYMENT_IDENTITY"]),
                 "usage": {},
                 "runtime": {"worker_lifecycle_id": "w", "model_load_count": 1},
             }

@@ -45,7 +45,9 @@ def test_an_answer_from_another_deployment_is_refused(field: str, value: str, re
         require_matching_identity({"deployment_identity": foreign}, GOOD)
 
 
-@pytest.mark.parametrize("field", ["app", "deployed_git_sha", "deployment_run_id", "deployment_attempt"])
+@pytest.mark.parametrize(
+    "field", ["app", "deployed_git_sha", "deployment_run_id", "deployment_attempt"]
+)
 def test_an_answer_missing_a_field_is_refused(field: str) -> None:
     partial = {k: v for k, v in GOOD.items() if k != field}
     with pytest.raises(ResponseIdentityError, match=f"carries no {field}"):
@@ -71,7 +73,9 @@ def test_the_editorial_provider_refuses_a_substituted_answer(
     from clipper.providers.base import ModelIdentity
     from clipper.providers.modal import ModalEditorialProvider
 
-    identity = ModelIdentity("editor", "requested", "none", "modal-transformers", "prompt", "schema")
+    identity = ModelIdentity(
+        "editor", "requested", "none", "modal-transformers", "prompt", "schema"
+    )
     monkeypatch.setenv("CLIPPER_MODEL_DEPLOYMENT_IDENTITY", json.dumps(GOOD, sort_keys=True))
     response = {
         "value": {"ok": True},
@@ -94,7 +98,6 @@ def test_the_editorial_provider_refuses_a_substituted_answer(
         pytest.raises(ResponseIdentityError, match="deployment_attempt"),
     ):
         provider.complete_json(task="task", payload={})
-
 
 
 def _vision_identity_response(identity: dict[str, str]) -> dict[str, object]:
@@ -149,9 +152,7 @@ def test_vision_inference_authenticates_the_returned_identity(
             with pytest.raises(ResponseIdentityError):
                 provider.inspect(task="source_policy_visual_scout", frames=[frame], context={})
         else:
-            result = provider.inspect(
-                task="source_policy_visual_scout", frames=[frame], context={}
-            )
+            result = provider.inspect(task="source_policy_visual_scout", frames=[frame], context={})
             assert result.value == {"observations": []}
 
 
@@ -243,7 +244,9 @@ def test_the_production_root_refuses_a_substituted_cycle_result(
         )
     # nothing was published: the refusal happens before the run is materialized
     materialize.assert_not_called()
-    published = list((tmp_path / "artifacts").rglob("*")) if (tmp_path / "artifacts").exists() else []
+    published = (
+        list((tmp_path / "artifacts").rglob("*")) if (tmp_path / "artifacts").exists() else []
+    )
     assert published == []
 
 

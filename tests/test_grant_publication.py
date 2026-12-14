@@ -81,7 +81,9 @@ def test_a_second_production_attempt_is_refused() -> None:
 
 def test_a_naive_issue_time_is_refused() -> None:
     with pytest.raises(GrantError, match="timezone"):
-        grant_payload(CONTROLS, record(), expected_run_id=9001, issued_at=datetime(2026, 12, 14, 11))
+        grant_payload(
+            CONTROLS, record(), expected_run_id=9001, issued_at=datetime(2026, 12, 14, 11)
+        )
 
 
 def test_a_grant_inside_its_life_is_live() -> None:

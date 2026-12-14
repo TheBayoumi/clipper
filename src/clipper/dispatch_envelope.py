@@ -139,7 +139,9 @@ def validate_request(raw: str) -> dict[str, Any]:
     _number(payload, "max_estimated_usd")
     _text(payload, "request_nonce")
     resume = payload["resume_from_run_id"]
-    if resume is not None and (isinstance(resume, bool) or not isinstance(resume, int) or resume < 0):
+    if resume is not None and (
+        isinstance(resume, bool) or not isinstance(resume, int) or resume < 0
+    ):
         raise EnvelopeError("resume_from_run_id must be null or a non-negative integer")
     for name in ("enabled", "confirm_production", "fresh_inference", "editorial_acceptance_only"):
         if not isinstance(payload[name], bool):
