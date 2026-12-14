@@ -10,3 +10,4 @@ htmlcov/
 .env
 artifacts/
 work/
+node_modules/

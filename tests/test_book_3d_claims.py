@@ -28,26 +28,45 @@ def _claims(evidence: dict, decode: dict) -> dict:
 
 
 def test_a_static_clip_does_not_claim_skeletal_motion() -> None:
-    claims = _claims({"skinning": True, "actualSkeletalMotion": False}, {"status": 0})
+    claims = _claims({"skinning": True, "vertexDisplacement": 0.0}, {"status": 0})
     assert claims["realBodyAnimation"] is False
     assert claims["status"] != "REAL_SKELETAL_MOTION_REVIEW_ONLY"
 
 
 def test_a_failed_decode_does_not_claim_a_full_decode() -> None:
-    claims = _claims({"skinning": True, "actualSkeletalMotion": True}, {"status": 1})
+    claims = _claims({"skinning": True, "vertexDisplacement": 0.5}, {"status": 1})
     assert claims["fullDecode"] is False
     assert claims["status"] != "REAL_SKELETAL_MOTION_REVIEW_ONLY"
 
 
 def test_an_unskinned_actor_does_not_claim_motion() -> None:
-    claims = _claims({"skinning": False, "actualSkeletalMotion": True}, {"status": 0})
+    claims = _claims({"skinning": False, "vertexDisplacement": 0.5}, {"status": 0})
     assert claims["realBodyAnimation"] is False
 
 
 def test_a_measured_render_claims_what_it_measured() -> None:
-    claims = _claims({"skinning": True, "actualSkeletalMotion": True}, {"status": 0})
+    claims = _claims({"skinning": True, "vertexDisplacement": 0.5}, {"status": 0})
     assert claims == {
         "fullDecode": True,
         "realBodyAnimation": True,
         "status": "REAL_SKELETAL_MOTION_REVIEW_ONLY",
     }
+
+
+def test_the_measured_deformation_path_agrees_with_the_claim() -> None:
+    """FP-51: the measurement itself, exercised through real three.js skinning."""
+    if NODE is None:
+        pytest.skip("node is not installed, so the skinning harness cannot run here")
+    check = ROOT / "scripts/book_3d_measure_check.mjs"
+    done = subprocess.run([NODE, str(check)], capture_output=True, text=True, timeout=120, cwd=ROOT)
+    assert done.returncode == 0, done.stderr[-800:]
+    measured = json.loads(done.stdout)
+    assert measured["genuine"] > 1e-4
+    assert measured["static"] == 0
+    assert measured["unweighted"] == 0
+    assert _claims({"skinning": True, "vertexDisplacement": measured["genuine"]}, {"status": 0})[
+        "realBodyAnimation"
+    ]
+    assert not _claims(
+        {"skinning": True, "vertexDisplacement": measured["unweighted"]}, {"status": 0}
+    )["realBodyAnimation"]
