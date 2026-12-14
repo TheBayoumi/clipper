@@ -84,6 +84,17 @@ def _author_id(comment: Mapping[str, object]) -> int:
     return value
 
 
+def _author_id_if_known(comment: Mapping[str, object]) -> int | None:
+    """The author's account id, or None when it cannot be established."""
+    user = comment.get("user")
+    if not isinstance(user, Mapping):
+        return None
+    value = user.get("id")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return value
+
+
 def _body(comment: Mapping[str, object]) -> str:
     value = comment.get("body")
     if not isinstance(value, str):
@@ -178,7 +189,14 @@ def _scoped(
             raise ApprovalError("a comment carries no usable commit identity")
         if commit == approved_sha:
             on_commit.append(comment)
-    owned = [comment for comment in on_commit if _author_id(comment) == owner_id]
+    # A comment whose author cannot be established is not the owner's, and it is
+    # ignored rather than treated as a refusal: a stranger's malformed record must
+    # not be able to block the owner's later approval.
+    owned = [
+        comment
+        for comment in on_commit
+        if _author_id_if_known(comment) == owner_id
+    ]
     owned.sort(key=lambda comment: _time(comment, "created_at"))
     return owned
 
@@ -267,6 +285,9 @@ def evaluate_approval(
                 newly.add(chosen.approval_id)
                 chosen = None
                 blocked = False
+            continue
+        if _COMMAND.search(body) is None:
+            # A plain comment is not a command, so it cannot block a later one.
             continue
         if chosen is not None:
             newly.add(chosen.approval_id)

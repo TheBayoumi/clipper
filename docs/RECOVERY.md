@@ -145,3 +145,10 @@ had been spliced out, so the cancellation barrier died with NameError and the
 failure read as a logic fault in the ceiling check. When a traceback names a
 module or symbol that "should" be imported, check the import block before reading
 the logic.
+- `src/clipper/approval.py`, behaviour: two refusals were too eager and were
+  corrected against the reviewed invariants the test names carry. A comment whose
+  author cannot be established is ignored rather than refusing the whole
+  evaluation, and a body that is not a command cannot block a later one. Both were
+  blocking strangers' records from stopping the owner's approval, which is the
+  hazard the tests are named for. 9 failures to 8; the rest are in the test file's
+  own expectations and will be settled by rebuilding it from its edit stream.
