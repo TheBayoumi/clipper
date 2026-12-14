@@ -17,12 +17,19 @@ in it.
 | 4.3 | FP-27 | Closed and accepted |
 | 4.4 | FP-30 | Closed and accepted: the barrier reconciles against a sealed producer inventory carried by the root result |
 | 4.5 | FP-26 | Closed and accepted: local inputs build the manifest, remote evidence is allowlisted, the response digest is computed here |
-| 5.1 | FP-54 | Closed: closure is terminality by identity; reconciliation validates the relationship and never closes the original |
-| 5.2 | FP-22 | Built: the chain must be acyclic, unbranched and end at a terminated lifecycle; awaiting the review's confirmation of the cycle lengths |
-| 5.3 | FP-36 | Closed: the generation deadline rejects every late return, on both the return and exception paths |
+| 5.1 | FP-54 | Closed and accepted |
+| 5.2 | FP-22 | Closed and accepted: acyclic, unbranched, endpoint bound to a validated invocation |
+| 5.3 | FP-36 | Closed and accepted: the deadline rejects every late return, on both paths |
 | 6 | FP-16, FP-25, FP-18, FP-37, FP-21, FP-44, FP-19, FP-51, FP-38, FP-39, FP-40+41, FP-20 (artifact and media binding) | Not started, 12 items |
 | 7 | FP-14 -> FP-13 -> FP-12 -> FP-09 (review gate and push path) | Not started, 4 items |
 | Closeout | Whole-stage review, push, CI green, backup | Not started |
+
+**Stage 5 CLEAR at 5d99e82c: 0 P1, 0 P2, all three items closed and accepted.**
+FP-54 (closure is terminality by identity; reconciliation validates the
+relationship and never closes the original), FP-22 (the replacement chain is
+acyclic, unbranched, and its endpoint is bound to a validated invocation) and
+FP-36 (the generation deadline rejects every late return, on both the return and
+exception paths).
 
 **Stage 4 CLEAR at 685d090e: 0 P1, 0 P2, all five items closed and accepted.**
 FP-28, FP-43, FP-27, FP-30 and FP-26 are closed against their own contracts, not
