@@ -45,7 +45,13 @@ def scopes(tree: ast.Module) -> list[tuple[str, list[ast.stmt]]]:
 
 
 def main(paths: list[str]) -> int:
-    files = [p for root in paths for p in sorted((ROOT / root).rglob("*.py"))]
+    files: list[Path] = []
+    for root in paths:
+        target = ROOT / root
+        if target.is_file():
+            files.append(target)
+        else:
+            files.extend(sorted(target.rglob("*.py")))
     offenders = 0
     for path in files:
         try:

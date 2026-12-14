@@ -10,6 +10,7 @@ import json
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -26,10 +27,15 @@ OWNER = 107598562
 APPROVED = f"/clipper approve-production\nrequest_sha256={DIGEST}"
 
 
-def inline_script() -> str:
+def inline_script(job: str = "record-invalidations") -> str:
     document = yaml.safe_load(WORKFLOW.read_text())
-    run = document["jobs"]["record-invalidations"]["steps"][0]["run"]
+    run = document["jobs"][job]["steps"][0]["run"]
     return run.split("python3 - <<'PY'", 1)[1].split("\nPY", 1)[0]
+
+
+def authorise_env() -> dict[str, str]:
+    """The extra inputs the authorisation job needs beyond the recorder's."""
+    return {"APPROVED_SHA": SHA, "REQUEST_SHA256": DIGEST}
 
 
 class FakeGitHub:
@@ -109,22 +115,30 @@ def serve_fixture() -> Iterator[Callable[[FakeGitHub], str]]:
         server.shutdown()
 
 
-def run_inline(url: str) -> subprocess.CompletedProcess[str]:
-    script = Path("/tmp/inline-recorder-under-test.py")
-    script.write_text(inline_script())
+def run_inline(
+    url: str,
+    tmp_path: Path | None = None,
+    *,
+    job: str = "record-invalidations",
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    script = Path(tmp_path or "/tmp") / f"inline-{job}-under-test.py"
+    script.write_text(inline_script(job))
+    env = {
+        "GITHUB_API_URL": url,
+        "GITHUB_REPOSITORY": "test-owner/test-repo",
+        "GH_TOKEN": "synthetic",
+        "APPROVAL_OWNER_ID": str(OWNER),
+        "LIVENESS_MINUTES": "60",
+        "PATH": "/usr/bin:/bin",
+    }
+    env.update(extra_env or {})
     return subprocess.run(
         [sys.executable, str(script)],
         capture_output=True,
         text=True,
         timeout=120,
-        env={
-            "GITHUB_API_URL": url,
-            "GITHUB_REPOSITORY": "test-owner/test-repo",
-            "GH_TOKEN": "synthetic",
-            "APPROVAL_OWNER_ID": str(OWNER),
-            "LIVENESS_MINUTES": "60",
-            "PATH": "/usr/bin:/bin",
-        },
+        env=env,
         check=False,
     )
 
@@ -155,7 +169,7 @@ REVOKE = comment(
     comment_id=3011223401,
     created="2026-12-14T11:10:00Z",
 )
-FRESH_MARKER = "refs/clipper-invalidation-markers/1765000000"
+FRESH_MARKER = f"refs/clipper-invalidation-markers/{int(time.time())}"
 
 
 def test_the_script_is_embedded_in_the_workflow() -> None:
@@ -257,45 +271,3 @@ def test_a_failed_gap_publication_never_refreshes_the_marker(
     assert [item["ref"] for item in fake.created] == []
 
 
-def test_a_failed_gap_publication_never_refreshes_the_marker(
-    serve: Callable[[FakeGitHub], str], tmp_path: Path
-) -> None:
-    fake = FakeGitHub([comment()], ["refs/clipper-invalidation-markers/1000000000"])
-    fake.fail_post = {"refs/clipper-invalidation-gaps/"}
-
-    result = run_inline(serve(fake), tmp_path)
-
-    assert result.returncode == 1
-    assert [item["ref"] for item in fake.created] == []
-
-
-def test_authorisation_refuses_an_unresolved_coverage_gap(
-    serve: Callable[[FakeGitHub], str], tmp_path: Path
-) -> None:
-    future = int(time.time()) + 3600
-    began = int(time.time()) - 7200
-    fake = FakeGitHub(
-        [comment()],
-        [f"refs/clipper-invalidation-gaps/{began}-{future}", FRESH_MARKER],
-    )
-
-    result = run_inline(serve(fake), tmp_path, job="authorise", extra_env=authorise_env())
-
-    assert result.returncode == 1
-    assert "unresolved" in result.stdout
-
-
-def test_authorisation_refuses_an_unresolved_coverage_gap(
-    serve: Callable[[FakeGitHub], str], tmp_path: Path
-) -> None:
-    future = int(time.time()) + 3600
-    began = int(time.time()) - 7200
-    fake = FakeGitHub(
-        [comment()],
-        [f"refs/clipper-invalidation-gaps/{began}-{future}", FRESH_MARKER],
-    )
-
-    result = run_inline(serve(fake), tmp_path, job="authorise", extra_env=authorise_env())
-
-    assert result.returncode == 1
-    assert "unresolved" in result.stdout
