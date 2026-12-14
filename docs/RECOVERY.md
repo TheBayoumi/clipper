@@ -170,7 +170,20 @@ text, run the test, and restore from a copy. Never restore with `git checkout`.
 ## Invariant evidence at 5e273d72
 
 - FP-33, proved: reverting the vision provider's classification to "return True"
-  fails two tests by name.
+  fails two tests by name. The reviewer reaffirmed the same boundary on
+  2026-12-14: a bounded cancellation attempt is not proof that the remote call
+  ended, so an unproven termination stops the acquisition and starts no later
+  egress. The negative regression for it is in test_modal_execution.py.
+- FP-11, proved thinly: moving `read_ceilings` after `consume` in
+  production_request.py fails test_an_unenforceable_ceiling_does_not_spend_the_nonce
+  by name. Proved only after the module was restored - until then the artefact
+  stating the invariant and its test were both absent, and nothing failed.
+- FP-50, proved on one half: removing the "production run has no usage
+  accounting" refusal in budgets.py fails
+  test_usage_evidence_cannot_silently_disappear_when_required by name. The
+  aggregate-range half is NOT proved: removing that check fails a test with an
+  UnboundLocalError from the mutation itself, which is an artefact, not the
+  invariant.
 - FP-28, proved: reverting the spy's first attribution branch to "return True"
   fails three tests by name.
 - FP-42, proved: removing the in-flight ceiling check from `_UsageLedger.charge`
