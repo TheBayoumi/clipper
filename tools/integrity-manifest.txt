@@ -196,6 +196,7 @@ tests/test_approval.py
 tests/test_approval_ledger.py
 tests/test_autonomous_quality_planner.py
 tests/test_benchmark.py
+tests/test_book_3d_claims.py
 tests/test_book_ai_director.py
 tests/test_book_assembly_trust_boundary.py
 tests/test_book_audio_timeline.py
@@ -390,6 +391,7 @@ tests/test_modality_profile.py
 tests/test_models.py
 tests/test_multimodal_timeline.py
 tests/test_niche_video_script.py
+tests/test_ocr_opener_benchmark.py
 tests/test_phase_b_contract_edges.py
 tests/test_phase_k_cross_content_validation.py
 tests/test_pipeline.py
