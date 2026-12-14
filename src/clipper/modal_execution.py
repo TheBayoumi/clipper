@@ -770,10 +770,6 @@ def _acquire_remote_source(
         # FP-03, FP-53: the identity the deployment was verified as travels with
         # the request, so the callee can refuse to answer as a different one.
         payload["deployment_identity"] = deployment_identity
-    if deployment_identity is not None:
-        # FP-03, FP-53: the identity the deployment was verified as travels with
-        # the request, so the callee can refuse to answer as a different one.
-        payload["deployment_identity"] = deployment_identity
     variants = (
         ("cloud:gcp", "cloud", "gcp"),
         ("cloud:aws", "cloud", "aws"),
@@ -863,10 +859,6 @@ def _acquire_remote_source(
             # FP-34: a budget refusal is not a failed egress. Trying the next variant
             # would spend again against a budget that is already exhausted.
             raise
-        except UsageCeilingExceeded:
-            # FP-34: a budget refusal is not a failed egress. Trying the next variant
-            # would spend again against a budget that is already exhausted.
-            raise
         except ProductionCallSubmissionFailed as exc:
             record_failure(
                 label=label,
@@ -917,10 +909,6 @@ def _acquire_remote_source(
                 before_cost=before_cost,
             )
             continue
-        if deployment_identity is not None:
-            # FP-07/T8: the source the acquisition returned has to come from the
-            # deployment this run verified, not merely from one that accepted it.
-            require_matching_identity(result, deployment_identity, consumer="source acquisition")
         if deployment_identity is not None:
             # FP-07/T8: the source the acquisition returned has to come from the
             # deployment this run verified, not merely from one that accepted it.
