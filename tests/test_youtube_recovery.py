@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -264,3 +265,97 @@ def test_403_retry_candidates_remain_exact_resolution() -> None:
         "313",
         "401",
     ]
+
+
+def _media_payload(**overrides) -> dict:
+    payload = {
+        "id": "v1",
+        "channel_id": "UC1",
+        "webpage_url": "https://www.youtube.com/watch?v=v1",
+        "duration": 30,
+        "formats": [
+            {
+                "format_id": "401",
+                "height": 2160,
+                "width": 3840,
+                "fps": 24,
+                "vcodec": "av01",
+                "acodec": "none",
+                "ext": "mp4",
+                "tbr": 4500,
+            }
+        ],
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_media_labelled_with_metadata_from_a_later_extraction_is_rejected(
+    tmp_path: Path,
+) -> None:
+    """FP-44: the label comes from the download, not from a separate extraction."""
+    client = YouTubeClient(None)
+    video = VideoCandidate("v1", "T", "UC1", "C", "https://www.youtube.com/watch?v=v1")
+    media = tmp_path / "v1.mkv"
+
+    def fake_run(command, **_kwargs):
+        if "--dump-single-json" in command:
+            return Mock(stdout=json.dumps(_media_payload()))
+        media.write_bytes(b"video")
+        media.with_suffix(".info.json").write_text(
+            json.dumps(_media_payload(id="other-video")), encoding="utf-8"
+        )
+        return Mock(stdout="")
+
+    with (
+        patch("clipper.youtube._run", side_effect=fake_run),
+        pytest.raises(YouTubeError),
+    ):
+        client.download_media(video, tmp_path)
+    assert not media.with_suffix(".source.json").is_file()
+
+
+def test_the_403_recovery_path_labels_from_its_own_download(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("CLIPPER_YTDLP_RETRY_CLIENTS", "android_vr")
+    client = YouTubeClient(None)
+    video = VideoCandidate("v1", "T", "UC1", "C", "https://www.youtube.com/watch?v=v1")
+    media = tmp_path / "v1.mkv"
+
+    def fake_run(command, **_kwargs):
+        if "--dump-single-json" in command:
+            return Mock(stdout=json.dumps(_media_payload()))
+        if not any(item.startswith("youtube:player_client=") for item in command):
+            raise YouTubeError("ERROR: unable to download video data: HTTP Error 403: Forbidden")
+        media.write_bytes(b"video")
+        media.with_suffix(".info.json").write_text(
+            json.dumps(_media_payload(channel_id="UC2")), encoding="utf-8"
+        )
+        return Mock(stdout="")
+
+    with (
+        patch("clipper.youtube._run", side_effect=fake_run),
+        pytest.raises(YouTubeError),
+    ):
+        client.download_media(video, tmp_path)
+    assert not media.with_suffix(".source.json").is_file()
+
+
+def test_the_recorded_identity_is_the_media_it_stores(tmp_path: Path) -> None:
+    client = YouTubeClient(None)
+    video = VideoCandidate("v1", "T", "UC1", "C", "https://www.youtube.com/watch?v=v1")
+    media = tmp_path / "v1.mkv"
+    payload = _media_payload()
+
+    def fake_run(command, **_kwargs):
+        if "--dump-single-json" in command:
+            return Mock(stdout=json.dumps(payload))
+        media.write_bytes(b"video")
+        media.with_suffix(".info.json").write_text(json.dumps(payload), encoding="utf-8")
+        return Mock(stdout="")
+
+    with patch("clipper.youtube._run", side_effect=fake_run):
+        assert client.download_media(video, tmp_path) == media
+
+    evidence = json.loads(media.with_suffix(".source.json").read_text())
+    assert evidence["sha256"] == hashlib.sha256(media.read_bytes()).hexdigest()
+    assert evidence["canonical_identity"]["video_id"] == "v1"

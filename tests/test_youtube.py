@@ -99,6 +99,8 @@ def test_ytdlp_discovery_and_downloads_preserve_highest_source_quality(tmp_path:
         if "--dump-single-json" in command:
             return Mock(stdout=json.dumps(format_payload))
         media.write_bytes(b"video")
+        # FP-44: yt-dlp writes the info it downloaded with alongside the media.
+        media.with_suffix(".info.json").write_text(json.dumps(format_payload), encoding="utf-8")
         return Mock(stdout="")
 
     with patch("clipper.youtube._run", side_effect=fake_media):
@@ -204,6 +206,7 @@ def test_ytdlp_403_refreshes_and_uses_same_quality_alternate(tmp_path: Path) -> 
         if selector.startswith("313+"):
             raise YouTubeError("ERROR: unable to download video data: HTTP Error 403: Forbidden")
         media.write_bytes(b"video")
+        media.with_suffix(".info.json").write_text(json.dumps(payload), encoding="utf-8")
         return Mock(stdout="")
 
     with patch("clipper.youtube._run", side_effect=fake_run):

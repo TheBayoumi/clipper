@@ -486,10 +486,24 @@ class YouTubeClient:
             "mkv",
             "--remux-video",
             "mkv",
+            "--write-info-json",
             "-o",
             str(output),
             video.url,
         ]
+
+    def _downloaded_identity(self, video: VideoCandidate, output: Path) -> dict[str, Any]:
+        """The identity yt-dlp recorded for the file it just wrote (FP-44)."""
+        info_path = output.with_suffix(".info.json")
+        if not info_path.is_file():
+            raise YouTubeError("download produced no identity evidence")
+        try:
+            info = json.loads(info_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise YouTubeError("download identity evidence is invalid") from exc
+        if not isinstance(info, dict):
+            raise YouTubeError("download identity evidence is invalid")
+        return _validated_source_identity(video, info)
 
     def download_media(self, video: VideoCandidate, work_dir: Path) -> Path:
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -605,6 +619,13 @@ class YouTubeClient:
 
         if not output.is_file() or output.stat().st_size == 0:
             raise YouTubeError(f"yt-dlp completed without creating {output}")
+        # FP-44: the label has to come from the operation that produced the
+        # bytes, not from an extraction that ran before it. yt-dlp writes the
+        # info it downloaded with, so the media and its identity are one result.
+        downloaded_identity = self._downloaded_identity(video, output)
+        if downloaded_identity != final_identity:
+            raise YouTubeError("downloaded media does not match the extraction that selected it")
+        final_identity = downloaded_identity
         metadata_path.write_text(
             json.dumps(
                 {

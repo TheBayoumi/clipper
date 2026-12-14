@@ -809,3 +809,28 @@ feeds a real `prepare()` request to the worker, and four mutations were each
 killed: producer field set, producer serialisation, worker field set, worker
 serialisation. Prompt, seed and reference mutations with a retained key are
 refused, and both entry points refuse before a volume reload or a model import.
+
+## Stage 6 batch three: FP-19, FP-21, FP-44
+
+FP-19. audit_rig now refuses a skin that repeats a joint index (a count of joints
+is a count of distinct joints), refuses a negative skin or mesh index before it
+reaches Python's negative indexing, refuses a negative accessor reference, and
+checks each accessor against the contract its attribute implies (POSITION VEC3,
+JOINTS_0 unsigned, WEIGHTS_0 float). Weighting every joint is still not required.
+
+FP-21. One interface: the CLI the workflow already calls. `render` now writes
+`render-manifest.json` with the PDF digest, DPI, crop fraction and, for every
+image it produced, the page, file, crop flag, dimensions and digest. `run`
+refuses to score without that manifest, refuses a manifest from another PDF or
+another DPI, and scores only the image whose digest the manifest records for that
+page. A stale PNG sitting at the expected filename is no longer scored.
+
+FP-44. The label now comes from the download itself: `--write-info-json` makes
+yt-dlp record the info it downloaded with, and `_downloaded_identity()` reads it
+and refuses a download whose identity differs from the extraction that selected
+the format. Both the default and the 403 recovery paths go through it.
+Redundant invariant, kept and recorded: `_validated_source_identity()` already
+pins video id, channel id and canonical URL, so the comparison against the
+pre-download extraction cannot fire on a field that validation would let through.
+It is kept as defence in depth; the mutation that matters is removing the read of
+the download's own info, and that kills both rejection tests.
