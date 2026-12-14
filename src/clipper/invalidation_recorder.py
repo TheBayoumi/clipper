@@ -32,7 +32,7 @@ does, it is recorded as open and no finding is closed on the strength of it.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -48,29 +48,57 @@ class RecorderError(ValueError):
 
 @dataclass(frozen=True)
 class Listing:
-    """One commit's comment collection as the recorder read it."""
+    """One commit's comment collection as the recorder read it.
+
+    `complete` has no default: a caller that has not established that every page
+    was read must not look like one that has.
+    """
 
     commit_sha: str
     comments: Sequence[Mapping[str, object]]
-    complete: bool = True
+    complete: bool
 
 
-def plan(listings: Iterable[Listing], *, owner_id: int) -> tuple[str, ...]:
+@dataclass(frozen=True)
+class Snapshot:
+    """Every listing the pass read, and whether discovery itself finished.
+
+    `discovery_complete` says the repository-wide enumeration finished, so no
+    commit that carries an approval was left uninspected. Without it a pass can
+    plan nothing at all and still look successful.
+    """
+
+    listings: tuple[Listing, ...]
+    discovery_complete: bool
+
+
+def plan(snapshot: Snapshot, *, owner_id: int) -> tuple[str, ...]:
     """The ledger refs this pass must create, sorted.
 
-    An incomplete listing refuses the whole pass: recording from a short read
-    would silently treat an unseen revoke as absent.
+    Three refusals, all fail-closed: discovery that did not finish, a listing that
+    did not finish, and a collection whose approval status cannot be established.
     """
+    if not snapshot.discovery_complete:
+        raise RecorderError(
+            "the repository-wide comment discovery is incomplete; "
+            "an uninspected commit is not evidence that it carries no revoke"
+        )
     refs: set[str] = set()
-    for listing in listings:
+    for listing in snapshot.listings:
         if not listing.complete:
             raise RecorderError(
                 f"the comment listing for {listing.commit_sha} is incomplete; "
                 "an unread page is not evidence that nothing was written"
             )
-        for approval_id in approval.observed_invalidations(
+        observed = approval.observed_invalidations(
             listing.comments, owner_id=owner_id, approved_sha=listing.commit_sha
-        ):
+        )
+        if observed.unverifiable:
+            raise RecorderError(
+                f"the approval evidence for {listing.commit_sha} cannot be established; "
+                "an unreadable approval must not look like the absence of a revoke"
+            )
+        for approval_id in observed.ids:
             refs.add(approval_ledger.ledger_ref(approval_id))
     return tuple(sorted(refs))
 
@@ -83,6 +111,8 @@ def check_liveness(now: datetime, last_success: datetime, *, limit: timedelta = 
     """
     if now.tzinfo is None or last_success.tzinfo is None:
         raise RecorderError("the recorder's clocks must carry a timezone")
+    if not timedelta(0) < limit <= LIVENESS:
+        raise RecorderError("the liveness window is fixed at one hour and cannot be widened")
     if last_success > now:
         raise RecorderError("the recorder's last success is dated in the future")
     if now - last_success > limit:

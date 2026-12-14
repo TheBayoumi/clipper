@@ -16,8 +16,8 @@ import yaml
 from modal_execution_spy import ModalExecutionSpy
 
 from clipper.modal_execution import (
-    UsageCeilingExceeded,
     ProductionCallNotTerminated,
+    UsageCeilingExceeded,
     _acquire_remote_source,
     _spawn_recoverable_modal_call,
     _UsageLedger,

@@ -39,7 +39,6 @@ from clipper.modal_execution import (
 )
 from clipper.models import VideoCandidate
 
-
 AUTHENTICATED_IDENTITIES = {
     "model": {
         "app": "clipper-open-editor",

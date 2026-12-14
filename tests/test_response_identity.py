@@ -8,6 +8,7 @@ identity and the caller compares it before using the result.
 from __future__ import annotations
 
 from pathlib import Path
+
 import pytest
 
 from clipper.deployment_identity import ResponseIdentityError, require_matching_identity
@@ -161,7 +162,7 @@ def test_the_production_root_refuses_a_substituted_cycle_result(
 ) -> None:
     """FP-07/T8/T9: a well-formed cycle result from another deployment is not used."""
     import json as _json
-    from unittest.mock import Mock, patch
+    from unittest.mock import patch
 
     from clipper import modal_execution
     from clipper.models import VideoCandidate
@@ -174,8 +175,6 @@ def test_the_production_root_refuses_a_substituted_cycle_result(
     }
     monkeypatch.setenv("CLIPPER_MODEL_DEPLOYMENT_IDENTITY", _json.dumps(identity, sort_keys=True))
     import sys
-    import types
-
     from unittest.mock import MagicMock
 
     fake_modal = MagicMock()
@@ -256,7 +255,6 @@ def test_the_production_root_accepts_the_cycle_result_it_verified(
     """The positive control: the same run accepts an answer from the verified deployment."""
     import json as _json
     import sys
-    import types
     from unittest.mock import MagicMock, patch
 
     from clipper import modal_execution

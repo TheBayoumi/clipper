@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -14,7 +14,7 @@ HEAD = "a" * 40
 DEPLOY = "modal-workers-deploy.yml"
 SMOKE = "deploy-and-smoke.yml"
 TAG = "clipper-hilp-20261213"
-DISPATCHED = datetime(2026, 12, 14, 9, 0, tzinfo=timezone.utc)
+DISPATCHED = datetime(2026, 12, 14, 9, 0, tzinfo=UTC)
 
 
 def key(
