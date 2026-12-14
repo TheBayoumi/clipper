@@ -402,3 +402,15 @@ The tests, and the mutations that kill them:
 Both behavioural tests go through `planner.plan()` and read the record back off
 disk after it returns, so they prove the runner's call and not only the callee's
 behaviour.
+
+## Stage 4 closure
+
+FP-43 closed and Stage 4 CLEAR at 16fe76b8 on the reconstructed tree, with 0 P1
+and 0 P2 outstanding. The review accepted all three layers and the three
+persistence mutations, and asked for the testing rules above to be recorded
+because two of the proofs could not have failed.
+
+The review also recovered the original fix order and confirmed there is no Stage
+4.3: FP-43 was the last Stage 4 entry. FP-44 exists in the numbered findings
+inventory and concerns `youtube.py`, but the numbering is not the order.
+

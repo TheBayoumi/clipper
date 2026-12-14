@@ -1,15 +1,19 @@
 # Fix plan
 
 The order the review agreed, and where each item stands. Stage 1-3 were
-requalified against the reconstructed tree at a812ba56; Stage 4 continues from
-4.1.
+requalified against the reconstructed tree at a812ba56; Stage 4 closed at
+16fe76b8 with 2 of 2 findings accepted.
+
+**Stage 4 CLEAR: 0 P1, 0 P2.** FP-44 follows FP-43 numerically, but finding
+numbering and implementation order are separate; it is not Stage 4.3, and nothing
+here authorises starting it.
 
 | Stage | Item | State |
 | --- | --- | --- |
 | 1-3 | Contracts as reviewed | Requalified at a812ba56 (0 P1, 0 P2) |
 | 4.1 | FP-28 authority attribution | Accepted and closed: pre-root lines refused; authority requires the root call id |
-| 4.2 | FP-43 | All three layers closed at 16fe76b8; awaiting the reviewer's verdict |
-| 4.3 | Remaining Stage 4 findings | In the order the review sets |
+| 4.2 | FP-43 | Closed at 16fe76b8, accepted by the review; Stage 4 CLEAR |
+| 4.3 | No recorded entry | FP-43 was the final Stage 4 entry; the review confirms there is no 4.3 |
 
 ## FP-43's three layers
 
@@ -47,3 +51,18 @@ fails on a scope that binds one name twice, and
 `tools/check_repository_integrity.py` fails when a path the manifest expects is
 missing or a path appears that the manifest does not name. Both run inside the
 suite.
+
+## The rules a proving test has to meet
+
+The review asked for these to be recorded after two of FP-43's tests turned out
+to be unable to fail: one mocked the enforcement mechanism it was meant to test,
+the other could satisfy its negative assertion on a failure unrelated to the
+invariant. A test that passes is not evidence until it has been seen to fail
+because the invariant was violated, and not merely because something raised.
+
+- Never mock the enforcement mechanism under test. Inject the failure one level
+  below it, at the narrowest boundary that still exercises the real code.
+- Establish valid surrounding inputs and a positive control, so a failure cannot
+  come from malformed evidence.
+- Demonstrate that removing the intended protection kills the named regression,
+  and that the mutation applied at all.
