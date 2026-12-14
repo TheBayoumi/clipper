@@ -1229,9 +1229,6 @@ def run_modal_pipeline(
     # FP-34: the aggregate ceiling is checked before the run is materialized, so an
     # over-budget run produces no artifact and no verdict.
     _enforce_aggregate_ceilings(budget, ceilings_path)
-    # FP-34: the aggregate ceiling is checked before the run is materialized, so an
-    # over-budget run produces no artifact and no verdict.
-    _enforce_aggregate_ceilings(budget, ceilings_path)
     return _materialize_remote_run(
         artifact_root=artifact_root,
         volume_name=volume_name,
