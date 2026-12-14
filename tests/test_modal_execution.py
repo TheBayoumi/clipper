@@ -855,7 +855,7 @@ def test_source_acquisition_cost_is_recorded_in_the_usage_ledger(
                 "video_id": "v1",
                 "channel_id": "UC1",
                 "deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
-        "quality_policy": "highest_available_no_transcode",
+                "quality_policy": "highest_available_no_transcode",
                 "bytes": 123,
                 "sha256": "a" * 64,
             }
@@ -1173,8 +1173,11 @@ def test_run_modal_pipeline_acquires_in_modal_runs_remote_and_materializes(tmp_p
         patch("clipper.modal_execution._function", side_effect=fake_function),
         patch(
             "clipper.modal_execution._acquire_remote_source",
-            return_value={"deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
-        "quality_policy": "highest_available_no_transcode", "sha256": "abc"},
+            return_value={
+                "deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
+                "quality_policy": "highest_available_no_transcode",
+                "sha256": "abc",
+            },
         ) as acquire_remote,
         patch(
             "clipper.modal_execution._invoke_remote_tracked",
@@ -1424,8 +1427,11 @@ def test_run_modal_pipeline_rejects_mismatched_execution_or_sha_before_download(
         patch("clipper.modal_execution._function", side_effect=fake_function),
         patch(
             "clipper.modal_execution._acquire_remote_source",
-            return_value={"deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
-        "quality_policy": "highest_available_no_transcode", "sha256": "abc"},
+            return_value={
+                "deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
+                "quality_policy": "highest_available_no_transcode",
+                "sha256": "abc",
+            },
         ),
         patch(
             "clipper.modal_execution._invoke_remote_tracked",
@@ -1456,8 +1462,11 @@ def test_run_modal_pipeline_rejects_mismatched_execution_or_sha_before_download(
         patch("clipper.modal_execution._function", side_effect=fake_function),
         patch(
             "clipper.modal_execution._acquire_remote_source",
-            return_value={"deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
-        "quality_policy": "highest_available_no_transcode", "sha256": "abc"},
+            return_value={
+                "deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
+                "quality_policy": "highest_available_no_transcode",
+                "sha256": "abc",
+            },
         ),
         patch(
             "clipper.modal_execution._invoke_remote_tracked",
@@ -1709,8 +1718,11 @@ def test_failed_runner_response_is_authenticated_and_materialized(
         patch("clipper.modal_execution._function", side_effect=fake_function),
         patch(
             "clipper.modal_execution._acquire_remote_source",
-            return_value={"deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
-        "quality_policy": "highest_available_no_transcode", "sha256": "abc"},
+            return_value={
+                "deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
+                "quality_policy": "highest_available_no_transcode",
+                "sha256": "abc",
+            },
         ),
         patch(
             "clipper.modal_execution._invoke_remote_tracked",
@@ -1812,7 +1824,7 @@ def test_run_modal_pipeline_forwards_reviewed_resume_provenance(tmp_path: Path) 
             "clipper.modal_execution._acquire_remote_source",
             return_value={
                 "deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
-        "quality_policy": "highest_available_no_transcode",
+                "quality_policy": "highest_available_no_transcode",
                 "sha256": "b" * 64,
             },
         ),
@@ -2031,7 +2043,6 @@ def test_cancellation_confirmation_unknown_error_is_not_terminal() -> None:
     assert _cancellation_confirmation_is_terminal(RuntimeError("unknown")) is False
 
 
-
 def test_the_identity_record_must_be_complete_before_it_is_carried() -> None:
     """FP-07: a partial identity would compare equal to another partial one."""
     complete = {
@@ -2065,9 +2076,7 @@ def test_the_identity_record_must_be_complete_before_it_is_carried() -> None:
             patch("clipper.modal_execution._function", side_effect=function_partial),
             pytest.raises(RuntimeError, match=f"carries no {field}"),
         ):
-            _authenticated_deployment_identities(
-                model_app="model-app", pipeline_app="pipeline-app"
-            )
+            _authenticated_deployment_identities(model_app="model-app", pipeline_app="pipeline-app")
 
 
 def test_polling_retries_are_charged_and_capped(
@@ -2286,3 +2295,18 @@ def test_a_budget_refusal_is_not_retried_on_the_next_egress() -> None:
 
     # one attempt, not one per egress variant
     assert invoke.call_count == 1
+
+
+def test_the_aggregate_ceiling_is_enforced_before_the_run_is_materialized() -> None:
+    """FP-34: the check must run before the verdict, not merely exist.
+
+    The unit tests above prove what _enforce_aggregate_ceilings does. This one
+    proves the production runner calls it, and calls it before materializing the
+    run, so an over-budget run produces no artifact and no verdict. Without it the
+    check can be deleted from the runner with every other test still green.
+    """
+    source = Path("src/clipper/modal_execution.py").read_text(encoding="utf-8")
+    runner = source[source.index("def run_modal_pipeline(") :]
+    check = runner.index("_enforce_aggregate_ceilings(budget, ceilings_path)")
+    materialize = runner.index("_materialize_remote_run(")
+    assert check < materialize
