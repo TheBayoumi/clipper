@@ -1,3 +1,4 @@
+import {deriveClaims} from './book_3d_claims.mjs';
 import { chromium } from 'playwright';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -64,11 +65,13 @@ try{
  const sourceDir=path.join(output,'assets');
  const assets=Object.fromEntries(fs.readdirSync(sourceDir).map(f=>
    [f,{sha256:sha(path.join(sourceDir,f))}]));
- const manifest={status:'REAL_SKELETAL_MOTION_REVIEW_ONLY',publishEligible:false,
+ const claims=deriveClaims(evidence,decode);
+ const manifest={status:claims.status,publishEligible:false,
  originalSourceRun:'40047215101',narration:'cached Kokoro from previous run',
  threeMotionClips:sample,rig:evidence,assets,sourceLicense:'MIT',
  video:{sha256:sha(video),duration:Number(meta.format.duration),width:1080,height:1920},
- fullDecode:true,realBodyAnimation:true,lipsynced:false,creativeApproved:false,
+ fullDecode:claims.fullDecode,realBodyAnimation:claims.realBodyAnimation,
+ lipsynced:false,creativeApproved:false,
  qualityGatesOutstanding:['professional-host-identity','character-shading','true-face-animation',
  'viseme-sync','book-script-timing','human-visual-review','asset-license-verification']};
  fs.writeFileSync(path.join(output,'manifest.json'),JSON.stringify(manifest,null,2));

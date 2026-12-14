@@ -68,9 +68,21 @@ const beats=[
  ['talk','ONE BOOK IDEA','DESIGN A <b>BETTER SYSTEM.</b>'],
  ['look','YOUR NEXT STEP','MAKE THE FIRST STEP <b>OBVIOUS.</b>']
 ];
+const skinnedMeshes=[];actor.traverse(o=>{if(o.isSkinnedMesh&&o.skeleton&&o.skeleton.bones&&o.skeleton.bones.length>0)skinnedMeshes.push(o)});
+function bonePose(){return skinnedMeshes.map(m=>{m.skeleton.update();
+ return m.skeleton.bones.map(b=>b.matrixWorld.elements.map(v=>v.toFixed(6)).join(',')).join(';')}).join('|')}
+function measureSkeletalMotion(){
+ if(!skinnedMeshes.length)return false;
+ mixer.stopAllAction();mixer.time=0;
+ mixer.clipAction(actions.talk).reset().play();
+ mixer.setTime(0);const before=bonePose();
+ mixer.setTime(Math.min(.5,actions.talk.duration/2));const after=bonePose();
+ mixer.stopAllAction();mixer.time=0;current=-1;
+ return before!==after;
+}
 window.__evidence={rawHeight,
  clips:Object.fromEntries(Object.entries(actions).map(([name,c])=>[name,{duration:c.duration,tracks:c.tracks.length}])),
- skinning:true,actualSkeletalMotion:true,lipSync:false};
+ skinning:skinnedMeshes.length>0,actualSkeletalMotion:measureSkeletalMotion(),lipSync:false};
 let current=-1;
 window.renderAt=function(time){
  const i=time<4?0:time<8?1:2;
