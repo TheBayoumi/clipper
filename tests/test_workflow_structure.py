@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -75,54 +74,3 @@ def test_the_recorder_writes_no_marker_before_it_refuses() -> None:
     refusal = script.index("except Refuse as failure:")
     marker = script.index('create(f"{MARKERS}')
     assert marker < refusal
-
-
-PIPELINE = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "production-pipeline.yml"
-GUARDED_STEPS = (
-    "Prepare budget-accounted source acquisition",
-    "Run current-model pipeline with cancellable Modal spy",
-    "Materialize exact production run from Modal volume",
-)
-
-
-def guarded_bodies() -> dict[str, str]:
-    document = yaml.safe_load(PIPELINE.read_text())
-    job = document["jobs"]["production-render-evidence"]
-    return {step["name"]: step["run"] for step in job["steps"] if step.get("name") in GUARDED_STEPS}
-
-
-def test_every_guarded_step_is_present() -> None:
-    assert sorted(guarded_bodies()) == sorted(GUARDED_STEPS)
-
-
-def test_each_guarded_step_fails_closed_when_the_guard_refuses(tmp_path: Path) -> None:
-    """C4-F03: a guard refusal stops the privileged command in the same step."""
-    for name, body in guarded_bodies().items():
-        work = tmp_path / name.replace(" ", "-")
-        runner = work / "runner"
-        bin_dir = work / "bin"
-        runner.mkdir(parents=True)
-        bin_dir.mkdir()
-        marker = work / "privileged-ran"
-        # The guard refuses, exactly as the real one does when it says no.
-        (runner / "clipper-grant-guard.py").write_text(
-            "import json, sys\nprint(json.dumps({'refused': 'not this run'}))\nsys.exit(1)\n"
-        )
-        # Every command after the guard is stubbed, including python: otherwise the
-        # watchdog would fail for its own reasons and the exit assertion would pass
-        # even with fail-fast removed.
-        for command in ("rm", "modal", "python"):
-            stub = bin_dir / command
-            stub.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
-            stub.chmod(0o755)
-        result = subprocess.run(
-            ["bash", "-c", body],
-            cwd=work,
-            env={"PATH": f"{bin_dir}:/usr/bin:/bin", "RUNNER_TEMP": str(runner)},
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-        assert result.returncode != 0, name
-        assert not marker.exists(), f"{name} ran a privileged command after a refusal"

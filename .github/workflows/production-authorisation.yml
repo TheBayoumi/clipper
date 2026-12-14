@@ -132,20 +132,18 @@ jobs:
           def unedited(comment):
               if stamp(comment.get("updated_at")) != stamp(comment.get("created_at")):
                   return False
-              verified = False
-              if "user_content_edits" in comment:
-                  edits = comment["user_content_edits"]
+              # C4-F05: GitHub's commit-comment response carries neither
+              # user_content_edits nor last_edited_at, so requiring them refused
+              # every legitimate comment. When a response does carry them they are
+              # evidence of an edit; otherwise the other source has to agree.
+              edits = comment.get("user_content_edits")
+              if edits is not None:
                   if not isinstance(edits, list):
                       raise Refuse("a comment's edit history is malformed")
                   if edits:
                       return False
-                  verified = True
-              if "last_edited_at" in comment:
-                  if comment["last_edited_at"] is not None:
-                      return False
-                  verified = True
-              if not verified:
-                  raise Refuse("a comment's edit history cannot be established")
+              if comment.get("last_edited_at") is not None:
+                  return False
               return True
 
 
@@ -422,20 +420,18 @@ jobs:
           def unedited(comment):
               if stamp(comment.get("updated_at")) != stamp(comment.get("created_at")):
                   return False
-              verified = False
-              if "user_content_edits" in comment:
-                  edits = comment["user_content_edits"]
+              # C4-F05: GitHub's commit-comment response carries neither
+              # user_content_edits nor last_edited_at, so requiring them refused
+              # every legitimate comment. When a response does carry them they are
+              # evidence of an edit; otherwise the other source has to agree.
+              edits = comment.get("user_content_edits")
+              if edits is not None:
                   if not isinstance(edits, list):
                       raise Refuse("a comment's edit history is malformed")
                   if edits:
                       return False
-                  verified = True
-              if "last_edited_at" in comment:
-                  if comment["last_edited_at"] is not None:
-                      return False
-                  verified = True
-              if not verified:
-                  raise Refuse("a comment's edit history cannot be established")
+              if comment.get("last_edited_at") is not None:
+                  return False
               return True
 
 
