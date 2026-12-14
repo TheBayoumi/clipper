@@ -26,8 +26,10 @@ workflow trigger fires on comment creation or deletion, so a job can only sample
 A zero window needs a receiver for the commit_comment webhook outside the
 repository, which the workflow-file-only constraint excludes.
 
-The owner has not yet answered whether this window is acceptable to him. Until he
-does, it is recorded as open and no finding is closed on the strength of it.
+The owner accepted this window in writing on 2026-12-14, together with the
+sixty-minute liveness window and the non-atomic interval between the last
+approval re-read and the reservation write. It is a decided residual risk, not an
+open question, and no finding stays open on its account.
 """
 
 from __future__ import annotations
@@ -131,6 +133,11 @@ def check_liveness(now: datetime, last_success: datetime, *, limit: timedelta = 
 
     A recorder that stops without saying so is worse than the window it exists to
     narrow, because the ledger then looks complete while nothing is being written.
+
+    Accepted residual risk (owner, 2026-12-14, explicitly): the marker may be up
+    to one hour old before authorisation refuses, so a recorder that stopped
+    inside that hour still looks live. The owner accepted that window in writing;
+    it is not an open question.
     """
     if now.tzinfo is None or last_success.tzinfo is None:
         raise RecorderError("the recorder's clocks must carry a timezone")
