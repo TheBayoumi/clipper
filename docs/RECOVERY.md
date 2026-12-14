@@ -213,7 +213,12 @@ text, run the test, and restore from a copy. Never restore with `git checkout`.
   `_UsageLedger.charge` fails
   test_a_ceiling_passed_mid_execution_stops_the_call_through_the_barrier and
   test_the_aggregate_covers_both_dimensions_and_both_accounting_sources by name.
-- FP-34, proved, and the proof had to move one level up. The aggregate function
+- FP-34, proved behaviourally, which is what the reviewer required. The runner's
+  completion path is now `_complete_remote_run`, so a test can drive it with a
+  valid answer and an over-budget ledger and assert the refusal happens before
+  `_materialize_remote_run` is called. Deleting the check fails it, and so does
+  swallowing the refusal - the second mutation is the one a structural test
+  cannot kill. The proof had to move one level up. The aggregate function
   was already covered by unit tests, so deleting the runner's call to it failed
   nothing at all; the runner also called it twice, byte-identical, which hid the
   gap. The call is now single and a structural test asserts it runs before

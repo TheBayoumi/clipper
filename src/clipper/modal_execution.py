@@ -1109,6 +1109,52 @@ def _enforce_aggregate_ceilings(budget: _UsageLedger, ceilings_path: Path) -> No
         )
 
 
+def _complete_remote_run(
+    response: object,
+    *,
+    execution_id: str,
+    verified_git_sha: str,
+    identity: dict[str, Any],
+    budget: _UsageLedger,
+    ceilings_path: Path,
+    artifact_root: Path,
+) -> Path:
+    """Check the runner's answer, enforce the aggregate ceiling, then materialize.
+
+    Extracted so the enforcement path can be driven by a test rather than only read:
+    an over-budget answer must raise here and leave no artifact, which is what
+    "checked before the verdict" means.
+    """
+    if not isinstance(response, dict):
+        raise RuntimeError("Modal production runner returned an invalid response")
+    if response.get("execution_id") != execution_id:
+        raise RuntimeError(
+            "Modal production runner returned a mismatched execution ID: "
+            f"{response.get('execution_id')!r}"
+        )
+    if str(response.get("deployed_git_sha") or "").lower() != verified_git_sha:
+        raise RuntimeError(
+            "Modal production runner returned a mismatched deployed SHA: "
+            f"{response.get('deployed_git_sha')!r}"
+        )
+    # FP-07/T8: the SHA alone does not say which deployment answered, because a
+    # rerun of the same commit keeps it. The answer names the deployment that
+    # produced it, and it must be the one this run verified.
+    require_matching_identity(response, identity, consumer="production runner")
+    remote_run_path = str(response.get("run_path") or "")
+    volume_name = str(response.get("run_volume") or DEFAULT_ARTIFACT_VOLUME)
+    if not remote_run_path:
+        raise RuntimeError(f"Modal production runner returned no run path: {response}")
+    # FP-34: the aggregate ceiling is checked before the run is materialized, so an
+    # over-budget run produces no artifact and no verdict.
+    _enforce_aggregate_ceilings(budget, ceilings_path)
+    return _materialize_remote_run(
+        artifact_root=artifact_root,
+        volume_name=volume_name,
+        remote_run_path=remote_run_path,
+    )
+
+
 def run_modal_pipeline(
     brief_path: Path,
     *,
@@ -1202,35 +1248,12 @@ def run_modal_pipeline(
         request,
         budget=budget,
     )
-    if not isinstance(response, dict):
-        raise RuntimeError("Modal production runner returned an invalid response")
-    if response.get("execution_id") != execution_id:
-        raise RuntimeError(
-            "Modal production runner returned a mismatched execution ID: "
-            f"{response.get('execution_id')!r}"
-        )
-    if str(response.get("deployed_git_sha") or "").lower() != verified_git_sha:
-        raise RuntimeError(
-            "Modal production runner returned a mismatched deployed SHA: "
-            f"{response.get('deployed_git_sha')!r}"
-        )
-    # FP-07/T8: the SHA alone does not say which deployment answered, because a
-    # rerun of the same commit keeps it. The answer names the deployment that
-    # produced it, and it must be the one this run verified.
-    require_matching_identity(response, identities["pipeline"], consumer="production runner")
-    # FP-07/T8: the SHA alone does not say which deployment answered, because a
-    # rerun of the same commit keeps it. The answer names the deployment that
-    # produced it, and it must be the one this run verified.
-    require_matching_identity(response, identities["pipeline"], consumer="production runner")
-    remote_run_path = str(response.get("run_path") or "")
-    volume_name = str(response.get("run_volume") or DEFAULT_ARTIFACT_VOLUME)
-    if not remote_run_path:
-        raise RuntimeError(f"Modal production runner returned no run path: {response}")
-    # FP-34: the aggregate ceiling is checked before the run is materialized, so an
-    # over-budget run produces no artifact and no verdict.
-    _enforce_aggregate_ceilings(budget, ceilings_path)
-    return _materialize_remote_run(
+    return _complete_remote_run(
+        response,
+        execution_id=execution_id,
+        verified_git_sha=verified_git_sha,
+        identity=identities["pipeline"],
+        budget=budget,
+        ceilings_path=ceilings_path,
         artifact_root=artifact_root,
-        volume_name=volume_name,
-        remote_run_path=remote_run_path,
     )

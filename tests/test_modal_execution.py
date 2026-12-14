@@ -11,6 +11,7 @@ from unittest.mock import call as mock_call
 
 import pytest
 
+from clipper import modal_execution
 from clipper.modal_execution import (
     ProductionCallNotTerminated,
     ProductionCallSubmissionFailed,
@@ -2297,16 +2298,41 @@ def test_a_budget_refusal_is_not_retried_on_the_next_egress() -> None:
     assert invoke.call_count == 1
 
 
-def test_the_aggregate_ceiling_is_enforced_before_the_run_is_materialized() -> None:
-    """FP-34: the check must run before the verdict, not merely exist.
+def test_an_over_budget_answer_is_refused_before_the_run_is_materialized(
+    tmp_path: Path,
+) -> None:
+    """FP-34: the aggregate is enforced before the verdict, proved behaviourally.
 
-    The unit tests above prove what _enforce_aggregate_ceilings does. This one
-    proves the production runner calls it, and calls it before materializing the
-    run, so an over-budget run produces no artifact and no verdict. Without it the
-    check can be deleted from the runner with every other test still green.
+    The unit tests prove what the check computes. This drives the runner's own
+    completion path with an answer valid in every other respect and a ledger over
+    the committed ceiling, and asserts no artifact is produced and no verdict
+    returned. A structural assertion would still pass if the check were made and
+    its refusal swallowed; this one does not.
     """
-    source = Path("src/clipper/modal_execution.py").read_text(encoding="utf-8")
-    runner = source[source.index("def run_modal_pipeline(") :]
-    check = runner.index("_enforce_aggregate_ceilings(budget, ceilings_path)")
-    materialize = runner.index("_materialize_remote_run(")
-    assert check < materialize
+    budget = modal_execution._UsageLedger()
+    budget.gpu_seconds = 100.0
+    budget.estimated_usd = 100.0
+    request = tmp_path / "request.json"
+    request.write_text(
+        json.dumps({"max_gpu_seconds": 10, "max_estimated_usd": 1}), encoding="utf-8"
+    )
+    response = {
+        "execution_id": "e" * 32,
+        "deployed_git_sha": "a" * 40,
+        "deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
+        "run_path": "runs/one",
+        "run_volume": "clipper-artifacts",
+    }
+
+    with patch.object(modal_execution, "_materialize_remote_run") as materialize:
+        with pytest.raises(RuntimeError, match="aggregate usage exceeds"):
+            modal_execution._complete_remote_run(
+                response,
+                execution_id="e" * 32,
+                verified_git_sha="a" * 40,
+                identity=AUTHENTICATED_IDENTITIES["pipeline"],
+                budget=budget,
+                ceilings_path=request,
+                artifact_root=tmp_path,
+            )
+    materialize.assert_not_called()
