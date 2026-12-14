@@ -44,6 +44,9 @@ jobs:
           class Refuse(Exception):
               """The pass cannot be trusted, so it records nothing and fails."""
 
+          class EditedApproval(Refuse):
+              """An approval that is positively established as edited."""
+
 
           API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
           REPO = os.environ["GITHUB_REPOSITORY"]
@@ -155,7 +158,7 @@ jobs:
               if comment.get("commit_id") != commit_sha:
                   raise Refuse("a comment carries a different commit")
               if not unedited(comment):
-                  raise Refuse("an approval comment has been edited")
+                  raise EditedApproval("an approval comment has been edited")
               match = APPROVE_BODY.fullmatch(comment.get("body") or "")
               if match is None:
                   raise Refuse("a comment is not an approval command")
@@ -206,7 +209,12 @@ jobs:
                   if APPROVE_BODY.fullmatch(body):
                       if chosen is not None:
                           found.add(chosen["id"])
-                      chosen = approval_of(candidates[0], commit_sha)
+                      try:
+                          chosen = approval_of(candidates[0], commit_sha)
+                      except EditedApproval:
+                          # A known edit is not missing evidence: the comment is not
+                          # an approval, and the walk continues.
+                          chosen = None
                       continue
                   revoke = REVOKE_BODY.fullmatch(body)
                   if revoke:
@@ -322,6 +330,9 @@ jobs:
 
           class Refuse(Exception):
               """No authorisation: the pass records nothing and fails."""
+
+          class EditedApproval(Refuse):
+              """An approval that is positively established as edited."""
 
 
           API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
@@ -445,7 +456,7 @@ jobs:
               if comment.get("commit_id") != APPROVED_SHA:
                   raise Refuse("a comment carries a different commit")
               if not unedited(comment):
-                  raise Refuse("an approval comment has been edited")
+                  raise EditedApproval("an approval comment has been edited")
               match = APPROVE_BODY.fullmatch(comment.get("body") or "")
               if match is None:
                   raise Refuse("a comment is not an approval command")
@@ -494,7 +505,12 @@ jobs:
                   if APPROVE_BODY.fullmatch(body):
                       if chosen is not None:
                           invalidations.add(chosen["id"])
-                      chosen = approval_of(candidates[0])
+                      try:
+                          chosen = approval_of(candidates[0])
+                      except EditedApproval:
+                          # A known edit is not missing evidence: the comment is not
+                          # an approval, and the walk continues.
+                          chosen = None
                       continue
                   revoke = REVOKE_BODY.fullmatch(body)
                   if revoke:
