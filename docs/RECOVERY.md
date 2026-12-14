@@ -169,8 +169,14 @@ text, run the test, and restore from a copy. Never restore with `git checkout`.
 
 ## Invariant evidence at 5e273d72
 
-- FP-33, proved: reverting the vision provider's classification to "return True"
-  fails two tests by name. The reviewer reaffirmed the same boundary on
+- FP-33, proved in both places the rule is written. The execution module's
+  classification, weakened so any error name counts as terminal, fails
+  test_cancel_remote_call_rejects_timeout_and_transport_uncertainty and
+  test_cancellation_confirmation_unknown_error_is_not_terminal by name. The
+  vision provider carries its own copy of the same rule, which no test reached:
+  returning True there left the whole suite green. It now has
+  test_the_vision_provider_confirms_cancellation_only_for_sdk_terminal_errors,
+  which fails when the copy returns True. The reviewer reaffirmed the same boundary on
   2026-12-14: a bounded cancellation attempt is not proof that the remote call
   ended, so an unproven termination stops the acquisition and starts no later
   egress. The negative regression for it is in test_modal_execution.py.

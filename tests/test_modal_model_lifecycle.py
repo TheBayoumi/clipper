@@ -239,3 +239,40 @@ def test_a_caller_supplied_identity_parameter_cannot_replace_the_authenticated_o
         provider.complete_json(task="task", payload={})
     supplied = class_handle.call_args.kwargs["deployment_identity"]
     assert json.loads(supplied) == _AUTHENTICATED_IDENTITY
+
+
+def test_the_vision_provider_confirms_cancellation_only_for_sdk_terminal_errors() -> None:
+    """FP-33 at the provider, which carries its own copy of the same rule.
+
+    The execution module's classification is proved by its own tests; this is the
+    copy the vision provider actually uses when it decides whether a cancellation
+    attempt proved the remote call had ended. Returning True here - treating any
+    error as proof - leaves every other test green, which is why this exists.
+    """
+    provider = ModalVisionProvider(
+        app_name="app",
+        class_name="VisionModel",
+        method_name="inspect",
+        identity=_identity("vision"),
+    )
+    terminal = SimpleNamespace(
+        InputCancellation=type("InputCancellation", (Exception,), {}),
+        RemoteError=type("RemoteError", (Exception,), {}),
+    )
+    modal = SimpleNamespace(exception=terminal)
+
+    with patch("clipper.providers.modal.importlib.import_module", return_value=modal):
+        assert provider._cancellation_confirmation_is_terminal(RuntimeError("unknown")) is False
+        assert provider._cancellation_confirmation_is_terminal(terminal.RemoteError("gone")) is True
+
+    with patch(
+        "clipper.providers.modal.importlib.import_module", side_effect=ImportError("no sdk")
+    ):
+        assert (
+            provider._cancellation_confirmation_is_terminal(terminal.RemoteError("gone")) is False
+        )
+
+    with patch("clipper.providers.modal.importlib.import_module", return_value=SimpleNamespace()):
+        assert (
+            provider._cancellation_confirmation_is_terminal(terminal.RemoteError("gone")) is False
+        )
