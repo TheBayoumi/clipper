@@ -23,7 +23,7 @@ concurrency:
   # from different refs into the same apps must not interleave, and a deployment
   # must never be cancelled halfway, which would leave one app on one SHA and the
   # other on another.
-  group: clipper-modal-workers-${{ github.workflow }}
+  group: clipper-modal-workers-deployment
   cancel-in-progress: false
 
 env:

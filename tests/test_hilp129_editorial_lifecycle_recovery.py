@@ -32,16 +32,17 @@ def test_spy_reconciles_hilp129_orphan_only_after_recoverable_result_and_replace
         ("clipper-open-editor", "clipper-production-pipeline"),
         tmp_path / "hilp129.ndjson",
         execution_id="exec-129",
+        root_function_call_id="fc-ROOT",
     )
     spy._record(
         "clipper-production-pipeline",
-        '{"event":"editorial_remote_call_start","execution_id":"exec-129",'
+        '{"event":"editorial_remote_call_start","execution_id":"exec-129","function_call_id":"fc-ROOT",'
         '"invocation_id":"inv-old","producer_lifecycle_id":"producer-a",'
         '"task":"source_hazards:w0011662-w0012128"}',
     )
     spy._record(
         "clipper-open-editor",
-        '{"event":"application_result","execution_id":"exec-129",'
+        '{"event":"application_result","execution_id":"exec-129","function_call_id":"fc-ROOT",'
         '"invocation_id":"inv-old","application_status":"CAPACITY_REJECTED",'
         '"error_type":"EditorialCapacityError","recovery_action":"REPARTITION"}',
     )
@@ -49,7 +50,7 @@ def test_spy_reconciles_hilp129_orphan_only_after_recoverable_result_and_replace
 
     spy._record(
         "clipper-production-pipeline",
-        '{"event":"editorial_remote_call_start","execution_id":"exec-129",'
+        '{"event":"editorial_remote_call_start","execution_id":"exec-129","function_call_id":"fc-ROOT",'
         '"invocation_id":"inv-new","producer_lifecycle_id":"producer-b",'
         '"task":"source_hazards:w0000000-w0012594"}',
     )
@@ -66,7 +67,7 @@ def test_spy_reconciles_hilp129_orphan_only_after_recoverable_result_and_replace
 
     spy._record(
         "clipper-production-pipeline",
-        '{"event":"editorial_remote_call_terminal","execution_id":"exec-129",'
+        '{"event":"editorial_remote_call_terminal","execution_id":"exec-129","function_call_id":"fc-ROOT",'
         '"invocation_id":"inv-new","producer_lifecycle_id":"producer-b",'
         '"task":"source_hazards:w0000000-w0012594","status":"CAPACITY_REJECTED"}',
     )
@@ -84,18 +85,19 @@ def test_spy_does_not_reconcile_unknown_orphan_on_producer_replacement(
         ("clipper-open-editor", "clipper-production-pipeline"),
         tmp_path / "unknown.ndjson",
         execution_id="exec-129",
+        root_function_call_id="fc-ROOT",
         generation_stall_seconds=10.0,
     )
     spy._record(
         "clipper-production-pipeline",
-        '{"event":"editorial_remote_call_start","execution_id":"exec-129",'
+        '{"event":"editorial_remote_call_start","execution_id":"exec-129","function_call_id":"fc-ROOT",'
         '"invocation_id":"inv-unknown","producer_lifecycle_id":"producer-a",'
         '"task":"source_hazards:unknown"}',
     )
     clock["now"] = 101.0
     spy._record(
         "clipper-production-pipeline",
-        '{"event":"editorial_remote_call_start","execution_id":"exec-129",'
+        '{"event":"editorial_remote_call_start","execution_id":"exec-129","function_call_id":"fc-ROOT",'
         '"invocation_id":"inv-new","producer_lifecycle_id":"producer-b",'
         '"task":"source_hazards:new"}',
     )
@@ -116,22 +118,23 @@ def test_spy_same_producer_lifecycle_cannot_hide_unclosed_call(
         ("clipper-open-editor", "clipper-production-pipeline"),
         tmp_path / "same-producer.ndjson",
         execution_id="exec-129",
+        root_function_call_id="fc-ROOT",
     )
     spy._record(
         "clipper-production-pipeline",
-        '{"event":"editorial_remote_call_start","execution_id":"exec-129",'
+        '{"event":"editorial_remote_call_start","execution_id":"exec-129","function_call_id":"fc-ROOT",'
         '"invocation_id":"inv-old","producer_lifecycle_id":"producer-a",'
         '"task":"source_hazards:old"}',
     )
     spy._record(
         "clipper-open-editor",
-        '{"event":"application_result","execution_id":"exec-129",'
+        '{"event":"application_result","execution_id":"exec-129","function_call_id":"fc-ROOT",'
         '"invocation_id":"inv-old","application_status":"CAPACITY_REJECTED",'
         '"error_type":"EditorialCapacityError","recovery_action":"REPARTITION"}',
     )
     spy._record(
         "clipper-production-pipeline",
-        '{"event":"editorial_remote_call_start","execution_id":"exec-129",'
+        '{"event":"editorial_remote_call_start","execution_id":"exec-129","function_call_id":"fc-ROOT",'
         '"invocation_id":"inv-new","producer_lifecycle_id":"producer-a",'
         '"task":"source_hazards:new"}',
     )
@@ -146,16 +149,17 @@ def test_spy_rejects_terminal_from_wrong_producer_lifecycle(tmp_path: Path) -> N
         ("clipper-production-pipeline",),
         tmp_path / "mismatch.ndjson",
         execution_id="exec-129",
+        root_function_call_id="fc-ROOT",
     )
     spy._record(
         "clipper-production-pipeline",
-        '{"event":"editorial_remote_call_start","execution_id":"exec-129",'
+        '{"event":"editorial_remote_call_start","execution_id":"exec-129","function_call_id":"fc-ROOT",'
         '"invocation_id":"inv-1","producer_lifecycle_id":"producer-a",'
         '"task":"source_hazards:x"}',
     )
     spy._record(
         "clipper-production-pipeline",
-        '{"event":"editorial_remote_call_terminal","execution_id":"exec-129",'
+        '{"event":"editorial_remote_call_terminal","execution_id":"exec-129","function_call_id":"fc-ROOT",'
         '"invocation_id":"inv-1","producer_lifecycle_id":"producer-b",'
         '"task":"source_hazards:x","status":"COMPLETE"}',
     )
