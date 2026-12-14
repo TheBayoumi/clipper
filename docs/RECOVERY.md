@@ -662,3 +662,25 @@ The HILP-129 limitation stands as the review stated it: if the original's termin
 is permanently lost, that execution now fails closed rather than passing on
 replacement success.
 
+## FP-22: the replacement chain is a graph, not a set of pairs
+
+The finding: cycle detection alone does not establish authoritative closure. The
+validator only ever checked one reconciliation at a time, so a chain that named
+itself and a chain that never reached a terminated lifecycle both passed.
+
+`validate_editorial_call_closure` now builds the replacement graph and requires:
+it is acyclic ("editorial reconciliation chain names itself"), it does not branch
+(one lifecycle cannot be replaced by two different ones), and every endpoint - a
+replacement that is never itself replaced - has an authoritative terminal.
+
+The mutations and what they kill:
+- cycle detection removed: fails
+  test_lifecycle_gate_refuses_a_reconciliation_chain_that_names_itself.
+- the endpoint-terminal requirement removed: no test kills it on its own, because
+  FP-54's closure rule already refuses a start with no terminal, and the endpoint
+  of an unterminated chain is exactly that. The check is kept as a second
+  invariant and the limit is recorded rather than claimed.
+
+test_lifecycle_gate_accepts_a_forward_ordered_chain_that_terminates is the
+positive control, so the chain rules cannot pass by refusing every chain.
+

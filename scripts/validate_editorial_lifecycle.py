@@ -250,6 +250,39 @@ def validate_editorial_call_closure(
     start_ids = set(starts_by_id)
     terminal_ids = set(terminals_by_id)
     reconciled_ids = set(reconciled_by_id)
+    # FP-22: the replacement chain is a graph, not a set of pairs. It must be
+    # acyclic, must not branch, and must end at a lifecycle that terminated.
+    edges: dict[str, str] = {}
+    for reconciliation in reconciliations:
+        old_lifecycle = str(reconciliation.get("producer_lifecycle_id") or "")
+        new_lifecycle = str(reconciliation.get("replacement_producer_lifecycle_id") or "")
+        if old_lifecycle in edges and edges[old_lifecycle] != new_lifecycle:
+            raise RuntimeError(
+                "editorial reconciliation repeats a producer lifecycle with a different "
+                f"replacement: lifecycle={old_lifecycle} "
+                f"replacements={sorted({edges[old_lifecycle], new_lifecycle})}"
+            )
+        edges[old_lifecycle] = new_lifecycle
+    for origin in edges:
+        seen: set[str] = set()
+        node = origin
+        while node in edges:
+            if node in seen:
+                raise RuntimeError(
+                    f"editorial reconciliation chain names itself: cycle={sorted(seen | {node})}"
+                )
+            seen.add(node)
+            node = edges[node]
+    terminated_lifecycles = {
+        str(terminal.get("producer_lifecycle_id") or "") for terminal in producer_terminals
+    }
+    for endpoint in set(edges.values()) - set(edges):
+        if endpoint not in terminated_lifecycles:
+            raise RuntimeError(
+                "editorial reconciliation chain ends at a producer lifecycle with no "
+                f"authoritative terminal: lifecycle={endpoint}"
+            )
+
     # FP-54: closure is terminality, by invocation identity. A reconciliation
     # records how two lifecycles relate; it does not terminate anything.
     unresolved = start_ids - terminal_ids

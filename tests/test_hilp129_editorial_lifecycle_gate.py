@@ -294,3 +294,67 @@ def test_lifecycle_gate_still_validates_the_replacement_relationship() -> None:
             summary=_summary(starts=2, terminals=2, reconciliations=[wrong_task[2]]),
             records=wrong_task,
         )
+
+
+def _chain(*pairs: tuple[str, str]) -> list[dict]:
+    return [_reconciliation(inv, old, new) for inv, old, new in pairs]
+
+
+def test_lifecycle_gate_refuses_a_reconciliation_chain_that_names_itself() -> None:
+    """FP-22: cycle detection, not only pairwise identity checks."""
+    reconciliations = _chain(
+        ("inv-a", "producer-a", "producer-b"), ("inv-b", "producer-b", "producer-a")
+    )
+    records = [
+        _start("inv-a", "producer-a"),
+        _start("inv-b", "producer-b"),
+        _application_result("inv-a"),
+        _application_result("inv-b"),
+        _terminal("inv-a", "producer-a"),
+        _terminal("inv-b", "producer-b"),
+        *reconciliations,
+    ]
+
+    with pytest.raises(RuntimeError, match="names itself"):
+        validate_editorial_call_closure(
+            summary=_summary(starts=2, terminals=2, reconciliations=reconciliations),
+            records=records,
+        )
+
+
+def test_lifecycle_gate_refuses_a_chain_whose_last_replacement_never_terminates() -> None:
+    """FP-22: an acyclic chain is not closure if its end has no producer terminal."""
+    reconciliations = _chain(("inv-a", "producer-a", "producer-b"))
+    records = [
+        _start("inv-a", "producer-a"),
+        _start("inv-b", "producer-b"),
+        _application_result("inv-a"),
+        _terminal("inv-a", "producer-a"),
+        *reconciliations,
+    ]
+
+    with pytest.raises(RuntimeError, match="no authoritative terminal"):
+        validate_editorial_call_closure(
+            summary=_summary(starts=2, terminals=1, reconciliations=reconciliations),
+            records=records,
+        )
+
+
+def test_lifecycle_gate_accepts_a_forward_ordered_chain_that_terminates() -> None:
+    """The positive control: a unique forward chain ending in a terminal."""
+    reconciliations = _chain(("inv-a", "producer-a", "producer-b"))
+    records = [
+        _start("inv-a", "producer-a"),
+        _start("inv-b", "producer-b"),
+        _application_result("inv-a"),
+        _terminal("inv-a", "producer-a"),
+        _terminal("inv-b", "producer-b"),
+        *reconciliations,
+    ]
+
+    result = validate_editorial_call_closure(
+        summary=_summary(starts=2, terminals=2, reconciliations=reconciliations),
+        records=records,
+    )
+
+    assert result["reconciled_invocation_ids"] == ["inv-a"]
