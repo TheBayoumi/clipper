@@ -174,10 +174,13 @@ text, run the test, and restore from a copy. Never restore with `git checkout`.
   2026-12-14: a bounded cancellation attempt is not proof that the remote call
   ended, so an unproven termination stops the acquisition and starts no later
   egress. The negative regression for it is in test_modal_execution.py.
-- FP-11, proved thinly: moving `read_ceilings` after `consume` in
+- FP-11, proved on both sides. Moving `read_ceilings` after `consume` in
   production_request.py fails test_an_unenforceable_ceiling_does_not_spend_the_nonce
-  by name. Proved only after the module was restored - until then the artefact
-  stating the invariant and its test were both absent, and nothing failed.
+  by name; emptying the `exceeded_by` result in budgets.py fails all three cases
+  of test_production_totals_count_all_rows_and_enforce_each_ceiling. The first
+  half could only be proved after the module was restored - until then the
+  artefact stating the invariant and its test were both absent, and nothing
+  failed.
 - FP-50, proved on both halves, each in its own shape. Removing the "production
   run has no usage accounting" refusal fails
   test_usage_evidence_cannot_silently_disappear_when_required by name. The
@@ -202,7 +205,11 @@ text, run the test, and restore from a copy. Never restore with `git checkout`.
   guards enforces it.
 - FP-42, proved: removing the in-flight ceiling check from `_UsageLedger.charge`
   adds two failures.
-- FP-34, proved thinly: removing the aggregate check adds one failure.
+- FP-34, proved, and the proof had to move one level up. The aggregate function
+  was already covered by unit tests, so deleting the runner's call to it failed
+  nothing at all; the runner also called it twice, byte-identical, which hid the
+  gap. The call is now single and a structural test asserts it runs before
+  `_materialize_remote_run`; deleting it fails that test by name.
 - FP-46, proved: weakening the workflow's GPU guard adds three failures.
 - FP-11 and FP-50, partly proved: mutating `_usage` fails two parametrised cases;
   the full per-record matrix has not been shown to catch every case.
