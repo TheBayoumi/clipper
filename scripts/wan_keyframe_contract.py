@@ -55,6 +55,19 @@ class KeyframeContractError(ValueError):
     """Source identity or requested cinematic shot is not valid."""
 
 
+def fingerprint_of(identity: dict) -> str:
+    """The cache identity of a keyframe request, from its own fields.
+
+    FP-37: this is the one definition of the key. The workers recompute it from
+    the request they were handed instead of trusting the fingerprint it carries,
+    so a supplied key cannot name a cache entry its fields did not produce.
+    """
+    material = {key: value for key, value in identity.items() if key != "fingerprint"}
+    return hashlib.sha256(
+        json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
 def prepare(reference: Path, storyboard: Path, shot_id: str, seed: int = BASE_SEED) -> dict:
     if shot_id not in SHOTS:
         raise KeyframeContractError("shot must belong to the approved three-shot storyboard")
@@ -94,9 +107,7 @@ def prepare(reference: Path, storyboard: Path, shot_id: str, seed: int = BASE_SE
         "render_height": 1472,
         "steps": 40,
     }
-    identity["fingerprint"] = hashlib.sha256(
-        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    identity["fingerprint"] = fingerprint_of(identity)
     identity.update(
         stage="KEYFRAME_REQUEST_NOT_RENDERED",
         creative_review="PENDING",

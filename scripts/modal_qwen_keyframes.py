@@ -70,6 +70,19 @@ def validate_request(reference: bytes, req: dict[str, Any]) -> None:
         raise ValueError("source bytes changed")
     if not isinstance(req.get("fingerprint"), str) or len(req["fingerprint"]) != 64:
         raise ValueError("missing stable request cache identity")
+    # FP-37: the cache key is recomputed from the request's own fields with the
+    # producer's definition and serialisation (scripts/wan_keyframe_contract.py),
+    # so a supplied key cannot name an entry its fields did not produce.
+    identity = {
+        key: value
+        for key, value in req.items()
+        if key not in {"stage", "creative_review", "publish_eligible", "fingerprint"}
+    }
+    recomputed = hashlib.sha256(
+        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    if recomputed != req["fingerprint"]:
+        raise ValueError("request cache identity does not match its own fields")
     if len(req.get("prompt", "")) < 350:
         raise ValueError("cinematic keyframe prompt unexpectedly missing")
     if (req.get("render_width"), req.get("render_height"), req.get("steps")) != (832, 1472, 40):

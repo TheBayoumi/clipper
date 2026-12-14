@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -164,3 +165,63 @@ def test_cache_only_wan_replay_cannot_allocate_gpu_on_cache_miss() -> None:
     ):
         step = next(x for x in steps if x.get("name") == title)
         assert "--seed" in step["run"]
+
+
+def _worker():
+    spec = importlib.util.spec_from_file_location(
+        "modal_qwen_keyframes_fp37", ROOT / "scripts/modal_qwen_keyframes.py"
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _request(worker) -> dict:
+    request = {
+        "schema": worker.SCHEMA,
+        "model_id": worker.MODEL_ID,
+        "model_revision": worker.MODEL_REVISION,
+        "source_reference": {"path": "frame.png", "sha256": "a" * 64},
+        "source_image_sha256": "a" * 64,
+        "storyboard_plan_sha256": "b" * 64,
+        "shot_id": worker.SHOTS[0],
+        "prompt": "x" * 400,
+        "seed": 735,
+        "render_width": 832,
+        "render_height": 1472,
+        "steps": 40,
+        "stage": "KEYFRAME_REQUEST_NOT_RENDERED",
+        "creative_review": "PENDING",
+        "publish_eligible": False,
+        "fingerprint": "c" * 64,
+    }
+    request["source_image_sha256"] = hashlib.sha256(REFERENCE).hexdigest()
+    return request
+
+
+REFERENCE = b"reference-bytes"
+
+
+def test_a_supplied_cache_key_that_does_not_match_its_fields_is_refused() -> None:
+    """FP-37: the workers recompute the key from the request, they do not trust it."""
+    worker = _worker()
+    request = _request(worker)
+    request["seed"] = 736  # the fields moved, the supplied key did not
+
+    with pytest.raises(ValueError, match="cache identity does not match its own fields"):
+        worker.validate_request(REFERENCE, request)
+
+
+def test_a_request_whose_key_matches_its_fields_is_accepted() -> None:
+    worker = _worker()
+    request = _request(worker)
+    identity = {
+        key: value
+        for key, value in request.items()
+        if key not in {"stage", "creative_review", "publish_eligible", "fingerprint"}
+    }
+    request["fingerprint"] = keyframes.fingerprint_of(identity)
+
+    worker.validate_request(REFERENCE, request)
