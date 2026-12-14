@@ -45,11 +45,17 @@ def comment(
     return payload
 
 
-def current(comments: list[dict[str, object]], **changes: object) -> approval.Approval:
+def current(
+    comments: list[dict[str, object]],
+    *,
+    invalidated: tuple[str, ...] = (),
+    **changes: object,
+) -> approval.Approval:
     arguments: dict[str, object] = {
         "owner_id": OWNER,
         "approved_sha": SHA,
         "now": NOW,
+        "invalidated": invalidated,
     }
     arguments.update(changes)
     return approval.current_approval(comments, **arguments)  # type: ignore[arg-type]
