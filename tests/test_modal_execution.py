@@ -2298,6 +2298,61 @@ def test_a_budget_refusal_is_not_retried_on_the_next_egress() -> None:
     assert invoke.call_count == 1
 
 
+def test_an_in_budget_answer_is_materialized(tmp_path: Path) -> None:
+    """Positive control: the refusal test must not pass because nothing materializes.
+
+    With a ledger inside the committed ceiling the same path must materialize the
+    run and return its path. Without this, a completion function that never
+    materialized anything would satisfy the refusal test for the wrong reason.
+    """
+    budget = modal_execution._UsageLedger()
+    budget.gpu_seconds = 1.0
+    budget.estimated_usd = 0.1
+    request = tmp_path / "request.json"
+    request.write_text(
+        json.dumps({"max_gpu_seconds": 10, "max_estimated_usd": 1}), encoding="utf-8"
+    )
+    response = {
+        "execution_id": "e" * 32,
+        "deployed_git_sha": "a" * 40,
+        "deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
+        "run_path": "runs/one",
+        "run_volume": "clipper-artifacts",
+    }
+
+    with patch.object(
+        modal_execution, "_materialize_remote_run", return_value=tmp_path / "artifact"
+    ) as materialize:
+        result = modal_execution._complete_remote_run(
+            response,
+            execution_id="e" * 32,
+            verified_git_sha="a" * 40,
+            identity=AUTHENTICATED_IDENTITIES["pipeline"],
+            budget=budget,
+            ceilings_path=request,
+            artifact_root=tmp_path,
+        )
+
+    assert result == tmp_path / "artifact"
+    materialize.assert_called_once()
+    assert materialize.call_args.kwargs["remote_run_path"] == "runs/one"
+
+
+def test_the_runner_completes_the_run_through_the_proven_function() -> None:
+    """The ordering guard: the runner must use the function the tests prove.
+
+    The behavioural tests above drive _complete_remote_run directly. If the runner
+    stopped calling it, or materialized on its own path, every one of them would
+    still pass while the enforcement was gone.
+    """
+    source = Path("src/clipper/modal_execution.py").read_text(encoding="utf-8")
+    runner = source[source.index("def run_modal_pipeline(") :]
+    assert "_complete_remote_run(" in runner
+    # and it materializes nothing on a path of its own
+    assert "_materialize_remote_run(" not in runner
+    assert runner.count("_materialize_remote_run(") == 0
+
+
 def test_an_over_budget_answer_is_refused_before_the_run_is_materialized(
     tmp_path: Path,
 ) -> None:
