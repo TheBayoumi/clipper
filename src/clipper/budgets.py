@@ -17,8 +17,14 @@ class CeilingError(ValueError):
 
 @dataclass(frozen=True)
 class Ceilings:
+    """A validated pair of ceilings. Constructing one validates both fields."""
+
     max_gpu_seconds: float
     max_estimated_usd: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "max_gpu_seconds", _limit(self.max_gpu_seconds, "max_gpu_seconds"))
+        object.__setattr__(self, "max_estimated_usd", _limit(self.max_estimated_usd, "max_estimated_usd"))
 
     def exceeded_by(self, gpu_seconds: float, estimated_usd: float) -> tuple[str, ...]:
         """Return the names of the ceilings a usage figure breaks."""
@@ -71,10 +77,8 @@ def require_usage_within_ceilings(
     return totals
 
 
-def _ceiling(request: Mapping[str, object], field: str) -> float:
-    if field not in request:
-        raise CeilingError(f"{field} is not declared; a run without it has no ceiling")
-    value = request[field]
+def _limit(value: object, field: str) -> float:
+    """The one validation both the reader and the object use."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise CeilingError(f"{field} must be a number, got {type(value).__name__}")
     try:
@@ -86,6 +90,12 @@ def _ceiling(request: Mapping[str, object], field: str) -> float:
     if number <= 0:
         raise CeilingError(f"{field} must be greater than zero, got {number!r}")
     return number
+
+
+def _ceiling(request: Mapping[str, object], field: str) -> float:
+    if field not in request:
+        raise CeilingError(f"{field} is not declared; a run without it has no ceiling")
+    return _limit(request[field], field)
 
 
 def read_ceilings(request: Mapping[str, object]) -> Ceilings:

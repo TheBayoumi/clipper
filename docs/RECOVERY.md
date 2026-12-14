@@ -73,3 +73,21 @@ how completeness was judged.
   taken from the Dec 12 17:13 creation command (2,671 bytes, 6 tests), with the
   two Dec 14 appends re-applied. Collects; five tests fail until `budgets.py` is
   brought forward.
+- `src/clipper/budgets.py`: the Dec 14 edit script re-applied on top of the Dec 13
+  base from the transcript (the `Ceilings.__post_init__` validation and the
+  single `_limit`). `tests/test_budgets.py` then passes 47 tests, which is the
+  FP-11 and FP-50 completeness test for this file.
+- `lm-format-enforcer`: installed on the first attempt; collection is now clean.
+
+## Measured against the anchors at this point
+
+- Collection: 0 errors.
+- mypy: 109 source files checked, 30 errors in 5 files. The anchor is 110 files,
+  so one source file is still missing.
+- `ruff format --check`: 429 already formatted, 24 would be reformatted. The
+  anchor is 458, so roughly 29 files are missing or not yet in final form.
+- Whole suite: failures concentrated in ten files, largest
+  `tests/test_dag_authoritative_publication.py` (136), then
+  `tests/test_approval.py` (36), `tests/test_inline_recorder.py` (26),
+  `tests/test_modal_execution_spy.py` (16), `tests/test_github_identity_refs.py`
+  (11). These are the files still at an older version than the final tree.
