@@ -190,11 +190,14 @@ def coverage_cutoff(refs: Iterable[str]) -> datetime:
         if match.group(1):
             bootstrapped = datetime.fromtimestamp(int(match.group(2)), tz=UTC)
         else:
-            newest = datetime.fromtimestamp(int(match.group(3)), tz=UTC)
-    if newest is not None:
-        return newest
-    if bootstrapped is not None:
-        return bootstrapped
+            began = datetime.fromtimestamp(int(match.group(2)), tz=UTC)
+            recovered = datetime.fromtimestamp(int(match.group(3)), tz=UTC)
+            if recovered <= began:
+                raise RecorderError(f"a coverage ref records a reversed interval: {ref}")
+            newest = recovered if newest is None else max(newest, recovered)
+    moments = [moment for moment in (newest, bootstrapped) if moment is not None]
+    if moments:
+        return max(moments)
     raise RecorderError("no coverage record exists; the invalidation history is not covered")
 
 
