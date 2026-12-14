@@ -17,6 +17,7 @@ from typing import Any
 
 from .brief import load_brief, load_explicit_targets
 from .deployment_identity import require_matching_identity
+from .deployment_identity import require_matching_identity
 from .models import VideoCandidate
 from .rights import assert_campaign_authorized, assert_video_allowed
 
@@ -255,6 +256,28 @@ def _authenticated_deployment_identities(
     return identities
 
 
+def _authenticated_deployment_identities(
+    *, model_app: str, pipeline_app: str
+) -> dict[str, dict[str, str]]:
+    """The identity records the live applications answer with, checked for completeness.
+
+    FP-07: these are what execution carries. A record missing a field is refused
+    here rather than travelling as a partial identity that compares equal to
+    another partial one.
+    """
+    identities: dict[str, dict[str, str]] = {}
+    for label, app_name in (("model", model_app), ("pipeline", pipeline_app)):
+        record = _function(app_name, "deployment_identity").remote()
+        if not isinstance(record, dict):
+            raise RuntimeError(f"{label} deployment identity is not an object: {record!r}")
+        for field in ("app", "deployed_git_sha", "deployment_run_id"):
+            value = record.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise RuntimeError(f"{label} deployment identity carries no {field}")
+        identities[label] = {str(k): str(v) for k, v in record.items()}
+    return identities
+
+
 class ProductionCallNotTerminated(RuntimeError):
     """Cancellation could not be confirmed for an exact spawned Modal call."""
 
@@ -314,6 +337,15 @@ class _UsageLedger:
         self.estimated_usd += elapsed * self._rate(
             estimated_usd_per_second, name="estimated_usd_per_second"
         )
+        ceilings = getattr(self, "ceilings", None)
+        if ceilings is not None:
+            broken = ceilings.exceeded_by(self.gpu_seconds, self.estimated_usd)
+            if broken:
+                raise UsageCeilingExceeded(
+                    "the run passed the committed request's "
+                    f"{', '.join(broken)} during execution: "
+                    f"gpu_seconds={self.gpu_seconds:.3f} estimated_usd={self.estimated_usd:.2f}"
+                )
         ceilings = getattr(self, "ceilings", None)
         if ceilings is not None:
             broken = ceilings.exceeded_by(self.gpu_seconds, self.estimated_usd)
@@ -506,6 +538,13 @@ def _invoke_remote_tracked(
     poll_seconds = float(os.getenv("CLIPPER_MODAL_SPY_POLL_SECONDS", "5"))
     if not math.isfinite(poll_seconds) or poll_seconds <= 0:
         raise ValueError("CLIPPER_MODAL_SPY_POLL_SECONDS must be finite and positive")
+    # FP-42: the poll loop retried timeouts for ever, and it charged nothing while
+    # waiting. Both are bounded here: in-flight time is charged on every timeout,
+    # and the retries stop at a ceiling instead of running until the wall clock
+    # ends the job.
+    max_poll_seconds = float(os.getenv("CLIPPER_MODAL_SPY_MAX_POLL_SECONDS", "21600"))
+    if not math.isfinite(max_poll_seconds) or max_poll_seconds <= 0:
+        raise ValueError("CLIPPER_MODAL_SPY_MAX_POLL_SECONDS must be finite and positive")
     # FP-42: the poll loop retried timeouts for ever, and it charged nothing while
     # waiting. Both are bounded here: in-flight time is charged on every timeout,
     # and the retries stop at a ceiling instead of running until the wall clock
@@ -913,6 +952,10 @@ def _acquire_remote_source(
             # FP-07/T8: the source the acquisition returned has to come from the
             # deployment this run verified, not merely from one that accepted it.
             require_matching_identity(result, deployment_identity, consumer="source acquisition")
+        if deployment_identity is not None:
+            # FP-07/T8: the source the acquisition returned has to come from the
+            # deployment this run verified, not merely from one that accepted it.
+            require_matching_identity(result, deployment_identity, consumer="source acquisition")
         if str(result.get("quality_policy")) != "highest_available_no_transcode":
             record_failure(
                 label=label,
@@ -1092,6 +1135,26 @@ def _load_ceilings(ceilings_path: Path) -> Any:
     )
 
 
+def _load_ceilings(ceilings_path: Path) -> Any:
+    """The validated ceilings the committed request declares. Absent means refuse."""
+    from .budgets import Ceilings
+
+    if not ceilings_path.is_file():
+        raise RuntimeError("the committed request is absent, so its ceilings cannot be enforced")
+    payload = json.loads(ceilings_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise RuntimeError("the committed request is not an object")
+    missing = [name for name in ("max_gpu_seconds", "max_estimated_usd") if name not in payload]
+    if missing:
+        raise RuntimeError(
+            "the committed request declares no " + ", ".join(missing) + ", so nothing is enforced"
+        )
+    return Ceilings(
+        max_gpu_seconds=float(payload["max_gpu_seconds"]),
+        max_estimated_usd=float(payload["max_estimated_usd"]),
+    )
+
+
 def _enforce_aggregate_ceilings(budget: _UsageLedger, ceilings_path: Path) -> None:
     """FP-34: acquisition and execution usage together must fit the declared ceilings.
 
@@ -1218,10 +1281,17 @@ def run_modal_pipeline(
     # rerun of the same commit keeps it. The answer names the deployment that
     # produced it, and it must be the one this run verified.
     require_matching_identity(response, identities["pipeline"], consumer="production runner")
+    # FP-07/T8: the SHA alone does not say which deployment answered, because a
+    # rerun of the same commit keeps it. The answer names the deployment that
+    # produced it, and it must be the one this run verified.
+    require_matching_identity(response, identities["pipeline"], consumer="production runner")
     remote_run_path = str(response.get("run_path") or "")
     volume_name = str(response.get("run_volume") or DEFAULT_ARTIFACT_VOLUME)
     if not remote_run_path:
         raise RuntimeError(f"Modal production runner returned no run path: {response}")
+    # FP-34: the aggregate ceiling is checked before the run is materialized, so an
+    # over-budget run produces no artifact and no verdict.
+    _enforce_aggregate_ceilings(budget, ceilings_path)
     # FP-34: the aggregate ceiling is checked before the run is materialized, so an
     # over-budget run produces no artifact and no verdict.
     _enforce_aggregate_ceilings(budget, ceilings_path)
