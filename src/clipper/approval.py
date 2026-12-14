@@ -73,6 +73,20 @@ class ApprovalEvaluation:
     rejection_reason: str | None
 
 
+@dataclass(frozen=True)
+class ApprovalEvaluation:
+    """What the comments say, and what the ledger must be told afterwards.
+
+    `newly_invalidated` holds every approval this evaluation saw superseded,
+    revoked or made unreadable by an ambiguous timestamp. The caller persists
+    them before dispatching anything, whether or not an approval survives.
+    """
+
+    current: Approval | None
+    newly_invalidated: frozenset[str]
+    rejection_reason: str | None
+
+
 def _author_id(comment: Mapping[str, object]) -> int:
     """The comment's author, or an error when the author cannot be established."""
     user = comment.get("user")
@@ -311,6 +325,100 @@ def evaluate_approval(
     return ApprovalEvaluation(chosen, frozenset(newly), None)
 
 
+def _comment_id(comment: Mapping[str, object]) -> str | None:
+    value = comment.get("id")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return str(value)
+
+
+def evaluate_approval(
+    comments: Iterable[Mapping[str, object]],
+    *,
+    owner_id: int,
+    approved_sha: str,
+    now: datetime,
+    invalidated: Collection[str],
+    max_age: timedelta = MAX_AGE,
+) -> ApprovalEvaluation:
+    """Read the comments, and report both the live approval and new invalidations."""
+    if not _COMMIT.fullmatch(approved_sha):
+        raise ApprovalError("the approved commit is not a full SHA")
+    if isinstance(owner_id, bool) or not isinstance(owner_id, int) or owner_id < 1:
+        raise ApprovalError("the owner id is not a numeric account id")
+    if now.tzinfo is None:
+        raise ApprovalError("the evaluation clock carries no timezone")
+    if not timedelta(0) < max_age <= MAX_AGE:
+        raise ApprovalError("the freshness window is fixed at 72 hours")
+
+    owned = _scoped(comments, owner_id=owner_id, approved_sha=approved_sha)
+    chosen: Approval | None = None
+    newly: set[str] = set()
+    blocked = False
+    for group in _groups(owned):
+        candidates = [c for c in group if _is_command_candidate(_body(c))]
+        if len(candidates) > 1:
+            # Two commands in the same second: their order, and so the state
+            # they leave behind, cannot be established, and neither approval can
+            # ever be trusted again.
+            # Only an approval has an approval id. A revoke's own comment id is
+            # not an approval identity and must not be recorded as one.
+            approving = [c for c in candidates if _APPROVE_BODY.fullmatch(_body(c)) is not None]
+            newly.update(i for i in map(_comment_id, approving) if i is not None)
+            chosen = None
+            blocked = True
+            continue
+        if not candidates:
+            continue
+        comment = candidates[0]
+        body = _body(comment)
+        if _APPROVE_BODY.fullmatch(body) is not None:
+            try:
+                approval = parse_approval(comment, owner_id=owner_id, approved_sha=approved_sha)
+            except ApprovalError:
+                if chosen is not None:
+                    newly.add(chosen.approval_id)
+                chosen = None
+                blocked = True
+            else:
+                if chosen is not None:
+                    newly.add(chosen.approval_id)
+                chosen = approval
+                blocked = False
+            continue
+        revoke = _REVOKE_BODY.fullmatch(body)
+        if revoke is not None:
+            if chosen is not None and revoke.group(1) == chosen.approval_id:
+                newly.add(chosen.approval_id)
+                chosen = None
+                blocked = False
+            continue
+        if chosen is not None:
+            newly.add(chosen.approval_id)
+        chosen = None
+        blocked = True
+    if blocked:
+        return ApprovalEvaluation(
+            None, frozenset(newly), "a newer owner command is malformed or its order is unknown"
+        )
+    if chosen is None:
+        return ApprovalEvaluation(
+            None, frozenset(newly), "the owner has no current approval for this commit"
+        )
+    if chosen.approval_id in set(invalidated):
+        return ApprovalEvaluation(None, frozenset(newly), "the approval is recorded as invalidated")
+    age = now - chosen.created_at
+    if age < timedelta(0):
+        return ApprovalEvaluation(
+            None, frozenset(newly), "the owner's approval is dated in the future"
+        )
+    if age > max_age:
+        return ApprovalEvaluation(
+            None, frozenset(newly), "the owner's approval is older than the freshness window"
+        )
+    return ApprovalEvaluation(chosen, frozenset(newly), None)
+
+
 def current_approval(
     comments: Iterable[Mapping[str, object]],
     *,
@@ -323,8 +431,8 @@ def current_approval(
     """The one live owner approval for this commit, or an error.
 
     A thin wrapper over evaluate_approval for callers that only need the
-    approval. It raises the rejection reason, and the caller that must record
-    the invalidations uses evaluate_approval directly.
+    approval. It raises the rejection reason, and a caller that must record the
+    invalidations uses evaluate_approval directly.
     """
     evaluation = evaluate_approval(
         comments,

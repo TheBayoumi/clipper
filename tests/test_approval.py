@@ -295,3 +295,64 @@ def test_the_approval_id_satisfies_the_record_contract() -> None:
                 "observed_at": NOW.isoformat(),
             }
         )
+
+
+def evaluate(comments: list[dict[str, object]], **changes: object) -> approval.ApprovalEvaluation:
+    arguments: dict[str, object] = {
+        "owner_id": OWNER,
+        "approved_sha": SHA,
+        "now": NOW,
+        "invalidated": frozenset(),
+    }
+    arguments.update(changes)
+    return approval.evaluate_approval(comments, **arguments)  # type: ignore[arg-type]
+
+
+def test_a_revoke_reports_the_approval_the_ledger_must_record() -> None:
+    revoke = comment(
+        "/clipper revoke-production approval_id=3011223344",
+        comment_id=3011223404,
+        created=NOW - timedelta(minutes=10),
+    )
+
+    evaluation = evaluate([comment(), revoke])
+
+    assert evaluation.current is None
+    assert evaluation.newly_invalidated == frozenset({"3011223344"})
+    assert evaluation.rejection_reason == "the owner has no current approval for this commit"
+
+
+def test_a_superseding_approval_reports_the_one_it_replaced() -> None:
+    second = comment(comment_id=3011223403, created=NOW - timedelta(minutes=2))
+
+    evaluation = evaluate([comment(), second])
+
+    assert evaluation.current is not None
+    assert evaluation.current.approval_id == "3011223403"
+    assert evaluation.newly_invalidated == frozenset({"3011223344"})
+
+
+def test_an_ambiguous_pair_reports_only_the_approval_identity() -> None:
+    stamp = NOW - timedelta(minutes=30)
+    approving = comment(comment_id=3011223413, created=stamp, updated=stamp)
+    revoking = comment(
+        "/clipper revoke-production approval_id=3011223413",
+        comment_id=3011223414,
+        created=stamp,
+        updated=stamp,
+    )
+
+    evaluation = evaluate([approving, revoking])
+
+    assert evaluation.current is None
+    # The revoke's own comment id is not an approval identity.
+    assert evaluation.newly_invalidated == frozenset({"3011223413"})
+
+
+def test_a_clean_approval_invalidates_nothing() -> None:
+    assert evaluate([comment()]).newly_invalidated == frozenset()
+
+
+def test_a_structurally_malformed_comment_record_refuses_the_evaluation() -> None:
+    with pytest.raises(approval.ApprovalError, match="structurally malformed"):
+        current([comment(), "not a comment"])  # type: ignore[list-item]

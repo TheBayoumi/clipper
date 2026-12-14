@@ -84,6 +84,18 @@ def _approval(payload: Mapping[str, object]) -> str:
     return value
 
 
+def reservation_ref(approval_id: str) -> str:
+    """The one reservation ref that belongs to an approval."""
+    _approval({"approval_id": approval_id})
+    return f"refs/clipper-mints/production-request/{approval_id}"
+
+
+def reservation_ref(approval_id: str) -> str:
+    """The one reservation ref that belongs to an approval."""
+    _approval({"approval_id": approval_id})
+    return f"refs/clipper-mints/production-request/{approval_id}"
+
+
 def _count(payload: Mapping[str, object], name: str) -> int:
     value = payload.get(name)
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -201,6 +213,34 @@ class GrantRecord:
             "max_gpu_seconds": self.max_gpu_seconds,
             "max_estimated_usd": self.max_estimated_usd,
         }
+
+    def reservation_belongs_to_approval(self) -> bool:
+        """Whether the grant names the reservation of its own approval."""
+        return self.reservation_ref == reservation_ref(self.approval_id)
+
+    def check_binding(self) -> None:
+        """Refuse a grant that names another approval's reservation."""
+        if not self.reservation_belongs_to_approval():
+            raise RecordError("the grant does not name the reservation of its own approval")
+
+    def check_binding(self) -> None:
+        """Refuse a grant that names another approval's reservation."""
+        if not self.reservation_belongs_to_approval():
+            raise RecordError("the grant does not name the reservation of its own approval")
+
+    def reservation_belongs_to_approval(self) -> bool:
+        """Whether the grant names the reservation of its own approval."""
+        return self.reservation_ref == reservation_ref(self.approval_id)
+
+    def check_binding(self) -> None:
+        """Refuse a grant that names another approval's reservation."""
+        if not self.reservation_belongs_to_approval():
+            raise RecordError("the grant does not name the reservation of its own approval")
+
+    def check_binding(self) -> None:
+        """Refuse a grant that names another approval's reservation."""
+        if not self.reservation_belongs_to_approval():
+            raise RecordError("the grant does not name the reservation of its own approval")
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, object]) -> GrantRecord:
