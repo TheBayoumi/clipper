@@ -226,6 +226,25 @@ class DagStore:
             self._private_directory(directory)
             self._protect_artifacts(directory)
 
+    def record_partition_decision(self, record: dict[str, object]) -> Path:
+        """Persist one editorial partition decision so it outlives the invocation.
+
+        FP-43: the decision to repartition - or to refuse to - must be inspectable
+        after the exception and the invocation that produced it have finished. The
+        store only writes what it is given; it does not decide anything, and a
+        write that fails raises rather than being swallowed.
+        """
+        stage = str(record.get("stage") or "unknown")
+        identifier = str(record.get("decision_id") or uuid.uuid4().hex)
+        path = (
+            self.root
+            / "partition-decisions"
+            / self._stage_directory_name(stage)
+            / (f"{identifier}.json")
+        )
+        self._write_json(path, record)
+        return path
+
     def _write_json(self, path: Path, payload: object) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")

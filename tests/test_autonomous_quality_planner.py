@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -507,3 +509,142 @@ def test_quality_windows_fail_closed_on_runtime_capacity_before_retry_loop(tmp_p
 
     quality_calls = [task for task in provider.calls if task.startswith("quality_windows:")]
     assert len(quality_calls) == 1
+
+
+class _CapacityEditorial:
+    """Refuses the first editorial call for capacity, then answers inside the range it was given."""
+
+    identity = FakeEditorial.identity
+
+    def __init__(self, always: bool = False) -> None:
+        self.always = always
+        self.refused = False
+
+    def complete_json(
+        self, *, task: str, payload: dict[str, Any]
+    ) -> ProviderResult[dict[str, Any]]:
+        if task.startswith("semantic_cores:"):
+            if self.always or not self.refused:
+                self.refused = True
+                raise EditorialCapacityError(
+                    "synthetic capacity",
+                    details={"reason": "capacity_rejected", "input_tokens": 40000},
+                )
+            start_ref, end_ref = task.split(":", 1)[1].split("-")
+            start = int(start_ref[1:])
+            end = int(end_ref[1:])
+            mid = start + (end - start) // 2
+            return ProviderResult(
+                value={
+                    "cores": [
+                        {
+                            "core_id": "model-a",
+                            "start_word_id": f"w{mid:07d}",
+                            "end_word_id": f"w{mid:07d}",
+                            "semantic_summary": "source-grounded event",
+                            "editorial_reason": "complete source-grounded idea",
+                            "confidence": 0.95,
+                        }
+                    ]
+                },
+                model=self.identity,
+                usage=_usage(),
+            )
+        if task.startswith("narrative_envelope:"):
+            core = payload["core"]
+            words = payload["source_context_words"]
+            core_start = float(core["source_start"])
+            core_end = float(core["source_end"])
+            refs = [word["word_ref"] for word in words]
+            start_ref = next(
+                word["word_ref"] for word in words if float(word["source_start"]) == core_start
+            )
+            end_ref = next(
+                word["word_ref"]
+                for word in reversed(words)
+                if float(word["source_start"]) < core_end
+            )
+            assert start_ref in refs and end_ref in refs
+            return ProviderResult(
+                value={
+                    "envelope_id": "model-envelope",
+                    "core_id": core["core_id"],
+                    "start_word_id": start_ref,
+                    "end_word_id": end_ref,
+                    "required_prior_context": "setup",
+                    "required_followup_context": "payoff",
+                    "setup_resolved": True,
+                    "payoff_resolved": True,
+                    "reference_resolution": ["reference resolved"],
+                    "confidence": 0.94,
+                },
+                model=self.identity,
+                usage=_usage(),
+            )
+        return FakeEditorial().complete_json(task=task, payload=payload)
+
+
+def _wide_plan(planner: AutonomousQualityPlanner, timeline: CanonicalTimeline) -> Any:
+    return planner.plan(
+        timeline,
+        multimodal=None,
+        modality_profile=None,
+        campaign_context={},
+        relevant_policy={},
+        min_seconds=2.0,
+        max_seconds=12.0,
+    )
+
+
+def test_a_repartition_decision_is_persisted_and_survives_the_call(tmp_path: Path) -> None:
+    """FP-43: the decision must be inspectable after the invocation has finished.
+
+    The planner decides; the store only writes what it is given. The record is read
+    back off disk after plan() returns, which is what "inspectable afterwards" has
+    to mean.
+    """
+    root = tmp_path / "dag"
+    planner = AutonomousQualityPlanner(_CapacityEditorial(), DagStore(root))
+
+    result = _wide_plan(planner, _timeline())
+
+    records = sorted((root / "partition-decisions").rglob("*.json"))
+    assert records, "no partition decision was persisted"
+    payload = json.loads(records[0].read_text(encoding="utf-8"))
+    assert payload["decision"] == "selected"
+    assert payload["stage"]
+    assert payload["capacity_details"]["input_tokens"] == 40000
+    assert payload["ranges"], "the recorded decision carries no ranges"
+    assert result.cores
+
+
+def test_a_refused_repartition_is_persisted_before_the_error_leaves(tmp_path: Path) -> None:
+    """FP-43: a refusal is a decision, and it outlives the exception that carried it."""
+    root = tmp_path / "dag"
+    planner = AutonomousQualityPlanner(_CapacityEditorial(always=True), DagStore(root))
+
+    with pytest.raises(AutonomousPlanningError):
+        _plan(planner, _timeline())
+
+    records = sorted((root / "partition-decisions").rglob("*.json"))
+    assert records, "the refusal was not persisted"
+    payload = json.loads(records[0].read_text(encoding="utf-8"))
+    assert payload["decision"] == "refused"
+    assert payload["capacity_details"]["input_tokens"] == 40000
+
+
+def test_a_decision_that_cannot_be_persisted_stops_the_plan(tmp_path: Path) -> None:
+    """FP-43: an unwritable decision record is a failure, not a silent success."""
+    planner = AutonomousQualityPlanner(_CapacityEditorial(), DagStore(tmp_path / "dag"))
+    real_write = DagStore._write_json
+
+    def write(store: DagStore, path: Path, payload: object) -> None:
+        if "partition-decisions" in str(path):
+            raise OSError("disk full")
+        real_write(store, path, payload)
+
+    with (
+        patch.object(DagStore, "_write_json", write),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        _plan(planner, _timeline())

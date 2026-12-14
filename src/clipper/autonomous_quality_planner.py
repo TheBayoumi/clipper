@@ -368,11 +368,33 @@ class AutonomousQualityPlanner:
             except EditorialCapacityError as exc:
                 repartition = token_aware_repartition(timeline, start, end, exc.details)
                 if repartition is None:
+                    # FP-43: the refusal is a decision too, and it is recorded before
+                    # the error leaves this frame, so it survives the invocation.
+                    self.dag.record_partition_decision(
+                        {
+                            "stage": stage,
+                            "decision": "refused",
+                            "reason": "smallest source-grounded semantic interval exceeds capacity",
+                            "capacity_details": dict(exc.details),
+                            "source_start": timeline.words[start].source_start,
+                            "source_end": timeline.words[end - 1].source_end,
+                        }
+                    )
                     raise AutonomousPlanningError(
                         "smallest source-grounded semantic interval exceeds editorial capacity: "
                         f"{stage}: {exc}"
                     ) from exc
-                print(json.dumps(repartition.telemetry(stage=stage), sort_keys=True))
+                telemetry = repartition.telemetry(stage=stage)
+                self.dag.record_partition_decision(
+                    {
+                        "stage": stage,
+                        "decision": "selected",
+                        "capacity_details": dict(exc.details),
+                        "ranges": [list(item) for item in repartition.ranges],
+                        "telemetry": telemetry,
+                    }
+                )
+                print(json.dumps(telemetry, sort_keys=True))
                 work[0:0] = list(repartition.ranges)
                 continue
             parsed = semantic_cores_from_payload(timeline, result)
