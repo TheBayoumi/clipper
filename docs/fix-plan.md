@@ -8,8 +8,23 @@ requalified against the reconstructed tree at a812ba56; Stage 4 continues from
 | --- | --- | --- |
 | 1-3 | Contracts as reviewed | Requalified at a812ba56 (0 P1, 0 P2) |
 | 4.1 | FP-28 authority attribution | Accepted and closed: pre-root lines refused; authority requires the root call id |
-| 4.2 | FP-43 | Not started |
+| 4.2 | FP-43 | Two of three layers closed; the persisted decision is open |
 | 4.3 | Remaining Stage 4 findings | In the order the review sets |
+
+## FP-43's three layers
+
+The reviewer separated the finding into three, and only the first two are closed.
+
+| Layer | What it must show | State |
+| --- | --- | --- |
+| Provider error details | remote termination confirmed, repartition permitted | Closed: structured fields, not message text |
+| Consumer decision | repartition selected or refused | Closed: `token_aware_repartition` returning None is a refusal; the plan is a selection |
+| Persisted execution evidence | the decision is inspectable after the exception and invocation have finished | Open |
+
+The open half is the persistence, and the constraint is explicit: reuse an
+existing lifecycle or run-evidence mechanism, do not add a telemetry subsystem.
+The planner currently prints `repartition.telemetry(stage=...)` and keeps no
+record of its own, so the decision is not inspectable afterwards except in a log.
 
 ## How each item is closed
 
