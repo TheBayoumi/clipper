@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 import json
-from http.client import BadStatusLine, IncompleteRead, LineTooLong, UnknownProtocol
+from http.client import IncompleteRead
 from unittest.mock import Mock
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
