@@ -194,15 +194,12 @@ class ModalExecutionSpy:
             line_call_id = self._function_call_id(line)
             if self.root_function_call_id is not None:
                 return line_call_id == self.root_function_call_id
-            # FP-28: before the root call id is known, a pipeline line is attributed
-            # only when it names no call at all and carries this run's execution id.
-            # A line that names another call is refused in every state, because a
-            # matching execution id says which run it belongs to, not which call.
-            if line_call_id is not None:
-                return False
-            return self.execution_id is not None and (
-                str(payload.get("execution_id") or "") == self.execution_id
-            )
+            # FP-28: before the root call id is known there is no authority to
+            # attribute anything to. A matching execution id says which run a line
+            # belongs to, never which call, so a pre-root pipeline line is refused
+            # rather than attributed - otherwise the window before the root call is
+            # known is a window in which unattributable lines are accepted.
+            return False
         if self.execution_id is None:
             return False
         return str(payload.get("execution_id") or "") == self.execution_id

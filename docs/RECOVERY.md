@@ -331,3 +331,24 @@ legitimise an accidental deletion. `--write` is run by hand and the change is
 reviewed in the same commit as the addition, removal or rename that caused it.
 Proof: hiding `src/clipper/production_request.py` fails
 `test_every_expected_path_is_present`; restoring it passes.
+
+## Requalification
+
+Stage 1-3 requalified by the reviewer at a812ba56: 0 P1, 0 P2, recovery backlog
+empty. Its stated limitation, recorded here rather than softened: the
+requalification rests on the cumulative review, the reported test results, the
+mutation evidence and the restored inventory, and establishes acceptance against
+the reviewed behavioural contracts, not byte-for-byte equivalence to the lost
+tree.
+
+FP-34 closed behaviourally, which is what it took: four tests and five killed
+mutations - the call deleted, the refusal swallowed, the runner materializing on
+its own path, the completion function never materializing, and the duplicate call
+removed.
+
+Stage 4.1 FP-28's pre-root gap is closed: before the root call id is known there
+is no authority to attribute anything to, so a pre-root pipeline line is refused
+rather than attributed. Nothing in the suite depended on the old behaviour, which
+is itself the finding - the window existed and no test looked at it.
+test_a_pipeline_line_before_the_root_call_is_known_is_not_attributed fails when
+the old branch is restored.

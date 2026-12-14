@@ -922,3 +922,35 @@ def test_a_pipeline_line_without_the_root_call_id_cannot_start_an_editorial_call
 
         assert spy.summary()["active_editorial_calls"] == []
         assert spy.abort_reason is None
+
+
+def test_a_pipeline_line_before_the_root_call_is_known_is_not_attributed(
+    tmp_path: Path,
+) -> None:
+    """FP-28: before the root call id is known there is no authority to attribute to.
+
+    A pre-root pipeline line that carries this run's execution id and no call id
+    used to be attributed to the run. A matching execution id says which run a
+    line belongs to, never which call, so the window before the root call is known
+    must not be a window in which unattributable lines are accepted.
+    """
+    module = _module()
+    spy = module.ModalExecutionSpy(
+        ("clipper-production-pipeline",),
+        tmp_path / "pre-root.ndjson",
+        execution_id="exec-123",
+    )
+
+    spy._record(
+        "clipper-production-pipeline",
+        '{"event":"editorial_remote_call_start","execution_id":"exec-123",'
+        '"invocation_id":"inv-1","producer_lifecycle_id":"producer-a",'
+        '"task":"source_hazards:x"}',
+    )
+
+    summary = spy.summary()
+    assert summary["active_editorial_calls"] == []
+    assert spy.abort_reason is None
+    # refused, not merely non-authoritative: the line is not seen or counted at all
+    assert summary["events_seen"] == 0
+    assert summary["diagnostic_event_counts"] == {}
