@@ -1155,3 +1155,88 @@ def test_a_stalled_publication_does_not_hold_up_the_safety_path(
     assert followers, "the log followers never started"
     assert elapsed < 8.0, f"run() waited on the stalled publication for {elapsed:.1f}s"
     assert exit_code == 3
+
+
+def test_a_vision_generation_that_starts_after_the_pipeline_terminal_reopens_the_barrier(
+    tmp_path: Path,
+) -> None:
+    """FP-30: the producer set is not complete while another stream can still start work."""
+    module = _module()
+    spy = module.ModalExecutionSpy(
+        ("clipper-open-editor", "clipper-production-pipeline"),
+        tmp_path / "late-vision.ndjson",
+        execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
+    )
+    spy._record(
+        "clipper-production-pipeline",
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_model_ready","execution_id":"exec-123",'
+        '"placement_policy":"local"}',
+    )
+    spy._record(
+        "clipper-production-pipeline",
+        'fc-ROOT {"execution_id":"exec-123","event":"production_cycle_terminal","execution_id":"exec-123",'
+        '"status":"PASS","pipeline_status":"SUCCESS"}',
+    )
+    assert spy.wait_for_producer_barrier(timeout_seconds=0.1) is True
+
+    spy._record(
+        "clipper-open-editor",
+        "2026-09-11T13:00:02Z fc-VISION2 "
+        'fc-ROOT {"execution_id":"exec-123","event":"vision_generation_start","execution_id":"exec-123",'
+        '"worker_lifecycle_id":"vision-2","task":"source_policy_visual_scout",'
+        '"attempt":1,"frames":8}',
+    )
+
+    assert spy.wait_for_producer_barrier(timeout_seconds=0.1) is False
+    assert len(spy.summary()["active_vision_generations"]) == 1
+
+    spy._record(
+        "clipper-open-editor",
+        "2026-09-11T13:00:03Z fc-VISION2 "
+        'fc-ROOT {"execution_id":"exec-123","event":"vision_inference_error","execution_id":"exec-123",'
+        '"worker_lifecycle_id":"vision-2","task":"source_policy_visual_scout",'
+        '"error_type":"InputCancellation"}',
+    )
+    assert spy.wait_for_producer_barrier(timeout_seconds=0.1) is True
+
+
+def test_the_barrier_can_see_whether_each_stream_completed(tmp_path: Path, monkeypatch) -> None:
+    """FP-30: stream completion is evidence the barrier reads, not a follower secret."""
+    module = _module()
+    spy = module.ModalExecutionSpy(
+        ("clipper-open-editor",),
+        tmp_path / "streams.ndjson",
+        execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
+    )
+
+    class _Process:
+        stdout = iter(())
+        returncode = 0
+
+        def wait(self) -> int:
+            return 0
+
+        def poll(self) -> int:
+            return 0
+
+        def terminate(self) -> None:
+            return None
+
+    monkeypatch.setattr(module.subprocess, "Popen", lambda *_a, **_k: _Process())
+    spy.stop.set()
+    spy._follow("clipper-open-editor")
+
+    assert spy.summary()["stream_state"] == {"clipper-open-editor": "completed"}
+
+    spy2 = module.ModalExecutionSpy(
+        ("clipper-open-editor",),
+        tmp_path / "streams2.ndjson",
+        execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
+    )
+    monkeypatch.setattr(module.subprocess, "Popen", lambda *_a, **_k: _Process())
+    spy2._follow("clipper-open-editor")
+
+    assert spy2.summary()["stream_state"] == {"clipper-open-editor": "aborted"}

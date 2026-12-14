@@ -84,6 +84,9 @@ class ModalExecutionSpy:
         self._publish_requested = threading.Event()
         self._publisher_stop = threading.Event()
         self._publisher: threading.Thread | None = None
+        # FP-30: stream state is evidence the barrier can read, not something
+        # only the follower knows.
+        self._stream_state: dict[str, str] = {app: "open" for app in apps}
         self.started_at = datetime.now(UTC).isoformat()
         self._last_request_plan_signature: tuple[object, ...] | None = None
         self._active_editorial_calls: dict[str, tuple[str, str, float]] = {}
@@ -854,7 +857,10 @@ class ModalExecutionSpy:
                             self._reconcile_recoverable_editorial_calls(
                                 self._current_editorial_producer_lifecycle_id
                             )
-                if self._terminal_event is None and name == "vision_generation_start":
+                # FP-30: a generation that starts after the pipeline terminal is
+                # still a producer with work outstanding, so it is tracked and
+                # keeps the barrier closed until its own terminal arrives.
+                if name == "vision_generation_start":
                     if not invocation_id:
                         violation = (
                             f"vision producer start omitted function-call identity: {compact}"
@@ -940,12 +946,16 @@ class ModalExecutionSpy:
                 self._record(app, line.rstrip("\n"))
             process.wait()
             if not self.stop.is_set():
+                self._stream_state[app] = "aborted"
                 self._set_abort(
                     f"Modal log follower exited before explicit stop: app={app} "
                     f"returncode={process.returncode}"
                 )
+            else:
+                self._stream_state[app] = "completed"
         except BaseException as exc:
             if not self.stop.is_set():
+                self._stream_state[app] = "aborted"
                 rendered = f"{app}: {type(exc).__name__}: {exc}"
                 with self.lock:
                     self.stream_errors.append(rendered)
@@ -1056,6 +1066,7 @@ class ModalExecutionSpy:
             "active_vision_generations": active_vision,
             "diagnostic_event_counts": self._diagnostic_event_counts,
             "pipeline_cycle_started": self._pipeline_cycle_started,
+            "stream_state": dict(self._stream_state),
             "terminal_seen": self._terminal_event is not None,
             "terminal_event": self._terminal_event,
             "terminal_seen_at_monotonic": self._terminal_seen_at,

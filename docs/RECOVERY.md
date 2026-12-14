@@ -545,3 +545,28 @@ by checking that fields exist: the speaking test runs the real
 every field of the request the consumer supplies survives unchanged, with the
 media digest replaced by the locally computed one.
 
+### FP-30, the cross-stream half
+
+The review's counterexample: the pipeline terminal arrives, no vision generation is
+visible, the barrier passes, and a vision start then arrives from the model log
+stream. The root-cycle ordering is valid in that sequence and the vision
+producer's terminality is still unestablished.
+
+Two things are built:
+- a vision generation that starts after the pipeline terminal is tracked instead
+  of ignored, so it keeps the barrier closed until its own terminal arrives;
+- every stream's state is recorded (`open`, `completed`, `aborted`) in the
+  summary, so stream completion is evidence the barrier can read rather than
+  something only the follower knows.
+
+The mutation and the test: restoring the old `if self._terminal_event is None`
+guard fails
+test_a_vision_generation_that_starts_after_the_pipeline_terminal_reopens_the_barrier.
+
+Still open, and it needs a decision rather than more code: the review requires the
+barrier to wait on stream termination per producer. The watchdog calls the barrier
+while its followers are still following, so a barrier that requires every stream to
+have ended would time out on a healthy run. The evidence exists now; what is
+missing is the rule for when a stream counts as complete without waiting for
+`modal app logs --follow` to exit.
+
