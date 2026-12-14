@@ -17,7 +17,9 @@ in it.
 | 4.3 | FP-27 | Closed and accepted |
 | 4.4 | FP-30 | Closed and accepted: the barrier reconciles against a sealed producer inventory carried by the root result |
 | 4.5 | FP-26 | Closed and accepted: local inputs build the manifest, remote evidence is allowlisted, the response digest is computed here |
-| 5 | FP-54 -> FP-22; FP-36 (editorial lifecycle terminality) | Not started, 3 items |
+| 5.1 | FP-54 | Closed: closure is terminality by identity; reconciliation validates the relationship and never closes the original |
+| 5.2 | FP-22 | Open: needs FP-54's semantics |
+| 5.3 | FP-36 | Open |
 | 6 | FP-16, FP-25, FP-18, FP-37, FP-21, FP-44, FP-19, FP-51, FP-38, FP-39, FP-40+41, FP-20 (artifact and media binding) | Not started, 12 items |
 | 7 | FP-14 -> FP-13 -> FP-12 -> FP-09 (review gate and push path) | Not started, 4 items |
 | Closeout | Whole-stage review, push, CI green, backup | Not started |

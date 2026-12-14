@@ -611,3 +611,54 @@ test_a_vision_generation_that_starts_after_the_pipeline_terminal_reopens_the_bar
 closed with the inventory naming V2 and no start yet, closed again once the start
 arrives, open only after its terminal.
 
+## FP-54: terminality and reconciliation are separate facts
+
+The defect: `scripts/validate_editorial_lifecycle.py` credited the original
+invocation as closed from a recoverable application result plus a replacement
+producer's start. The replacement's success says nothing about the original, and
+the production gate consumed that verdict.
+
+The review ruled route (a) after a collision I could not settle from the tree:
+the validator refused a record set where the original had both an authoritative
+terminal and a reconciliation ("editorial invocation was both producer-terminal
+and restart-reconciled"), because reconciliation was written to be a substitute
+for a terminal. Under FP-54 it is a bridge, not a substitute, and the two may
+coexist.
+
+What changed:
+- the mutual-exclusion rule is gone; the reconciliation block still validates the
+  relationship - identities, task, execution id, replacement lifecycle;
+- closure is terminality by invocation identity: every start needs its own
+  terminal, and a terminal without a start is refused. Reconciliation contributes
+  nothing to closure;
+- the spy no longer removes a reconciled invocation from unresolved producer
+  state, so the barrier stays closed until the original's own terminal arrives;
+- a delayed terminal for a reconciled original is matched rather than rejected,
+  because the original's lifecycle state is retained;
+- a reconciled-but-unterminated original does not abort the pipeline terminal; it
+  keeps the barrier closed, which is what the review asked for.
+
+The mutations and the tests they kill:
+- reconciliation closing the original again in the validator: fails
+  test_lifecycle_gate_refuses_a_reconciliation_with_no_terminal_for_the_original.
+- reconciliation removing the original from unresolved state in the spy: fails
+  three tests, including
+  test_the_barrier_does_not_pass_while_a_reconciled_original_is_unresolved.
+- a reconciled original aborting the terminal again: fails the same barrier test.
+
+Tests corrected with the rule, named as behavioural corrections rather than
+fixture maintenance:
+- test_lifecycle_gate_accepts_exact_hilp129_recoverable_restart_closure asserted
+  starts == terminals + reconciled, the arithmetic FP-54 calls wrong;
+- test_lifecycle_gate_accepts_output_retry_regeneration_restart_closure asserted
+  the same shape with OUTPUT_RETRY;
+- test_lifecycle_gate_rejects_terminal_and_reconciliation_for_same_invocation
+  asserted the mutual exclusion, and is now
+  test_lifecycle_gate_accepts_a_terminal_alongside_a_reconciliation;
+- test_spy_reconciles_hilp129_orphan_only_after_recoverable_result_and_replacement
+  expected reconciliation alone to close the original.
+
+The HILP-129 limitation stands as the review stated it: if the original's terminal
+is permanently lost, that execution now fails closed rather than passing on
+replacement success.
+

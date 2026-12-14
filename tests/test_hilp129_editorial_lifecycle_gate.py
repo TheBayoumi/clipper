@@ -97,6 +97,7 @@ def _hilp129_records() -> tuple[list[dict], dict]:
             _start("inv-old", "producer-a"),
             _application_result("inv-old"),
             reconciliation,
+            _terminal("inv-old", "producer-a"),
             _start("inv-new", "producer-b"),
             _terminal("inv-new", "producer-b"),
         ],
@@ -121,11 +122,12 @@ def test_lifecycle_gate_accepts_normal_one_to_one_terminal_closure() -> None:
 def test_lifecycle_gate_accepts_exact_hilp129_recoverable_restart_closure() -> None:
     records, reconciliation = _hilp129_records()
     result = validate_editorial_call_closure(
-        summary=_summary(starts=2, terminals=1, reconciliations=[reconciliation]),
+        summary=_summary(starts=2, terminals=2, reconciliations=[reconciliation]),
         records=records,
     )
     assert result["reconciled_invocation_ids"] == ["inv-old"]
-    assert result["starts"] == result["terminals"] + result["reconciled"]
+    # FP-54: closure is terminality by identity; the reconciliation does not add to it.
+    assert result["starts"] == result["terminals"]
 
 
 def test_lifecycle_gate_accepts_output_retry_regeneration_restart_closure() -> None:
@@ -139,7 +141,7 @@ def test_lifecycle_gate_accepts_output_retry_regeneration_restart_closure() -> N
             event["error_type"] = "EditorialOutputInvalid"
             event["recovery_action"] = "REGENERATE"
     result = validate_editorial_call_closure(
-        summary=_summary(starts=2, terminals=1, reconciliations=[reconciliation]),
+        summary=_summary(starts=2, terminals=2, reconciliations=[reconciliation]),
         records=records,
     )
     assert result["reconciled_invocation_ids"] == ["inv-old"]
@@ -206,7 +208,7 @@ def test_lifecycle_gate_rejects_unsafe_reconciliation(mutator, message: str) -> 
         validate_editorial_call_closure(
             summary=_summary(
                 starts=2,
-                terminals=1,
+                terminals=2,
                 reconciliations=mutated_reconciliations,
             ),
             records=mutated,
@@ -219,31 +221,76 @@ def test_lifecycle_gate_rejects_unknown_unmatched_start() -> None:
         _start("inv-new", "producer-b"),
         _terminal("inv-new", "producer-b"),
     ]
-    with pytest.raises(RuntimeError, match="not one-to-one closed"):
+    with pytest.raises(RuntimeError, match="no authoritative terminal for the original producer"):
         validate_editorial_call_closure(
             summary=_summary(starts=2, terminals=1, reconciliations=[]),
             records=records,
         )
 
 
-def test_lifecycle_gate_rejects_terminal_and_reconciliation_for_same_invocation() -> None:
+def test_lifecycle_gate_accepts_a_terminal_alongside_a_reconciliation() -> None:
+    """FP-54: terminality and reconciliation are separate facts and may coexist."""
     reconciliation = _reconciliation("inv-old", "producer-a", "producer-b")
     records = [
         _start("inv-old", "producer-a"),
-        _terminal("inv-old", "producer-a"),
         _application_result("inv-old"),
         reconciliation,
+        _terminal("inv-old", "producer-a"),
         _start("inv-new", "producer-b"),
         _terminal("inv-new", "producer-b"),
     ]
-    with pytest.raises(RuntimeError, match="both producer-terminal and restart-reconciled"):
-        validate_editorial_call_closure(
-            summary=_summary(starts=2, terminals=2, reconciliations=[reconciliation]),
-            records=records,
-        )
+
+    result = validate_editorial_call_closure(
+        summary=_summary(starts=2, terminals=2, reconciliations=[reconciliation]),
+        records=records,
+    )
+
+    assert result["reconciled_invocation_ids"] == ["inv-old"]
+    assert result["starts"] == result["terminals"]
 
 
 def test_production_workflow_uses_reconciliation_aware_lifecycle_gate() -> None:
     workflow = Path(".github/workflows/production-pipeline.yml").read_text(encoding="utf-8")
     assert workflow.count("validate_editorial_call_closure(summary=summary, records=records)") == 1
     assert "call_terminals != call_starts" not in workflow
+
+
+def test_lifecycle_gate_refuses_a_reconciliation_with_no_terminal_for_the_original() -> None:
+    """FP-54: a recoverable result and a replacement start do not close the original."""
+    reconciliation = _reconciliation("inv-old", "producer-a", "producer-b")
+    records = [
+        _start("inv-old", "producer-a"),
+        _application_result("inv-old"),
+        reconciliation,
+        _start("inv-new", "producer-b"),
+        _terminal("inv-new", "producer-b"),
+    ]
+
+    with pytest.raises(RuntimeError, match="no authoritative terminal for the original"):
+        validate_editorial_call_closure(
+            summary=_summary(starts=2, terminals=1, reconciliations=[reconciliation]),
+            records=records,
+        )
+
+
+def test_lifecycle_gate_still_validates_the_replacement_relationship() -> None:
+    """Reconciliation keeps its own job: the two lifecycles must relate correctly."""
+    reconciliation = _reconciliation("inv-old", "producer-a", "producer-b")
+    records = [
+        _start("inv-old", "producer-a"),
+        _application_result("inv-old"),
+        reconciliation,
+        _terminal("inv-old", "producer-a"),
+        _start("inv-new", "producer-b"),
+        _terminal("inv-new", "producer-b"),
+    ]
+    wrong_task = [dict(event) for event in records]
+    for event in wrong_task:
+        if event.get("event") == "editorial_remote_call_reconciled":
+            event["task"] = "source_hazards:y"
+
+    with pytest.raises(RuntimeError, match="task does not match"):
+        validate_editorial_call_closure(
+            summary=_summary(starts=2, terminals=2, reconciliations=[wrong_task[2]]),
+            records=wrong_task,
+        )

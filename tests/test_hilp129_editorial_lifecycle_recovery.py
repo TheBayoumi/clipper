@@ -57,7 +57,11 @@ def test_spy_reconciles_hilp129_orphan_only_after_recoverable_result_and_replace
 
     summary = spy.summary()
     assert spy.abort_reason is None
-    assert summary["active_editorial_calls"] == ["inv-new"]
+    # FP-54: reconciliation does not close the original. It stays unresolved until
+    # its own authoritative terminal arrives, so the barrier cannot pass on the
+    # replacement's success.
+    assert summary["active_editorial_calls"] == ["inv-new", "inv-old"]
+    assert [item["invocation_id"] for item in summary["reconciled_editorial_calls"]] == ["inv-old"]
     assert len(summary["reconciled_editorial_calls"]) == 1
     reconciled = summary["reconciled_editorial_calls"][0]
     assert reconciled["invocation_id"] == "inv-old"
@@ -71,7 +75,8 @@ def test_spy_reconciles_hilp129_orphan_only_after_recoverable_result_and_replace
         '"invocation_id":"inv-new","producer_lifecycle_id":"producer-b",'
         '"task":"source_hazards:w0000000-w0012594","status":"CAPACITY_REJECTED"}',
     )
-    assert spy.summary()["active_editorial_calls"] == []
+    # FP-54: the replacement's own terminal closes the replacement, not the original.
+    assert spy.summary()["active_editorial_calls"] == ["inv-old"]
 
 
 def test_spy_does_not_reconcile_unknown_orphan_on_producer_replacement(
@@ -165,3 +170,84 @@ def test_spy_rejects_terminal_from_wrong_producer_lifecycle(tmp_path: Path) -> N
     )
     assert spy.abort_reason is not None
     assert "lifecycle does not match" in spy.abort_reason
+
+
+def _reconciled_spy(tmp_path: Path, module: object) -> object:
+    spy = module.ModalExecutionSpy(
+        ("clipper-open-editor", "clipper-production-pipeline"),
+        tmp_path / "fp54.ndjson",
+        execution_id="exec-54",
+        root_function_call_id="fc-ROOT",
+    )
+    spy._record(
+        "clipper-production-pipeline",
+        '{"event":"editorial_remote_call_start","execution_id":"exec-54","function_call_id":"fc-ROOT",'
+        '"invocation_id":"inv-old","producer_lifecycle_id":"producer-a",'
+        '"task":"source_hazards:w0011662-w0012128"}',
+    )
+    spy._record(
+        "clipper-open-editor",
+        '{"event":"application_result","execution_id":"exec-54","function_call_id":"fc-ROOT",'
+        '"invocation_id":"inv-old","application_status":"CAPACITY_REJECTED",'
+        '"error_type":"EditorialCapacityError","recovery_action":"REPARTITION"}',
+    )
+    spy._record(
+        "clipper-production-pipeline",
+        '{"event":"editorial_remote_call_start","execution_id":"exec-54","function_call_id":"fc-ROOT",'
+        '"invocation_id":"inv-new","producer_lifecycle_id":"producer-b",'
+        '"task":"source_hazards:w0000000-w0012594"}',
+    )
+    return spy
+
+
+def test_a_delayed_original_terminal_closes_a_reconciled_invocation(tmp_path: Path) -> None:
+    """FP-54: a terminal arriving after reconciliation is matched, not rejected."""
+    module = _spy_module()
+    spy = _reconciled_spy(tmp_path, module)
+
+    spy._record(
+        "clipper-production-pipeline",
+        '{"event":"editorial_remote_call_terminal","execution_id":"exec-54","function_call_id":"fc-ROOT",'
+        '"invocation_id":"inv-old","producer_lifecycle_id":"producer-a",'
+        '"task":"source_hazards:w0011662-w0012128","status":"CAPACITY_REJECTED"}',
+    )
+
+    assert spy.abort_reason is None, spy.abort_reason
+    assert spy.summary()["active_editorial_calls"] == ["inv-new"]
+
+
+def test_the_barrier_does_not_pass_while_a_reconciled_original_is_unresolved(
+    tmp_path: Path,
+) -> None:
+    """FP-54: replacement success is not the original's terminal."""
+    module = _spy_module()
+    spy = _reconciled_spy(tmp_path, module)
+    from clipper import producer_inventory
+
+    producer_inventory.reset("exec-54")
+    spy.attach_producer_inventory(producer_inventory.close_admission("exec-54"))
+    spy._record(
+        "clipper-production-pipeline",
+        '{"event":"editorial_remote_call_terminal","execution_id":"exec-54","function_call_id":"fc-ROOT",'
+        '"invocation_id":"inv-new","producer_lifecycle_id":"producer-b",'
+        '"task":"source_hazards:w0000000-w0012594","status":"COMPLETE"}',
+    )
+    spy._record(
+        "clipper-production-pipeline",
+        '{"event":"production_cycle_terminal","execution_id":"exec-54","function_call_id":"fc-ROOT",'
+        '"status":"PASS","pipeline_status":"SUCCESS"}',
+    )
+
+    # The replacement terminated; the original never did, so the barrier stays shut.
+    assert spy.abort_reason is None, spy.abort_reason
+    assert spy.wait_for_producer_barrier(timeout_seconds=0.1) is False
+
+    spy._record(
+        "clipper-production-pipeline",
+        '{"event":"editorial_remote_call_terminal","execution_id":"exec-54","function_call_id":"fc-ROOT",'
+        '"invocation_id":"inv-old","producer_lifecycle_id":"producer-a",'
+        '"task":"source_hazards:w0011662-w0012128","status":"CAPACITY_REJECTED"}',
+    )
+
+    assert spy.abort_reason is None, spy.abort_reason
+    assert spy.wait_for_producer_barrier(timeout_seconds=0.1) is True

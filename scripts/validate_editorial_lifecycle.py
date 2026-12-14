@@ -144,12 +144,10 @@ def validate_editorial_call_closure(
                 f"invocation_id={invocation_id} summary={summary_fields} records={record_fields}"
             )
 
-    overlap = set(terminals_by_id) & set(reconciled_by_id)
-    if overlap:
-        raise RuntimeError(
-            "editorial invocation was both producer-terminal and restart-reconciled: "
-            f"{sorted(overlap)}"
-        )
+    # FP-54: terminality and reconciliation are separate facts. A reconciliation
+    # may coexist with an authoritative terminal for the same original invocation;
+    # it must never stand in for one. The reconciliation block above validates the
+    # relationship between the two lifecycles, which is its own job.
 
     for invocation_id, terminal in terminals_by_id.items():
         start = starts_by_id.get(invocation_id)
@@ -252,16 +250,23 @@ def validate_editorial_call_closure(
     start_ids = set(starts_by_id)
     terminal_ids = set(terminals_by_id)
     reconciled_ids = set(reconciled_by_id)
-    effectively_closed_ids = terminal_ids | reconciled_ids
-    if start_ids != effectively_closed_ids:
+    # FP-54: closure is terminality, by invocation identity. A reconciliation
+    # records how two lifecycles relate; it does not terminate anything.
+    unresolved = start_ids - terminal_ids
+    if unresolved:
         raise RuntimeError(
-            "producer-side editorial invocation IDs are not one-to-one closed: "
-            f"starts={sorted(start_ids)} terminals={sorted(terminal_ids)} "
-            f"reconciled={sorted(reconciled_ids)}"
+            "producer-side editorial invocation has no authoritative terminal for the "
+            f"original producer: unresolved={sorted(unresolved)} "
+            f"terminals={sorted(terminal_ids)} reconciled={sorted(reconciled_ids)}"
         )
-    if expected_starts != expected_terminals + len(reconciled_ids):
+    if terminal_ids - start_ids:
         raise RuntimeError(
-            "producer-side editorial lifecycle counts do not close after reconciliation: "
+            "producer-side editorial terminal has no authoritative start: "
+            f"terminals={sorted(terminal_ids - start_ids)}"
+        )
+    if expected_starts != expected_terminals:
+        raise RuntimeError(
+            "producer-side editorial lifecycle counts do not close on terminality: "
             f"starts={expected_starts} terminals={expected_terminals} "
             f"reconciled={len(reconciled_ids)}"
         )

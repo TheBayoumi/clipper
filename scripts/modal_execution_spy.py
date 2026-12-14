@@ -98,6 +98,9 @@ class ModalExecutionSpy:
         self._active_editorial_calls: dict[str, tuple[str, str, float]] = {}
         self._recoverable_editorial_results: dict[str, dict[str, str]] = {}
         self._reconciled_editorial_calls: list[dict[str, Any]] = []
+        # FP-54: reconciled but not yet terminated. These keep the barrier closed
+        # without aborting the run, because a delayed original terminal is legal.
+        self._reconciled_unresolved: set[str] = set()
         self._current_editorial_producer_lifecycle_id: str | None = None
         self._active_vision_generations: dict[str, tuple[str, int | None, int | None, float]] = {}
         self._diagnostic_event_counts: dict[str, int] = {}
@@ -326,9 +329,12 @@ class ModalExecutionSpy:
                 "replacement_producer_lifecycle_id": replacement_lifecycle_id,
                 "reason": "producer_lifecycle_replaced_after_recoverable_remote_result",
             }
-            self._active_editorial_calls.pop(invocation_id, None)
-            self._recoverable_editorial_results.pop(invocation_id, None)
+            # FP-54: the reconciliation records how the two lifecycles relate; it
+            # does not terminate the original. The original stays unresolved until
+            # its own authoritative terminal arrives, so the barrier cannot pass
+            # on replacement success alone and a delayed terminal is still matched.
             self._reconciled_editorial_calls.append(event)
+            self._reconciled_unresolved.add(invocation_id)
             self._diagnostic_event_counts["editorial_remote_call_reconciled"] = (
                 self._diagnostic_event_counts.get("editorial_remote_call_reconciled", 0) + 1
             )
@@ -830,16 +836,20 @@ class ModalExecutionSpy:
                         violation = self._validate_event(compact)
                         self._active_editorial_calls.pop(invocation_id, None)
                         self._recoverable_editorial_results.pop(invocation_id, None)
+                        self._reconciled_unresolved.discard(invocation_id)
                 elif name == "production_cycle_terminal":
+                    unresolved_editorial = set(self._active_editorial_calls) - (
+                        self._reconciled_unresolved
+                    )
                     if not self._pipeline_cycle_started:
                         # FP-30: a terminal that arrives before any other
                         # authoritative line of this execution is a cycle that
                         # never started, so it cannot satisfy the barrier.
                         violation = f"production terminal seen before its start: {compact}"
-                    elif self._active_editorial_calls:
+                    elif unresolved_editorial:
                         violation = (
                             "production terminal arrived with active editorial calls: "
-                            f"{sorted(self._active_editorial_calls)}"
+                            f"{sorted(unresolved_editorial)}"
                         )
                     else:
                         violation = self._validate_event(compact)
