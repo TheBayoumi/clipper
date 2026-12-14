@@ -615,10 +615,8 @@ def _invoke_remote_tracked(
                 # FP-42 with FP-33: once the run is already stopping, a further
                 # ceiling charge must not replace the termination outcome. If the
                 # cancel could not be confirmed, that is what the caller must see.
-                try:
+                with contextlib.suppress(UsageCeilingExceeded):
                     charge_elapsed()
-                except UsageCeilingExceeded:
-                    pass
 
 
 def _deploy(script: Path) -> None:
