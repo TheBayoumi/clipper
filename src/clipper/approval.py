@@ -194,9 +194,7 @@ def _scoped(
             raise ApprovalError("a comment carries no usable commit identity")
         if commit == approved_sha:
             on_commit.append(comment)
-    owned = [
-        comment for comment in on_commit if _author_id_if_known(comment) == owner_id
-    ]
+    owned = [comment for comment in on_commit if _author_id_if_known(comment) == owner_id]
     owned.sort(key=lambda comment: _time(comment, "created_at"))
     return owned
 
@@ -230,9 +228,7 @@ class _Walk:
     evidence_failure: bool
 
 
-def _walk(
-    owned: list[Mapping[str, object]], *, owner_id: int, approved_sha: str
-) -> _Walk:
+def _walk(owned: list[Mapping[str, object]], *, owner_id: int, approved_sha: str) -> _Walk:
     """Read one commit's owner-scoped comments in order and report the state."""
     chosen: Approval | None = None
     newly: set[str] = set()
@@ -366,14 +362,20 @@ def evaluate_approval(
     if refusal is not None:
         return ApprovalEvaluation(None, frozenset(newly), refusal, evidence_failure)
     if chosen is None:
-        return ApprovalEvaluation(None, frozenset(newly), "the owner has no current approval for this commit")
+        return ApprovalEvaluation(
+            None, frozenset(newly), "the owner has no current approval for this commit"
+        )
     if chosen.approval_id in set(invalidated):
         return ApprovalEvaluation(None, frozenset(newly), "the approval is recorded as invalidated")
     age = now - chosen.created_at
     if age < timedelta(0):
-        return ApprovalEvaluation(None, frozenset(newly), "the owner's approval is dated in the future")
+        return ApprovalEvaluation(
+            None, frozenset(newly), "the owner's approval is dated in the future"
+        )
     if age > max_age:
-        return ApprovalEvaluation(None, frozenset(newly), "the owner's approval is older than the freshness window")
+        return ApprovalEvaluation(
+            None, frozenset(newly), "the owner's approval is older than the freshness window"
+        )
     return ApprovalEvaluation(chosen, frozenset(newly), None)
 
 
