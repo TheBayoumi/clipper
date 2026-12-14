@@ -644,6 +644,10 @@ jobs:
 
               sha = head_sha()
               for approval_id in sorted(invalidations):
+                  # C4-F05: an identity that is not a canonical approval id is never
+                  # turned into a ref, whichever path collected it.
+                  if re.fullmatch(r"[1-9][0-9]{0,19}", approval_id) is None:
+                      raise Refuse("an invalidation carries a non-canonical approval id")
                   ref = INVALIDATIONS + approval_id
                   if ref in ledger:
                       continue
