@@ -43,6 +43,8 @@ class GitHubRefs:
                 if response.status != (200 if data is None else 201):
                     raise IdentityError("GitHub did not confirm the ref operation")
                 body = json.loads(response.read(65537))
+        except IdentityError:
+            raise
         except HTTPError as exc:
             if missing_ok and exc.code == 404:
                 return None
@@ -74,6 +76,7 @@ class GitHubRefs:
         return ref
 
     def create_tag(self, head: str, message: str) -> str:
+        """Create the annotated tag and confirm the object GitHub returned is that tag."""
         body = self._request(
             "tags",
             {
@@ -83,7 +86,15 @@ class GitHubRefs:
                 "type": "commit",
             },
         )
-        return self._sha((body or {}).get("sha"))
+        if body is None:
+            raise IdentityError("GitHub did not return the created tag")
+        tag_sha = self._sha(body.get("sha"))
+        if body.get("tag") != "clipper-identity" or body.get("message") != message:
+            raise IdentityError("GitHub returned a tag with different identity metadata")
+        obj = body.get("object")
+        if not isinstance(obj, dict) or obj.get("type") != "commit" or obj.get("sha") != head:
+            raise IdentityError("the created tag does not point at the requested commit")
+        return tag_sha
 
     def create_ref(self, ref: str, tag_sha: str) -> None:
         body = self._request("refs", {"ref": self._ref(ref), "sha": self._sha(tag_sha)})

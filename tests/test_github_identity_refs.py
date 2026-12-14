@@ -200,7 +200,7 @@ def test_a_read_must_be_confirmed_with_200(monkeypatch: pytest.MonkeyPatch) -> N
 
 @pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
 def test_every_redirect_is_refused_by_the_handler(code: int) -> None:
-    request = Request(f"{ROOT}refs")
+    request = Request(f"{ROOT}refs")  # noqa: S310 - fixed https URL in a test
 
     assert (
         _NoRedirect().redirect_request(request, None, code, "moved", {}, f"{ROOT}elsewhere") is None
