@@ -192,11 +192,7 @@ def _scoped(
     # A comment whose author cannot be established is not the owner's, and it is
     # ignored rather than treated as a refusal: a stranger's malformed record must
     # not be able to block the owner's later approval.
-    owned = [
-        comment
-        for comment in on_commit
-        if _author_id_if_known(comment) == owner_id
-    ]
+    owned = [comment for comment in on_commit if _author_id_if_known(comment) == owner_id]
     owned.sort(key=lambda comment: _time(comment, "created_at"))
     return owned
 

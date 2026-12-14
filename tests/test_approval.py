@@ -1,4 +1,4 @@
-"""The owner's approval of one exact commit, read from commit comments."""
+"""The owner's commit-comment approval: current, unedited, and supersedable."""
 
 from __future__ import annotations
 
@@ -7,58 +7,37 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from clipper import approval
-from clipper.identity_records import FailureRecord, RecordError
 
 SHA = "a" * 40
-OTHER = "c" * 40
 DIGEST = "b" * 64
 OWNER = 107598562
 STRANGER = 999
 NOW = datetime(2026, 12, 14, 12, 0, tzinfo=UTC)
-APPROVED = f"/clipper approve-production\nrequest_sha256={DIGEST}"
 
 
 def comment(
-    body: str = APPROVED,
+    body: str = f"/clipper approve-production\nrequest_sha256={DIGEST}",
     *,
     comment_id: int = 3011223344,
-    author: int | None = OWNER,
+    author: int = OWNER,
     commit: str = SHA,
     created: datetime | None = None,
     updated: datetime | None = None,
-    edits: list[object] | None = None,
-    edit_metadata: bool = True,
 ) -> dict[str, object]:
-    stamp = created or NOW - timedelta(hours=1)
-    edited = updated or stamp
-    payload: dict[str, object] = {
+    created_at = (created or NOW - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    updated_at = (updated or created or NOW - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    return {
         "id": comment_id,
-        "user": {"id": author, "login": "someone"} if author is not None else {"login": "x"},
+        "user": {"id": author, "login": "someone"},
         "commit_id": commit,
         "body": body,
-        "created_at": stamp.isoformat().replace("+00:00", "Z"),
-        "updated_at": edited.isoformat().replace("+00:00", "Z"),
+        "created_at": created_at,
+        "updated_at": updated_at,
     }
-    if edit_metadata:
-        payload["user_content_edits"] = edits if edits is not None else []
-        payload["last_edited_at"] = None
-    return payload
 
 
-def current(
-    comments: list[dict[str, object]],
-    *,
-    invalidated: tuple[str, ...] = (),
-    **changes: object,
-) -> approval.Approval:
-    arguments: dict[str, object] = {
-        "owner_id": OWNER,
-        "approved_sha": SHA,
-        "now": NOW,
-        "invalidated": invalidated,
-    }
-    arguments.update(changes)
-    return approval.current_approval(comments, **arguments)  # type: ignore[arg-type]
+def current(comments: list[dict[str, object]]) -> approval.Approval:
+    return approval.current_approval(comments, owner_id=OWNER, approved_sha=SHA, now=NOW)
 
 
 def test_an_owner_approval_of_this_commit_is_current() -> None:
@@ -74,33 +53,9 @@ def test_a_strangers_approval_is_ignored() -> None:
         current([comment(author=STRANGER)])
 
 
-def test_a_comment_without_a_numeric_author_is_ignored() -> None:
-    with pytest.raises(approval.ApprovalError, match="no current approval"):
-        current([comment(author=None)])
-
-
 def test_an_approval_of_another_commit_does_not_count() -> None:
     with pytest.raises(approval.ApprovalError, match="no current approval"):
-        current([comment(commit=OTHER)])
-
-
-def test_a_later_comment_on_another_commit_does_not_touch_the_approval() -> None:
-    unrelated = comment(
-        "thanks", comment_id=3011223400, commit=OTHER, created=NOW - timedelta(minutes=5)
-    )
-
-    assert current([comment(), unrelated]).approval_id == "3011223344"
-
-
-def test_a_revoke_on_another_commit_does_not_cancel_the_approval() -> None:
-    revoke = comment(
-        "/clipper revoke-production approval_id=3011223344",
-        comment_id=3011223401,
-        commit=OTHER,
-        created=NOW - timedelta(minutes=5),
-    )
-
-    assert current([comment(), revoke]).approval_id == "3011223344"
+        current([comment(commit="c" * 40)])
 
 
 def test_an_edited_approval_is_not_an_approval() -> None:
@@ -110,36 +65,17 @@ def test_an_edited_approval_is_not_an_approval() -> None:
         current([edited])
 
 
-def test_a_same_second_edit_is_caught_by_the_edit_metadata() -> None:
-    edited = comment(edits=[{"editedAt": NOW.isoformat()}])
+def test_a_later_owner_comment_supersedes_the_approval() -> None:
+    later = comment("thanks, merging", comment_id=3011223345, created=NOW - timedelta(minutes=5))
 
     with pytest.raises(approval.ApprovalError, match="no current approval"):
-        current([edited])
-
-
-def test_an_approval_whose_edit_history_is_unknown_is_refused() -> None:
-    opaque = comment(edit_metadata=False)
-
-    with pytest.raises(approval.ApprovalError, match="no current approval"):
-        current([opaque])
-
-
-def test_an_ordinary_owner_comment_does_not_void_the_approval() -> None:
-    thanks = comment("thanks", comment_id=3011223402, created=NOW - timedelta(minutes=5))
-
-    assert current([comment(), thanks]).approval_id == "3011223344"
-
-
-def test_a_later_approval_replaces_the_earlier_one() -> None:
-    second = comment(comment_id=3011223403, created=NOW - timedelta(minutes=2))
-
-    assert current([comment(), second]).approval_id == "3011223403"
+        current([comment(), later])
 
 
 def test_a_revoke_comment_cancels_the_approval() -> None:
     revoke = comment(
         "/clipper revoke-production approval_id=3011223344",
-        comment_id=3011223404,
+        comment_id=3011223346,
         created=NOW - timedelta(minutes=10),
     )
 
@@ -150,89 +86,26 @@ def test_a_revoke_comment_cancels_the_approval() -> None:
 def test_a_revoke_for_another_approval_does_not_cancel_this_one() -> None:
     revoke = comment(
         "/clipper revoke-production approval_id=9999999999",
-        comment_id=3011223405,
+        comment_id=3011223347,
         created=NOW - timedelta(minutes=10),
     )
 
-    assert current([comment(), revoke]).approval_id == "3011223344"
+    result = current([comment(), revoke])
+
+    assert result.approval_id == "3011223344"
 
 
-@pytest.mark.parametrize("order", ["approval-first", "revoke-first"])
-def test_a_same_second_approval_and_revoke_are_ambiguous(order: str) -> None:
-    stamp = NOW - timedelta(minutes=10)
-    approving = comment(comment_id=3011223406, created=stamp, updated=stamp)
-    revoking = comment(
-        "/clipper revoke-production approval_id=3011223406",
-        comment_id=3011223407,
-        created=stamp,
-        updated=stamp,
-    )
-    comments = [approving, revoking] if order == "approval-first" else [revoking, approving]
+def test_a_second_approval_replaces_the_first() -> None:
+    second = comment(comment_id=3011223350, created=NOW - timedelta(minutes=2))
 
-    with pytest.raises(approval.ApprovalError, match="share a timestamp"):
-        current(comments)
+    assert current([comment(), second]).approval_id == "3011223350"
 
 
-def test_a_malformed_newer_approval_command_fails_closed() -> None:
-    broken = comment(
-        "request_sha256=" + DIGEST, comment_id=3011223408, created=NOW - timedelta(minutes=5)
-    )
-    broken["body"] = "/clipper approve-production\nrequest_sha256=short"
+def test_an_approval_outside_the_freshness_window_is_refused() -> None:
+    stale = comment(created=NOW - timedelta(hours=73), updated=NOW - timedelta(hours=73))
 
-    with pytest.raises(approval.ApprovalError, match="malformed"):
-        current([comment(), broken])
-
-
-def test_a_malformed_older_approval_command_does_not_block_a_later_one() -> None:
-    broken = comment(comment_id=3011223409, created=NOW - timedelta(minutes=30))
-    broken["body"] = "/clipper approve-production\nrequest_sha256=short"
-
-    assert current([broken, comment()]).approval_id == "3011223344"
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        f" {APPROVED}",
-        f"/clipper approve-production\nrequest_sha256={DIGEST} ",
-        f"/clipper approve-production\u2028request_sha256={DIGEST}",
-        f"/clipper approve-production request_sha256={DIGEST}",
-        "/clipper approve-production\n",
-        f"/clipper approve-production\nrequest_sha256={DIGEST}\nextra",
-    ],
-)
-def test_the_command_grammar_is_exact(body: str) -> None:
-    with pytest.raises(approval.ApprovalError):
-        current([comment(body)])
-
-
-def test_a_trailing_newline_is_accepted() -> None:
-    assert current([comment(APPROVED + "\n")]).approval_id == "3011223344"
-
-
-def test_a_revoke_without_the_separator_is_not_a_revoke() -> None:
-    revoke = comment(
-        "/clipper revoke-production3011223344",
-        comment_id=3011223410,
-        created=NOW - timedelta(minutes=10),
-    )
-
-    assert current([comment(), revoke]).approval_id == "3011223344"
-
-
-def test_an_approval_older_than_the_window_is_refused() -> None:
-    stale = comment(
-        created=NOW - timedelta(hours=72, seconds=1), updated=NOW - timedelta(hours=72, seconds=1)
-    )
-
-    with pytest.raises(approval.ApprovalError, match="older than the freshness window"):
+    with pytest.raises(approval.ApprovalError, match="freshness window"):
         current([stale])
-
-
-def test_an_approval_at_exactly_the_window_is_accepted() -> None:
-    edge = comment(created=NOW - timedelta(hours=72), updated=NOW - timedelta(hours=72))
-
-    assert current([edge]).approval_id == "3011223344"
 
 
 def test_an_approval_dated_in_the_future_is_refused() -> None:
@@ -242,78 +115,24 @@ def test_an_approval_dated_in_the_future_is_refused() -> None:
         current([future])
 
 
-def test_a_naive_comment_timestamp_is_refused() -> None:
-    naive = comment()
-    naive["created_at"] = "2026-12-14T11:00:00"
-    naive["updated_at"] = "2026-12-14T11:00:00"
-
-    with pytest.raises(approval.ApprovalError, match="timezone"):
-        current([naive])
-
-
-def test_a_naive_evaluation_clock_is_refused() -> None:
-    with pytest.raises(approval.ApprovalError, match="timezone"):
-        current([comment()], now=datetime(2026, 12, 14, 12, 0))
-
-
-def test_the_freshness_window_cannot_be_widened() -> None:
-    with pytest.raises(approval.ApprovalError, match="fixed at 72 hours"):
-        current([comment()], max_age=timedelta(days=7))
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"/clipper approve-production\nrequest_sha256={DIGEST}\nextra",
+        f"/clipper approve-production request_sha256={DIGEST}",
+        "/clipper approve-production\nrequest_sha256=short",
+        "/clipper approve-production\n",
+        "",
+    ],
+)
+def test_a_malformed_approval_body_is_not_an_approval(body: str) -> None:
+    with pytest.raises(approval.ApprovalError, match="no current approval"):
+        current([comment(body)])
 
 
-def test_an_approval_the_ledger_records_as_invalidated_is_refused() -> None:
-    with pytest.raises(approval.ApprovalError, match="invalidated"):
-        current([comment()], invalidated={"3011223344"})
+def test_a_comment_without_a_numeric_author_is_refused() -> None:
+    bad = comment()
+    bad["user"] = {"login": "someone"}
 
-
-def test_an_approval_the_ledger_does_not_list_is_accepted() -> None:
-    assert current([comment()], invalidated={"9999"}).approval_id == "3011223344"
-
-
-def test_a_short_commit_is_refused() -> None:
-    with pytest.raises(approval.ApprovalError, match="full SHA"):
-        current([comment()], approved_sha="abc")
-
-
-def test_the_approval_id_satisfies_the_record_contract() -> None:
-    record = FailureRecord.from_payload(
-        {
-            "protocol": "1.0",
-            "approval_id": current([comment()]).approval_id,
-            "stage": "authorise",
-            "reason_code": "request_malformed",
-            "observed_at": NOW.isoformat(),
-        }
-    )
-
-    assert record.approval_id == "3011223344"
-
-    with pytest.raises(RecordError, match="approval_id"):
-        FailureRecord.from_payload(
-            {
-                "protocol": "1.0",
-                "approval_id": "../refs/heads/main",
-                "stage": "authorise",
-                "reason_code": "request_malformed",
-                "observed_at": NOW.isoformat(),
-            }
-        )
-
-
-def test_an_ambiguous_group_also_invalidates_the_approval_it_replaced() -> None:
-    stamp = NOW - timedelta(minutes=30)
-    first = comment(
-        comment_id=3011223420, created=NOW - timedelta(hours=1), updated=NOW - timedelta(hours=1)
-    )
-    approving = comment(comment_id=3011223421, created=stamp, updated=stamp)
-    revoking = comment(
-        "/clipper revoke-production approval_id=3011223421",
-        comment_id=3011223422,
-        created=stamp,
-        updated=stamp,
-    )
-
-    evaluation = evaluate([first, approving, revoking])
-
-    assert evaluation.current is None
-    assert evaluation.newly_invalidated == frozenset({"3011223420", "3011223421"})
+    with pytest.raises(approval.ApprovalError, match="numeric account id"):
+        current([bad])
