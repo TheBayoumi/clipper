@@ -63,8 +63,10 @@ jobs:
           COMMAND = re.compile(r"/clipper (?:approve-production|revoke-production)")
           COMMIT = re.compile(r"[0-9a-f]{40}")
           APPROVAL_ID = re.compile(r"[1-9][0-9]{0,19}")
-          GAP = re.compile(r"refs/clipper-invalidation-gaps/(bootstrap-)?([0-9]{1,12})(?:-([0-9]{1,12}))?")
-          MARKER = re.compile(r"refs/clipper-invalidation-markers/([0-9]{1,12})")
+          EPOCH = r"([1-9][0-9]{0,11})"
+          BOOTSTRAP = re.compile(rf"refs/clipper-invalidation-gaps/bootstrap-{EPOCH}")
+          GAP = re.compile(rf"refs/clipper-invalidation-gaps/{EPOCH}-{EPOCH}")
+          MARKER = re.compile(rf"refs/clipper-invalidation-markers/{EPOCH}")
 
 
           def request(path, method="GET", payload=None):
@@ -344,8 +346,10 @@ jobs:
           COMMIT = re.compile(r"[0-9a-f]{40}")
           DIGEST = re.compile(r"[0-9a-f]{64}")
           APPROVAL_ID = re.compile(r"[1-9][0-9]{0,19}")
-          MARKER = re.compile(r"refs/clipper-invalidation-markers/([0-9]{1,12})")
-          GAP = re.compile(r"refs/clipper-invalidation-gaps/(bootstrap-)?([0-9]{1,12})(?:-([0-9]{1,12}))?")
+          EPOCH = r"([1-9][0-9]{0,11})"
+          BOOTSTRAP = re.compile(rf"refs/clipper-invalidation-gaps/bootstrap-{EPOCH}")
+          GAP = re.compile(rf"refs/clipper-invalidation-gaps/{EPOCH}-{EPOCH}")
+          MARKER = re.compile(rf"refs/clipper-invalidation-markers/{EPOCH}")
 
 
           def request(path, method="GET", payload=None):
@@ -505,7 +509,6 @@ jobs:
 
 
           def coverage():
-              gap_refs = refs(GAPS)
               markers = refs(MARKERS)
               last_success = None
               for ref in markers:
@@ -516,28 +519,36 @@ jobs:
                   last_success = when if last_success is None else max(last_success, when)
               if last_success is None:
                   raise Refuse("the recorder has never completed a pass")
-              if NOW - last_success > LIVENESS:
-                  raise Refuse("the recorder's liveness marker is stale")
               if last_success > NOW:
                   raise Refuse("the recorder's liveness marker is dated in the future")
+              if NOW - last_success > LIVENESS:
+                  raise Refuse("the recorder's liveness marker is stale")
+              # C4-F06: the bootstrap and the gaps are separate grammars, and the
+              # bootstrap is a single record that cannot be in the future.
               newest = None
               bootstrapped = None
-              for ref in gap_refs:
+              for ref in refs(GAPS):
+                  boot = BOOTSTRAP.fullmatch(ref)
+                  if boot is not None:
+                      if bootstrapped is not None:
+                          raise Refuse("more than one bootstrap record exists")
+                      bootstrapped = datetime.fromtimestamp(int(boot.group(1)), tz=timezone.utc)
+                      if bootstrapped > NOW:
+                          raise Refuse("the bootstrap record is dated in the future")
+                      continue
                   match = GAP.fullmatch(ref)
                   if match is None:
                       raise Refuse(f"a coverage ref is malformed: {ref}")
-                  if match.group(1):
-                      bootstrapped = datetime.fromtimestamp(int(match.group(2)), tz=timezone.utc)
-                  else:
-                      began = datetime.fromtimestamp(int(match.group(2)), tz=timezone.utc)
-                      recovered = datetime.fromtimestamp(int(match.group(3)), tz=timezone.utc)
-                      if recovered <= began:
-                          raise Refuse(f"a coverage ref records a reversed interval: {ref}")
-                      newest = recovered if newest is None else max(newest, recovered)
-              moments = [m for m in (newest, bootstrapped) if m is not None]
-              if not moments:
+                  began = datetime.fromtimestamp(int(match.group(1)), tz=timezone.utc)
+                  recovered = datetime.fromtimestamp(int(match.group(2)), tz=timezone.utc)
+                  if recovered <= began:
+                      raise Refuse(f"a coverage ref records a reversed interval: {ref}")
+                  if recovered > NOW:
+                      raise Refuse(f"a coverage gap is unresolved: {ref}")
+                  newest = recovered if newest is None else max(newest, recovered)
+              if bootstrapped is None:
                   raise Refuse("the recorder has no bootstrap record")
-              return max(moments)
+              return max(moment for moment in (newest, bootstrapped) if moment is not None)
 
 
           def head_sha():
