@@ -145,7 +145,6 @@ jobs:
           def unedited(comment):
               if stamp(comment.get("updated_at")) != stamp(comment.get("created_at")):
                   return False
-              verified = False
               # C4-F05: GitHub's commit-comment response carries neither
               # user_content_edits nor last_edited_at, so requiring them refused
               # every legitimate comment. When a response does carry them they are
