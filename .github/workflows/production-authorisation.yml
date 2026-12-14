@@ -599,9 +599,12 @@ jobs:
                       if recovered <= began:
                           raise Refuse(f"a coverage ref records a reversed interval: {ref}")
                       newest = recovered if newest is None else max(newest, recovered)
-              moments = [moment for moment in (newest, bootstrapped) if moment is not None]
-              if not moments:
+              # C4-F06: the bootstrap record is mandatory on its own. A recovered gap
+              # makes a moment exist, but it is not evidence that the recorder ever
+              # started, so coverage is refused without the bootstrap.
+              if bootstrapped is None:
                   raise Refuse("the recorder has no bootstrap record")
+              moments = [moment for moment in (newest, bootstrapped) if moment is not None]
               return max(moments)
 
 
