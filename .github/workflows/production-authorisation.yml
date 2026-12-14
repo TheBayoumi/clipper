@@ -48,6 +48,7 @@ jobs:
               """An approval that is positively established as edited."""
 
 
+          MAX_BODY = 4 * 1024 * 1024
           API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
           REPO = os.environ["GITHUB_REPOSITORY"]
           TOKEN = os.environ["GH_TOKEN"]
@@ -86,7 +87,8 @@ jobs:
               )
               try:
                   with urllib.request.urlopen(req, timeout=30) as response:
-                      raw = response.read()
+                      declared = response.headers.get("Content-Length")
+                      raw = response.read(MAX_BODY + 1)
               except urllib.error.HTTPError as exc:
                   if exc.code == 422 and method == "POST" and path.endswith("/git/refs"):
                       # Only a ref-creation conflict is a possible existing publication.
@@ -94,6 +96,10 @@ jobs:
                   raise Refuse(f"{method} {path} failed with HTTP {exc.code}") from None
               except (urllib.error.URLError, TimeoutError, OSError) as exc:
                   raise Refuse(f"{method} {path} could not be verified: {exc}") from None
+              if len(raw) > MAX_BODY:
+                  raise Refuse(f"{method} {path} returned an oversized body")
+              if declared is not None and declared.isdigit() and int(declared) > len(raw):
+                  raise Refuse(f"{method} {path} was truncated in transit")
               return json.loads(raw) if raw else {}
 
 
@@ -336,6 +342,7 @@ jobs:
               """An approval that is positively established as edited."""
 
 
+          MAX_BODY = 4 * 1024 * 1024
           API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
           REPO = os.environ["GITHUB_REPOSITORY"]
           TOKEN = os.environ["GH_TOKEN"]
@@ -378,7 +385,8 @@ jobs:
               )
               try:
                   with urllib.request.urlopen(req, timeout=30) as response:
-                      raw = response.read()
+                      declared = response.headers.get("Content-Length")
+                      raw = response.read(MAX_BODY + 1)
               except urllib.error.HTTPError as exc:
                   if exc.code == 422 and method == "POST" and path.endswith("/git/refs"):
                       # Only a ref-creation conflict is a possible existing publication.
@@ -388,6 +396,10 @@ jobs:
                   raise Refuse(f"{method} {path} failed with HTTP {exc.code}") from None
               except (urllib.error.URLError, TimeoutError, OSError) as exc:
                   raise Refuse(f"{method} {path} could not be verified: {exc}") from None
+              if len(raw) > MAX_BODY:
+                  raise Refuse(f"{method} {path} returned an oversized body")
+              if declared is not None and declared.isdigit() and int(declared) > len(raw):
+                  raise Refuse(f"{method} {path} was truncated in transit")
               return json.loads(raw) if raw else {}
 
 
