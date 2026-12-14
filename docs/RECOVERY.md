@@ -297,3 +297,23 @@ Which copy to keep: the last, because the last is the one that has been running,
 so removing the earlier ones cannot change behaviour. The one exception is a case
 where the last copy contradicts a newer test that pins a distinction the review
 asked for; there the review wins and the log says so.
+
+## The integrity manifest
+
+The reviewer approved this after the batch: a version-controlled manifest of
+expected paths, checked before the expensive tests. It exists because two silent
+failures happened in one night - a spliced file kept duplicate definitions whose
+earlier copies never ran, and two branch files were absent while the suite stayed
+green, since nothing imports a file that is not there.
+
+`tools/integrity-manifest.txt` names every source, test, script and workflow path.
+`tools/check_repository_integrity.py` fails when an expected path is missing and
+when a path appears that the manifest does not name, and `tests/test_repository_integrity.py`
+runs it plus the shadow check inside the suite, so both fail CI wherever the tests
+run.
+
+The manifest is never regenerated from the tree being validated: that would
+legitimise an accidental deletion. `--write` is run by hand and the change is
+reviewed in the same commit as the addition, removal or rename that caused it.
+Proof: hiding `src/clipper/production_request.py` fails
+`test_every_expected_path_is_present`; restoring it passes.
