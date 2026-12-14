@@ -344,15 +344,6 @@ class _UsageLedger:
                     f"{', '.join(broken)} during execution: "
                     f"gpu_seconds={self.gpu_seconds:.3f} estimated_usd={self.estimated_usd:.2f}"
                 )
-        ceilings = getattr(self, "ceilings", None)
-        if ceilings is not None:
-            broken = ceilings.exceeded_by(self.gpu_seconds, self.estimated_usd)
-            if broken:
-                raise UsageCeilingExceeded(
-                    "the run passed the committed request's "
-                    f"{', '.join(broken)} during execution: "
-                    f"gpu_seconds={self.gpu_seconds:.3f} estimated_usd={self.estimated_usd:.2f}"
-                )
 
     def to_dict(self) -> dict[str, float]:
         return {"gpu_seconds": self.gpu_seconds, "estimated_usd": self.estimated_usd}

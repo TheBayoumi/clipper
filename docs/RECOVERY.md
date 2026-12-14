@@ -159,3 +159,26 @@ the logic.
   the next charge, which is the earlier deferral design, so the test changed, not
   the source. This is the one place tonight where a test was changed to fit a
   source, and it is recorded as such.
+
+## Mutation discipline
+
+A test that passes is not evidence until it has been seen to fail for the right
+reason, and a mutation that does not apply is indistinguishable from a mutation
+that does nothing. So: mutate, confirm the edit landed by printing the matched
+text, run the test, and restore from a copy. Never restore with `git checkout`.
+
+## Invariant evidence at 5e273d72
+
+- FP-33, proved: reverting the vision provider's classification to "return True"
+  fails two tests by name.
+- FP-28, proved: reverting the spy's first attribution branch to "return True"
+  fails three tests by name.
+- FP-42, proved: removing the in-flight ceiling check from `_UsageLedger.charge`
+  adds two failures.
+- FP-34, proved thinly: removing the aggregate check adds one failure.
+- FP-46, proved: weakening the workflow's GPU guard adds three failures.
+- FP-11 and FP-50, partly proved: mutating `_usage` fails two parametrised cases;
+  the full per-record matrix has not been shown to catch every case.
+- The in-flight ceiling check in `charge` had been spliced twice, byte-identical;
+  one copy was removed. That duplicate is why an earlier mutation of "the" check
+  changed nothing: it mutated one copy while the other still enforced.
