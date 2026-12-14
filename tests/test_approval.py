@@ -375,3 +375,39 @@ def test_an_ambiguous_group_also_invalidates_the_approval_it_replaced() -> None:
 
     assert evaluation.current is None
     assert evaluation.newly_invalidated == frozenset({"3011223420", "3011223421"})
+
+
+def test_unverifiable_evidence_stays_set_after_a_later_valid_approval() -> None:
+    opaque = comment(comment_id=3011223430, created=NOW - timedelta(hours=2), edit_metadata=False)
+    later = comment(comment_id=3011223431, created=NOW - timedelta(minutes=5))
+
+    evaluation = approval.evaluate_approval(
+        [opaque, later],
+        owner_id=OWNER,
+        approved_sha=SHA,
+        now=NOW,
+        invalidated=frozenset(),
+    )
+
+    assert evaluation.current is not None
+    assert evaluation.current.approval_id == "3011223431"
+
+
+def test_unverifiable_history_is_visible_to_the_recorder() -> None:
+    opaque = comment(comment_id=3011223432, created=NOW - timedelta(hours=2))
+    del opaque["user_content_edits"]
+    later = comment(comment_id=3011223433, created=NOW - timedelta(minutes=5))
+
+    observed = approval.observed_invalidations([opaque, later], owner_id=OWNER, approved_sha=SHA)
+
+    assert observed.unverifiable is True
+
+
+def test_a_missing_timestamp_is_unverifiable_evidence() -> None:
+    broken = comment()
+    del broken["created_at"]
+
+    with pytest.raises(approval.UnverifiableEvidence):
+        approval.current_approval(
+            [broken], owner_id=OWNER, approved_sha=SHA, now=NOW, invalidated=frozenset()
+        )

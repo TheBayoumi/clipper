@@ -127,15 +127,21 @@ def _body(comment: Mapping[str, object]) -> str:
 
 
 def _time(comment: Mapping[str, object], name: str) -> datetime:
+    """A comment timestamp, or unverifiable evidence when it cannot be read.
+
+    A missing or unreadable timestamp is not a fact about the comment's status:
+    the record cannot be interpreted at all, so it must never be treated as
+    ordinary history by a reader that only looks for definite rejections.
+    """
     value = comment.get(name)
     if not isinstance(value, str):
-        raise ApprovalError(f"a comment carries no {name}")
+        raise UnverifiableEvidence(f"a comment carries no {name}")
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
-        raise ApprovalError(f"a comment {name} is not ISO 8601") from None
+        raise UnverifiableEvidence(f"a comment {name} is not ISO 8601") from None
     if parsed.tzinfo is None:
-        raise ApprovalError(f"a comment {name} carries no timezone")
+        raise UnverifiableEvidence(f"a comment {name} carries no timezone")
     return parsed
 
 

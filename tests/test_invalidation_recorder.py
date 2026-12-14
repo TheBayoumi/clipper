@@ -441,3 +441,45 @@ def test_an_unreadable_approval_does_not_read_as_an_absent_revoke() -> None:
 def test_the_liveness_window_cannot_be_widened() -> None:
     with pytest.raises(recorder.RecorderError, match="fixed at one hour"):
         recorder.check_liveness(NOW, NOW - timedelta(minutes=5), limit=timedelta(hours=5))
+
+
+def test_a_reversed_gap_interval_refuses_the_read() -> None:
+    reversed_ref = "refs/clipper-invalidation-gaps/1765000000-1764000000"
+
+    with pytest.raises(recorder.RecorderError, match="reversed interval"):
+        recorder.coverage_cutoff([reversed_ref])
+
+
+def test_the_cutoff_does_not_depend_on_ref_order() -> None:
+    older = recorder.gap_ref(NOW - timedelta(hours=5), NOW - timedelta(hours=4))
+    newer = recorder.gap_ref(NOW - timedelta(hours=2), NOW - timedelta(hours=1))
+
+    assert recorder.coverage_cutoff([newer, older]) == recorder.coverage_cutoff([older, newer])
+
+
+def test_a_bootstrap_after_a_gap_sets_the_cutoff() -> None:
+    gap = recorder.gap_ref(NOW - timedelta(hours=5), NOW - timedelta(hours=4))
+    boot = recorder.bootstrap_ref(NOW - timedelta(hours=1))
+
+    assert recorder.coverage_cutoff([gap, boot]) == NOW - timedelta(hours=1)
+
+
+def test_a_reversed_gap_interval_refuses_the_read() -> None:
+    reversed_ref = "refs/clipper-invalidation-gaps/1765000000-1764000000"
+
+    with pytest.raises(recorder.RecorderError, match="reversed interval"):
+        recorder.coverage_cutoff([reversed_ref])
+
+
+def test_the_cutoff_does_not_depend_on_ref_order() -> None:
+    older = recorder.gap_ref(NOW - timedelta(hours=5), NOW - timedelta(hours=4))
+    newer = recorder.gap_ref(NOW - timedelta(hours=2), NOW - timedelta(hours=1))
+
+    assert recorder.coverage_cutoff([newer, older]) == recorder.coverage_cutoff([older, newer])
+
+
+def test_a_bootstrap_after_a_gap_sets_the_cutoff() -> None:
+    gap = recorder.gap_ref(NOW - timedelta(hours=5), NOW - timedelta(hours=4))
+    boot = recorder.bootstrap_ref(NOW - timedelta(hours=1))
+
+    assert recorder.coverage_cutoff([gap, boot]) == NOW - timedelta(hours=1)
