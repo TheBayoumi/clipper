@@ -209,3 +209,32 @@ Two test fixtures were repaired alongside: the missing `evaluate` helper, and a
 malformed-command fixture that was thirty minutes old against an approval an hour
 old, which made the "older" command the newer one and contradicted the test's own
 name. 36 approval tests pass and mypy is clean on the file.
+
+## Duplicated definitions in the replayed files
+
+The splice replay left duplicated definitions behind, not only in source. Two
+shapes, both now removed and both worth knowing because each hides a test:
+
+- Source: `_UsageLedger.charge` carried the in-flight ceiling check twice,
+  byte-identical. A mutation of one copy left the other enforcing, so the first
+  FP-42 experiment looked inert. `plan` in invalidation_recorder and the liveness
+  check in the same file had the same shape, and the `Snapshot` dataclass repeated
+  its `discovered_commits` annotation four times.
+- Tests: `tests/test_invalidation_recorder.py` defined 18 test names more than
+  once, some four times. Python keeps the last definition, so the earlier ones
+  never ran and nothing reported them. Every duplicated name now appears once.
+
+The rule for choosing which copy to keep: the last definition, because that is
+the one that has been running. The one exception is
+`test_an_unreadable_approval_does_not_read_as_an_absent_revoke`, where the last
+copy still used an edited comment as its fixture. That contradicts
+`test_a_known_edited_approval_records_nothing`, which pins the distinction the
+review asked for: a known edit is a definite fact, so nothing is recorded; an
+approval whose edit history cannot be established is unverifiable, and the pass
+must refuse. The kept copy uses the unknown-history fixture.
+
+`observed_invalidations` was lost entirely when approval.py was rebuilt: the
+recorder calls it and the module no longer defined it. It is back, sharing one
+`_walk` with `evaluate_approval` so the two cannot drift, and it reports
+`unverifiable` from the same evidence-failure flag authorisation uses, rather
+than from a second flag of its own.

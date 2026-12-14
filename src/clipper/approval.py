@@ -220,26 +220,20 @@ def _comment_id(comment: Mapping[str, object]) -> str | None:
     return str(value)
 
 
-def evaluate_approval(
-    comments: Iterable[Mapping[str, object]],
-    *,
-    owner_id: int,
-    approved_sha: str,
-    now: datetime,
-    invalidated: Collection[str],
-    max_age: timedelta = MAX_AGE,
-) -> ApprovalEvaluation:
-    """Read the comments, and report both the live approval and new invalidations."""
-    if not _COMMIT.fullmatch(approved_sha):
-        raise ApprovalError("the approved commit is not a full SHA")
-    if isinstance(owner_id, bool) or not isinstance(owner_id, int) or owner_id < 1:
-        raise ApprovalError("the owner id is not a numeric account id")
-    if now.tzinfo is None:
-        raise ApprovalError("the evaluation clock carries no timezone")
-    if not timedelta(0) < max_age <= MAX_AGE:
-        raise ApprovalError("the freshness window is fixed at 72 hours")
+@dataclass(frozen=True)
+class _Walk:
+    """The state the walk leaves, and how much of it rests on readable evidence."""
 
-    owned = _scoped(comments, owner_id=owner_id, approved_sha=approved_sha)
+    current: Approval | None
+    invalidations: frozenset[str]
+    refusal: str | None
+    evidence_failure: bool
+
+
+def _walk(
+    owned: list[Mapping[str, object]], *, owner_id: int, approved_sha: str
+) -> _Walk:
+    """Read one commit's owner-scoped comments in order and report the state."""
     chosen: Approval | None = None
     newly: set[str] = set()
     refusal: str | None = None
@@ -309,6 +303,66 @@ def evaluate_approval(
         newly.add(chosen.approval_id)
         chosen = None
         refusal = "a newer owner command is malformed or its order is unknown"
+    return _Walk(chosen, frozenset(newly), refusal, evidence_failure)
+
+
+@dataclass(frozen=True)
+class ObservedInvalidations:
+    """What one collection shows as invalidated, and whether it could be read.
+
+    `unverifiable` is set when an approval in the collection cannot be read at
+    all, because its edit history cannot be established. A known edit is not
+    this: it is a definite fact, so nothing is recorded and the pass proceeds. A
+    recorder that discards the flag turns unreadable evidence into a silent
+    absence of a revoke.
+    """
+
+    ids: frozenset[str]
+    unverifiable: bool
+
+
+def observed_invalidations(
+    comments: Iterable[Mapping[str, object]], *, owner_id: int, approved_sha: str
+) -> ObservedInvalidations:
+    """Every approval id this collection shows as invalidated, whatever its age.
+
+    The recorder uses this: it must not care whether the approval it records is
+    still current or still inside the freshness window.
+    """
+    if not _COMMIT.fullmatch(approved_sha):
+        raise ApprovalError("the approved commit is not a full SHA")
+    owned = _scoped(comments, owner_id=owner_id, approved_sha=approved_sha)
+    walked = _walk(owned, owner_id=owner_id, approved_sha=approved_sha)
+    return ObservedInvalidations(ids=walked.invalidations, unverifiable=walked.evidence_failure)
+
+
+def evaluate_approval(
+    comments: Iterable[Mapping[str, object]],
+    *,
+    owner_id: int,
+    approved_sha: str,
+    now: datetime,
+    invalidated: Collection[str],
+    max_age: timedelta = MAX_AGE,
+) -> ApprovalEvaluation:
+    """Read the comments, and report both the live approval and new invalidations."""
+    if not _COMMIT.fullmatch(approved_sha):
+        raise ApprovalError("the approved commit is not a full SHA")
+    if isinstance(owner_id, bool) or not isinstance(owner_id, int) or owner_id < 1:
+        raise ApprovalError("the owner id is not a numeric account id")
+    if now.tzinfo is None:
+        raise ApprovalError("the evaluation clock carries no timezone")
+    if not timedelta(0) < max_age <= MAX_AGE:
+        raise ApprovalError("the freshness window is fixed at 72 hours")
+
+    owned = _scoped(comments, owner_id=owner_id, approved_sha=approved_sha)
+    walked = _walk(owned, owner_id=owner_id, approved_sha=approved_sha)
+    chosen, newly, refusal, evidence_failure = (
+        walked.current,
+        walked.invalidations,
+        walked.refusal,
+        walked.evidence_failure,
+    )
     if refusal is not None:
         return ApprovalEvaluation(None, frozenset(newly), refusal, evidence_failure)
     if chosen is None:
