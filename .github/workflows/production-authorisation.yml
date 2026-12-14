@@ -33,11 +33,9 @@ jobs:
         run: |
           python3 - <<'PY'
           import json
-          import math
           import os
           import re
           import sys
-          import http.client
           import urllib.error
           import urllib.request
           from datetime import datetime, timedelta, timezone
@@ -46,19 +44,13 @@ jobs:
           class Refuse(Exception):
               """The pass cannot be trusted, so it records nothing and fails."""
 
-          class EditedApproval(Refuse):
-              """An approval that is positively established as edited."""
 
-
-          MAX_BODY = 4 * 1024 * 1024
           API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
           REPO = os.environ["GITHUB_REPOSITORY"]
           TOKEN = os.environ["GH_TOKEN"]
           OWNER_ID = int(os.environ["APPROVAL_OWNER_ID"])
           LIVENESS = timedelta(minutes=int(os.environ.get("LIVENESS_MINUTES", "60")))
-          # The scan is measured from when it started: a completion time does not
-          # prove every comment was observed at that instant.
-          STARTED = datetime.now(timezone.utc)
+          NOW = datetime.now(timezone.utc)
 
           INVALIDATIONS = "refs/clipper-invalidations/"
           GAPS = "refs/clipper-invalidation-gaps/"
@@ -69,22 +61,11 @@ jobs:
           COMMAND = re.compile(r"/clipper (?:approve-production|revoke-production)")
           COMMIT = re.compile(r"[0-9a-f]{40}")
           APPROVAL_ID = re.compile(r"[1-9][0-9]{0,19}")
-          EPOCH = r"([1-9][0-9]{0,11})"
-          BOOTSTRAP = re.compile(rf"refs/clipper-invalidation-gaps/bootstrap-{EPOCH}")
-          GAP = re.compile(rf"refs/clipper-invalidation-gaps/{EPOCH}-{EPOCH}")
-          MARKER = re.compile(rf"refs/clipper-invalidation-markers/{EPOCH}")
+          GAP = re.compile(r"refs/clipper-invalidation-gaps/(bootstrap-)?([0-9]{1,12})(?:-([0-9]{1,12}))?")
+          MARKER = re.compile(r"refs/clipper-invalidation-markers/([0-9]{1,12})")
 
 
           def request(path, method="GET", payload=None):
-              # C4-F09: GitHub addresses one ref without its refs/ prefix on read and
-              # delete, and answers 404 when the prefix is present. Creation payloads
-              # and the identity a response reports keep the full reference.
-              for marker in ("/git/ref/", "/git/refs/"):
-                  if marker in path:
-                      head, tail = path.split(marker, 1)
-                      if tail.startswith("refs/"):
-                          path = head + marker + tail[len("refs/") :]
-                      break
               data = None if payload is None else json.dumps(payload).encode()
               req = urllib.request.Request(
                   API + path,
@@ -98,19 +79,13 @@ jobs:
               )
               try:
                   with urllib.request.urlopen(req, timeout=30) as response:
-                      declared = response.headers.get("Content-Length")
-                      raw = response.read(MAX_BODY + 1)
+                      raw = response.read()
               except urllib.error.HTTPError as exc:
-                  if exc.code == 422 and method == "POST" and path.endswith("/git/refs"):
-                      # Only a ref-creation conflict is a possible existing publication.
+                  if exc.code == 422 and method == "POST":
                       return {"already_exists": True}
                   raise Refuse(f"{method} {path} failed with HTTP {exc.code}") from None
-              except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+              except (urllib.error.URLError, TimeoutError, OSError) as exc:
                   raise Refuse(f"{method} {path} could not be verified: {exc}") from None
-              if len(raw) > MAX_BODY:
-                  raise Refuse(f"{method} {path} returned an oversized body")
-              if declared is not None and declared.isdigit() and int(declared) > len(raw):
-                  raise Refuse(f"{method} {path} was truncated in transit")
               return json.loads(raw) if raw else {}
 
 
@@ -155,16 +130,162 @@ jobs:
           def unedited(comment):
               if stamp(comment.get("updated_at")) != stamp(comment.get("created_at")):
                   return False
-              # C4-F05: GitHub's commit-comment response carries neither
-              # user_content_edits nor last_edited_at, so requiring them refused
-              # every legitimate comment. When a response does carry them they are
-              # evidence of an edit; otherwise the second source establishes it.
-              edits = comment.get("user_content_edits")
-              if edits is not None:
+              verified = False
+              if "user_content_edits" in comment:
+                  edits = comment["user_content_edits"]
                   if not isinstance(edits, list):
                       raise Refuse("a comment's edit history is malformed")
                   if edits:
                       return False
-              if comment.get("last_edited_at") is not None:
-                  return False
-              second = graphql_edit_evidence(f"CommitComment{comment.get('id')}")
+                  verified = True
+              if "last_edited_at" in comment:
+                  if comment["last_edited_at"] is not None:
+                      return False
+                  verified = True
+              if not verified:
+                  raise Refuse("a comment's edit history cannot be established")
+              return True
+
+
+          def approval_of(comment, commit_sha):
+              if author(comment) != OWNER_ID:
+                  raise Refuse("a comment on this commit is not the owner's")
+              if comment.get("commit_id") != commit_sha:
+                  raise Refuse("a comment carries a different commit")
+              if not unedited(comment):
+                  raise Refuse("an approval comment has been edited")
+              match = APPROVE_BODY.fullmatch(comment.get("body") or "")
+              if match is None:
+                  raise Refuse("a comment is not an approval command")
+              comment_id = comment.get("id")
+              if isinstance(comment_id, bool) or not isinstance(comment_id, int) or comment_id < 1:
+                  raise Refuse("an approval comment has no numeric id")
+              if APPROVAL_ID.fullmatch(str(comment_id)) is None:
+                  raise Refuse("an approval id is not canonical")
+              return {"id": str(comment_id), "created": stamp(comment.get("created_at"))}
+
+
+          def invalidations_for(comments, commit_sha):
+              owned = []
+              for comment in comments:
+                  commit = comment.get("commit_id")
+                  if not isinstance(commit, str) or COMMIT.fullmatch(commit) is None:
+                      raise Refuse("a comment carries no usable commit identity")
+                  if commit != commit_sha:
+                      continue
+                  if author(comment) != OWNER_ID:
+                      continue
+                  owned.append(comment)
+              owned.sort(key=lambda c: stamp(c.get("created_at")))
+              found = set()
+              chosen = None
+              groups = []
+              for comment in owned:
+                  when = stamp(comment.get("created_at"))
+                  if groups and groups[-1][0] == when:
+                      groups[-1][1].append(comment)
+                  else:
+                      groups.append((when, [comment]))
+              for _, group in groups:
+                  candidates = [c for c in group if COMMAND.match((c.get("body") or "").lstrip())]
+                  if len(candidates) > 1:
+                      approving = [
+                          c for c in candidates if APPROVE_BODY.fullmatch(c.get("body") or "")
+                      ]
+                      for comment in approving:
+                          found.add(str(comment.get("id")))
+                      if chosen is not None:
+                          found.add(chosen["id"])
+                      chosen = None
+                      continue
+                  if not candidates:
+                      continue
+                  body = candidates[0].get("body") or ""
+                  if APPROVE_BODY.fullmatch(body):
+                      if chosen is not None:
+                          found.add(chosen["id"])
+                      chosen = approval_of(candidates[0], commit_sha)
+                      continue
+                  revoke = REVOKE_BODY.fullmatch(body)
+                  if revoke:
+                      if chosen is not None and revoke.group(1) == chosen["id"]:
+                          found.add(chosen["id"])
+                          chosen = None
+                      continue
+                  if chosen is not None:
+                      found.add(chosen["id"])
+                  chosen = None
+              return found
+
+
+          def refs(namespace):
+              tail = namespace.split("refs/", 1)[1]
+              return [r["ref"] for r in paginate(f"/repos/{REPO}/git/matching-refs/{tail}")]
+
+
+          def head_sha():
+              branch = request(f"/repos/{REPO}").get("default_branch", "main")
+              return request(f"/repos/{REPO}/git/ref/heads/{branch}")["object"]["sha"]
+
+
+          def create(ref, sha):
+              return request(f"/repos/{REPO}/git/refs", "POST", {"ref": ref, "sha": sha})
+
+
+          def main():
+              comments = paginate(f"/repos/{REPO}/comments")
+              by_commit = {}
+              for comment in comments:
+                  by_commit.setdefault(comment.get("commit_id"), []).append(comment)
+
+              planned = set()
+              for commit_sha, group in by_commit.items():
+                  if not isinstance(commit_sha, str) or COMMIT.fullmatch(commit_sha) is None:
+                      raise Refuse("a comment carries no usable commit identity")
+                  planned |= invalidations_for(group, commit_sha)
+
+              ledger = set(refs(INVALIDATIONS))
+              markers = refs(MARKERS)
+
+              last_success = None
+              for ref in markers:
+                  match = MARKER.fullmatch(ref)
+                  if match is None:
+                      raise Refuse(f"a liveness marker is malformed: {ref}")
+                  when = datetime.fromtimestamp(int(match.group(1)), tz=timezone.utc)
+                  last_success = when if last_success is None else max(last_success, when)
+
+              sha = head_sha()
+              created = []
+              stale = last_success is None or NOW - last_success > LIVENESS
+              if stale:
+                  if last_success is None:
+                      gap = f"{GAPS}bootstrap-{int(NOW.timestamp())}"
+                  else:
+                      gap = f"{GAPS}{int(last_success.timestamp())}-{int(NOW.timestamp())}"
+                  create(gap, sha)
+                  if gap not in refs(GAPS):
+                      raise Refuse("the gap record was not published, so the marker is not refreshed")
+                  created.append(gap)
+
+              for approval_id in sorted(planned):
+                  ref = INVALIDATIONS + approval_id
+                  if ref in ledger:
+                      continue
+                  create(ref, sha)
+                  created.append(ref)
+
+              for ref in created:
+                  if ref.startswith(INVALIDATIONS) and ref not in refs(INVALIDATIONS):
+                      raise Refuse(f"the invalidation ref was not published: {ref}")
+
+              create(f"{MARKERS}{int(NOW.timestamp())}", sha)
+              print(json.dumps({"created": created, "planned": sorted(planned), "stale": stale}))
+
+
+          try:
+              main()
+          except Refuse as failure:
+              print(json.dumps({"refused": str(failure)}))
+              sys.exit(1)
+          PY
