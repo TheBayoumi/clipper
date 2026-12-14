@@ -49,11 +49,6 @@ The first of those has since been answered: the book shards have now run (see
 below). The other two stand. Separately from these caveats, the verdict's scope
 was FP-43 and not Stage 4: it closed one item of five.
 
-| Stage | Item | State |
-| --- | --- | --- |
-| 1-3 | Contracts as reviewed | Requalified at a812ba56 (0 P1, 0 P2) |
-| 4.1 | FP-28 authority attribution | Accepted and closed: pre-root lines refused; authority requires the root call id |
-
 
 
 ## FP-43's three layers
