@@ -147,7 +147,13 @@ because the invariant was violated, and not merely because something raised.
   come from malformed evidence.
 - Demonstrate that removing the intended protection kills the named regression,
   and that the mutation applied at all.
-- A run whose output was cut short is not a pass.
+- A run whose output was cut short is not a pass. Nor is a run that reached
+  green by leaving work out: report an exclusion as the specific test deselected,
+  never as a whole file skipped, so the number always means what it says.
+- A parity test between two implementations of one rule must fail when either
+  side's field set, ordering or serialisation moves, not only when the two
+  digest values happen to differ. A parity test that passes because both sides
+  changed together proves nothing.
 - A passing test is not evidence until you have seen it fail for the right reason
   and confirmed the harness reaches the code under test. A harness that quietly
   bypasses the code passes every test and proves nothing; the check is to mutate

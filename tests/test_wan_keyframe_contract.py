@@ -225,3 +225,54 @@ def test_a_request_whose_key_matches_its_fields_is_accepted() -> None:
     request["fingerprint"] = keyframes.fingerprint_of(identity)
 
     worker.validate_request(REFERENCE, request)
+
+
+def _genuine_request(source_image) -> dict:
+    return keyframes.prepare(source_image, BOARD, "hook", seed=724)
+
+
+def test_a_genuine_request_from_prepare_passes_worker_validation(source_image) -> None:
+    """FP-37 parity: the producer's field set, order and serialisation are the worker's."""
+    worker = _worker()
+    request = _genuine_request(source_image)
+    worker.validate_request(source_image.read_bytes(), request)
+
+
+@pytest.mark.parametrize("field", ["prompt", "seed"])
+def test_a_mutated_field_with_a_retained_key_is_refused(source_image, field: str) -> None:
+    worker = _worker()
+    request = _genuine_request(source_image)
+    request[field] = request[field] + 1 if field == "seed" else request[field] + " edited"
+    with pytest.raises(ValueError, match="cache identity does not match its own fields"):
+        worker.validate_request(source_image.read_bytes(), request)
+
+
+def test_a_reference_mutation_with_a_retained_key_is_refused(source_image) -> None:
+    worker = _worker()
+    request = _genuine_request(source_image)
+    with pytest.raises(ValueError, match="source bytes changed|cache identity"):
+        worker.validate_request(b"different reference bytes", request)
+
+
+def test_the_cpu_entry_point_refuses_before_touching_the_volume(
+    source_image, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = _worker()
+
+    class _Volume:
+        def reload(self) -> None:
+            raise AssertionError("volume reloaded before the identity check")
+
+    monkeypatch.setattr(worker, "volume", _Volume())
+    request = _genuine_request(source_image)
+    request["seed"] = 999
+    with pytest.raises(ValueError, match="cache identity does not match its own fields"):
+        worker.reuse_cached_keyframe.local(source_image.read_bytes(), request)
+
+
+def test_the_gpu_entry_point_refuses_before_loading_a_model(source_image) -> None:
+    worker = _worker()
+    request = _genuine_request(source_image)
+    request["prompt"] = request["prompt"] + " edited"
+    with pytest.raises(ValueError, match="cache identity does not match its own fields"):
+        worker.generate_keyframe.local(source_image.read_bytes(), request)

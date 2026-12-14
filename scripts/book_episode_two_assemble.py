@@ -28,6 +28,26 @@ def build_assets(root: Path) -> dict[str, Any]:
         raise editor.AssemblyError("approved director briefs carry no contract-time identity")
     if renders.get("brief_sha256") != recorded:
         raise editor.AssemblyError("video requests were built from a different brief")
+    plan = json.loads((source / "director-plan.json").read_text(encoding="utf-8"))
+    # FP-18: the render matrix names the validated plan, and every render-driving
+    # input in it is the plan's own, so a job list cannot carry edited prompts.
+    plan_fingerprint = plan.get("fingerprint")
+    if not isinstance(plan_fingerprint, str) or not plan_fingerprint:
+        raise editor.AssemblyError("validated plan carries no fingerprint")
+    if renders.get("plan_sha256") != plan_fingerprint:
+        raise editor.AssemblyError("video requests were built from a different plan")
+    if plan.get("brief_sha256") != recorded:
+        raise editor.AssemblyError("validated plan belongs to a different approved brief")
+    inputs = plan.get("render_inputs")
+    if not isinstance(inputs, list) or len(inputs) != len(renders["jobs"]):
+        raise editor.AssemblyError("validated plan carries no matching render inputs")
+    for job, entry in zip(renders["jobs"], inputs, strict=True):
+        if (
+            job.get("id") != entry.get("id")
+            or job.get("frame") != entry.get("frame")
+            or job.get("prompt") != entry.get("prompt")
+        ):
+            raise editor.AssemblyError("render job is not the plan's own input")
     results: list[dict[str, Any]] = []
     for shot, job in zip(edl["shots"], renders["jobs"], strict=True):
         if shot["id"] != job["id"]:

@@ -776,3 +776,36 @@ phase now binds the plan to the current audio as well as the manifest, because
 updating the manifest alone is no longer the only thing between a stale shot and
 the creative-review gate.
 
+
+## Stage 6 batch one: FP-16 extension, FP-18 plan binding, FP-37 parity
+
+The first Stage 6 post went to thread D at 1fbb3b5b and came back Stage 6 OPEN,
+1 of 12 items closed: FP-25 accepted, FP-16, FP-18 and FP-37 partial with narrow
+follow-ups and no architectural change requested.
+
+FP-16, blast-radius extension (reviewer's ruling: not a new numbered finding).
+The seal treated a WAV header's declared frame count as proof those samples
+existed. `verified_master_pcm()` now reads the master once, refuses a payload
+shorter than the declared count, measures the same read with the fixed
+`inspect_audio()` and refuses a master whose digest no longer matches the audio
+lock, then returns the very bytes the seal slices. Upstream alignment measuring
+the file does not cover this: the master can be truncated between the two reads.
+Regression: a WAV with an intact header over a payload that lost 100000 bytes is
+refused; a complete master still passes.
+
+FP-18, plan binding. The reviewer ruled the render matrix binds to the validated
+plan, retaining the brief digest, with no widening of the candidate schema. So
+`bind_plan()` adds the brief's contract-time identity and the plan's own
+`render_inputs` to the validated plan and recomputes the plan fingerprint; the
+prompt is built from the plan's shots, not from the mutable brief. The seal
+verifies the plan's brief identity and the plan's own fingerprint before any
+work, and builds the matrix from `render_inputs`. The assembler refuses a matrix
+that names a different plan, omits the plan identity, carries a job whose prompt
+or frame is not the plan's own, or whose brief identity differs.
+
+FP-37, parity. The reviewer accepts two implementations provided the contract
+between them is pinned by tests. `test_a_genuine_request_from_prepare_passes_worker_validation`
+feeds a real `prepare()` request to the worker, and four mutations were each
+killed: producer field set, producer serialisation, worker field set, worker
+serialisation. Prompt, seed and reference mutations with a retained key are
+refused, and both entry points refuse before a volume reload or a model import.

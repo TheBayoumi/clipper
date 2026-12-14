@@ -131,10 +131,59 @@ def brief_identity(brief: dict[str, Any]) -> str:
     )
 
 
+PROMPT_TEMPLATE = (
+    "Same exact stylized dark curly-haired host wearing black rectangular "
+    "glasses and charcoal hoodie as reference image. Cinematic natural "
+    "physical actions and synchronized narration; never change identity, "
+    "outfit, or the warm studio layout. {character_action}. Camera: {camera}. "
+    "Set: {setting}. Emotion: {emotion}. No added captions, floating text, "
+    "overlays or new characters."
+)
+
+
+def render_inputs(plan: dict[str, Any], brief: dict[str, Any]) -> list[dict[str, Any]]:
+    """The plan's own render-driving inputs (FP-18).
+
+    The prompt is derived from the validated plan's shots, not from the mutable
+    brief, so the render matrix reads only fields the plan's fingerprint covers.
+    The brief supplies the approved reference frame, and the plan carries the
+    brief's contract-time identity, so the frame name is bound too.
+    """
+    specs = brief["shot_briefs"]
+    shots = plan["shots"]
+    if len(specs) != len(shots):
+        raise EpisodeTwoError("plan shots differ from approved director briefs")
+    return [
+        {
+            "id": shot["id"],
+            "frame": spec["reference_name"] + ".png",
+            "prompt": PROMPT_TEMPLATE.format(
+                character_action=shot["character_action"],
+                camera=shot["camera"],
+                setting=shot["setting"],
+                emotion=shot["emotion"],
+            ),
+        }
+        for shot, spec in zip(shots, specs, strict=True)
+    ]
+
+
+def bind_plan(plan: dict[str, Any], brief: dict[str, Any]) -> dict[str, Any]:
+    """Bind the approved brief and its render inputs into the validated plan."""
+    bound = dict(plan)
+    bound[BRIEF_DIGEST_FIELD] = brief[BRIEF_DIGEST_FIELD]
+    bound["render_inputs"] = render_inputs(plan, brief)
+    bound["fingerprint"] = timeline.digest(
+        {key: value for key, value in bound.items() if key != "fingerprint"}
+    )
+    return bound
+
+
 def contract(brief: Path, catalog: Path, target: Path) -> None:
     root = load(brief)
     root[BRIEF_DIGEST_FIELD] = brief_identity(root)
     selection, request, plan = build_contract(root, load(catalog))
+    plan = bind_plan(plan, root)
     write(target / "selection.json", selection)
     write(target / "director-request.json", request)
     write(target / "director-plan.json", plan)
@@ -302,16 +351,45 @@ def verified_brief(target: Path) -> dict[str, Any]:
 
 
 def render_jobs_payload(
-    jobs: list[dict[str, Any]], edl_fingerprint: str, brief_sha256: str
+    jobs: list[dict[str, Any]], edl_fingerprint: str, brief_sha256: str, plan_sha256: str
 ) -> dict[str, Any]:
     """The render matrix the workflow renders and keys its cache on (FP-18)."""
-    return {"jobs": jobs, "edl_fingerprint": edl_fingerprint, "brief_sha256": brief_sha256}
+    return {
+        "jobs": jobs,
+        "edl_fingerprint": edl_fingerprint,
+        "brief_sha256": brief_sha256,
+        "plan_sha256": plan_sha256,
+    }
+
+
+def verified_master_pcm(audio: Path, locked_sha256: str) -> bytes:
+    """The master PCM, proven to be the bytes the audio lock measured (FP-16).
+
+    A WAV header's declared frame count is not evidence that those samples
+    exist. The same read is measured and then sliced, so validation and
+    consumption cannot disagree about which bytes are the master.
+    """
+    with wave.open(str(audio), "rb") as recording:
+        declared = recording.getnframes()
+        pcm = recording.readframes(declared)
+    if len(pcm) != declared * 2:
+        raise EpisodeTwoError("master narration is shorter than its declared frame count")
+    measured, measured_sha = timeline.inspect_audio(audio)
+    if measured != declared or measured_sha != locked_sha256:
+        raise EpisodeTwoError("master narration changed after the audio lock")
+    return pcm
 
 
 def seal(target: Path) -> None:
     brief = verified_brief(target)
     request = load(target / "director-request.json")
     plan = load(target / "director-plan.json")
+    if plan.get(BRIEF_DIGEST_FIELD) != brief[BRIEF_DIGEST_FIELD]:
+        raise EpisodeTwoError("validated plan belongs to a different approved brief")
+    if timeline.digest(
+        {key: value for key, value in plan.items() if key != "fingerprint"}
+    ) != plan.get("fingerprint"):
+        raise EpisodeTwoError("validated plan no longer matches its own fingerprint")
     audio = target / "full-kokoro.wav"
     edl = timeline.build_timeline(
         request,
@@ -333,10 +411,12 @@ def seal(target: Path) -> None:
         {key: value for key, value in edl.items() if key != "fingerprint"}
     )
     write(target / "audio-locked-edl.json", edl)
-    with wave.open(str(audio), "rb") as recording:
-        pcm = recording.readframes(recording.getnframes())
+    pcm = verified_master_pcm(audio, edl["audio"]["sha256"])
     render_jobs: list[dict[str, Any]] = []
-    for index, (shot, spec) in enumerate(zip(edl["shots"], briefs, strict=True)):
+    inputs = plan["render_inputs"]
+    if len(inputs) != len(edl["shots"]):
+        raise EpisodeTwoError("plan render inputs differ from the locked EDL")
+    for index, (shot, entry) in enumerate(zip(edl["shots"], inputs, strict=True)):
         start, end = shot["start_sample"], shot["end_sample"]
         shot_audio = target / f"shot-{index:02d}.wav"
         with wave.open(str(shot_audio), "wb") as recording:
@@ -344,28 +424,13 @@ def seal(target: Path) -> None:
             recording.setsampwidth(2)
             recording.setframerate(timeline.RATE)
             recording.writeframes(pcm[start * 2 : end * 2])
-        frame = spec["reference_name"] + ".png"
-        prompt = (
-            "Same exact stylized dark curly-haired host wearing black rectangular "
-            "glasses and charcoal hoodie as reference image. Cinematic natural "
-            "physical actions and synchronized narration; never change identity, "
-            "outfit, or the warm studio layout. "
-            + spec["character_action"]
-            + ". Camera: "
-            + spec["camera"]
-            + ". Set: "
-            + spec["setting"]
-            + ". Emotion: "
-            + spec["emotion"]
-            + ". No added captions, floating text, overlays or new characters."
-        )
         render_jobs.append(
             {
                 "id": shot["id"],
                 "index": index,
-                "frame": frame,
+                "frame": entry["frame"],
                 "audio": shot_audio.name,
-                "prompt": prompt,
+                "prompt": entry["prompt"],
                 "seed": 1842 + index,
                 "audio_sha256": timeline.file_sha(shot_audio),
                 "duration_seconds": round((end - start) / timeline.RATE, 6),
@@ -373,7 +438,12 @@ def seal(target: Path) -> None:
         )
     write(
         target / "render-jobs.json",
-        render_jobs_payload(render_jobs, edl["fingerprint"], brief[BRIEF_DIGEST_FIELD]),
+        render_jobs_payload(
+            render_jobs,
+            edl["fingerprint"],
+            brief[BRIEF_DIGEST_FIELD],
+            plan["fingerprint"],
+        ),
     )
     print(
         json.dumps(
