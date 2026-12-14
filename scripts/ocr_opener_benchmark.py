@@ -98,6 +98,52 @@ def score_page(
     return {"number": number_ok, "title_line": title_line, "title_exact": exact}
 
 
+RENDER_MANIFEST = "render-manifest.json"
+RENDER_SCHEMA = "clipper-ocr-opener-render-v1"
+
+
+def write_manifest(path: Path, payload: dict[str, object]) -> None:
+    path.write_text(json.dumps(payload, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def verified_render(images_dir: Path, pdf: Path, *, crop: bool, dpi: int) -> dict[str, object]:
+    """The render manifest, proven to describe this PDF and this mode (FP-21).
+
+    Scoring selects images by filename, so without this the benchmark would
+    score whatever PNG happens to sit at that name: another PDF's render, a
+    different DPI, or a crop where the run asked for a full page.
+    """
+    manifest_path = images_dir / RENDER_MANIFEST
+    if not manifest_path.is_file():
+        raise SystemExit("no render manifest; run `render` before scoring")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("schema") != RENDER_SCHEMA:
+        raise SystemExit("render manifest schema is not the current one")
+    if manifest.get("pdf_sha256") != sha256_file(pdf):
+        raise SystemExit("rendered images belong to a different PDF")
+    if int(manifest.get("dpi", 0)) != dpi:
+        raise SystemExit("rendered images were produced at a different DPI")
+    if bool(manifest.get("crop")) != crop and not any(
+        bool(item.get("crop")) == crop for item in manifest.get("images", [])
+    ):
+        raise SystemExit("rendered images do not include the requested crop mode")
+    return manifest
+
+
+def verified_image(images_dir: Path, manifest: dict[str, object], page: int, *, crop: bool) -> Path:
+    entries = [
+        item
+        for item in manifest.get("images", [])
+        if int(item.get("page", -1)) == page and bool(item.get("crop")) == crop
+    ]
+    if len(entries) != 1:
+        raise SystemExit(f"render manifest has no single image for page {page}")
+    image = images_dir / str(entries[0]["file"])
+    if not image.is_file() or sha256_file(image) != entries[0]["sha256"]:
+        raise SystemExit(f"page {page} image is not the one this render produced")
+    return image
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -139,16 +185,44 @@ def cmd_render(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     doc = fitz.open(pdf)
+    rendered: list[dict[str, object]] = []
     for entry in fixture["openers"]:
         page = doc[entry["page"] - 1]
         full = out_dir / f"page-{entry['page']}.png"
         page.get_pixmap(dpi=args.dpi).save(full)
+        produced = [{"file": full.name, "crop": False}]
         if args.crop:
             img = Image.open(full)
             width, height = img.size
-            img.crop((0, 0, width, int(height * args.crop_fraction))).save(
-                out_dir / f"crop-{entry['page']}.png"
+            cropped = out_dir / f"crop-{entry['page']}.png"
+            img.crop((0, 0, width, int(height * args.crop_fraction))).save(cropped)
+            produced.append({"file": cropped.name, "crop": True})
+        for item in produced:
+            image = out_dir / str(item["file"])
+            with Image.open(image) as opened:
+                width, height = opened.size
+            rendered.append(
+                {
+                    "page": entry["page"],
+                    "file": item["file"],
+                    "crop": item["crop"],
+                    "width": width,
+                    "height": height,
+                    "sha256": sha256_file(image),
+                }
             )
+    # FP-21: the render records what produced each image, so a later scoring
+    # pass can prove the image it scores is this render of this PDF.
+    write_manifest(
+        out_dir / RENDER_MANIFEST,
+        {
+            "schema": RENDER_SCHEMA,
+            "pdf_sha256": sha256_file(pdf),
+            "dpi": args.dpi,
+            "crop_fraction": args.crop_fraction,
+            "images": rendered,
+        },
+    )
     print(f"rendered {len(fixture['openers'])} pages at {args.dpi} dpi")
     return 0
 
@@ -269,11 +343,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     if missing:
         raise SystemExit(f"contents pages give no title for chapter numbers {missing}")
     images = Path(args.images_dir)
+    manifest = verified_render(images, Path(args.pdf), crop=bool(args.crop), dpi=args.dpi)
     scratch = Path(args.out).parent / "ocr-scratch"
     scratch.mkdir(parents=True, exist_ok=True)
     rows = []
     for entry in fixture["openers"]:
-        path = images / f"{'crop' if args.crop else 'page'}-{entry['page']}.png"
+        path = verified_image(images, manifest, entry["page"], crop=bool(args.crop))
         started = time.monotonic()
         result = _run_isolated(args.candidate, path, scratch)
         if "error" in result:
@@ -337,6 +412,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--images-dir", required=True)
     run.add_argument("--out", required=True)
     run.add_argument("--crop", action="store_true")
+    run.add_argument("--dpi", type=int, default=DPI)
     run.set_defaults(func=cmd_run)
     worker = sub.add_parser("_worker")
     worker.add_argument("candidate")
