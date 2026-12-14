@@ -508,23 +508,31 @@ jobs:
               return chosen, invalidations
 
 
+          def epoch_stamp(value, what):
+              """C4-F06: an epoch that fits in a datetime, or a refusal."""
+              try:
+                  return datetime.fromtimestamp(int(value), tz=timezone.utc)
+              except (ValueError, OverflowError, OSError):
+                  raise Refuse(f"{what} is out of range") from None
+
+
           def coverage():
+              # C4-F06: the clock is read here, not captured when the job started.
+              now = datetime.now(timezone.utc)
               markers = refs(MARKERS)
               last_success = None
               for ref in markers:
                   match = MARKER.fullmatch(ref)
                   if match is None:
                       raise Refuse(f"a liveness marker is malformed: {ref}")
-                  when = datetime.fromtimestamp(int(match.group(1)), tz=timezone.utc)
+                  when = epoch_stamp(match.group(1), "a liveness marker")
                   last_success = when if last_success is None else max(last_success, when)
               if last_success is None:
                   raise Refuse("the recorder has never completed a pass")
-              if last_success > NOW:
+              if last_success > now:
                   raise Refuse("the recorder's liveness marker is dated in the future")
-              if NOW - last_success > LIVENESS:
+              if now - last_success > LIVENESS:
                   raise Refuse("the recorder's liveness marker is stale")
-              # C4-F06: the bootstrap and the gaps are separate grammars, and the
-              # bootstrap is a single record that cannot be in the future.
               newest = None
               bootstrapped = None
               for ref in refs(GAPS):
@@ -532,18 +540,18 @@ jobs:
                   if boot is not None:
                       if bootstrapped is not None:
                           raise Refuse("more than one bootstrap record exists")
-                      bootstrapped = datetime.fromtimestamp(int(boot.group(1)), tz=timezone.utc)
-                      if bootstrapped > NOW:
+                      bootstrapped = epoch_stamp(boot.group(1), "the bootstrap record")
+                      if bootstrapped > now:
                           raise Refuse("the bootstrap record is dated in the future")
                       continue
                   match = GAP.fullmatch(ref)
                   if match is None:
                       raise Refuse(f"a coverage ref is malformed: {ref}")
-                  began = datetime.fromtimestamp(int(match.group(1)), tz=timezone.utc)
-                  recovered = datetime.fromtimestamp(int(match.group(2)), tz=timezone.utc)
+                  began = epoch_stamp(match.group(1), "a coverage gap")
+                  recovered = epoch_stamp(match.group(2), "a coverage gap")
                   if recovered <= began:
                       raise Refuse(f"a coverage ref records a reversed interval: {ref}")
-                  if recovered > NOW:
+                  if recovered > now:
                       raise Refuse(f"a coverage gap is unresolved: {ref}")
                   newest = recovered if newest is None else max(newest, recovered)
               if bootstrapped is None:
