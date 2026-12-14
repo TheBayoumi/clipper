@@ -21,7 +21,7 @@ def _module():
 def test_spy_parses_prefixed_modal_structured_events(tmp_path: Path) -> None:
     module = _module()
     spy = module.ModalExecutionSpy(
-        ("clipper-open-editor",), tmp_path / "spy.ndjson", execution_id="exec-123"
+        ("clipper-open-editor",), tmp_path / "spy.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT"
     )
     payload = spy._parse_json(
         "2026-08-28T02:21:28Z fc-123 ta-456 "
@@ -78,7 +78,7 @@ def test_spy_summary_surfaces_projection_repartition_and_oom(tmp_path: Path) -> 
 
 def test_spy_tracks_only_known_structured_fields(tmp_path: Path) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "spy.ndjson", execution_id="exec-123")
+    spy = module.ModalExecutionSpy(("app",), tmp_path / "spy.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
     compact = spy._compact_event(
         {
             "event": "editorial_repartition",
@@ -95,10 +95,10 @@ def test_spy_tracks_only_known_structured_fields(tmp_path: Path) -> None:
 
 def test_spy_treats_capacity_rejection_as_recoverable(tmp_path: Path) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "spy.ndjson", execution_id="exec-123")
+    spy = module.ModalExecutionSpy(("app",), tmp_path / "spy.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
     spy._record(
         "app",
-        '{"execution_id":"exec-123","event":"application_result","application_status":"CAPACITY_REJECTED",'
+        'fc-ROOT {"execution_id":"exec-123","event":"application_result","application_status":"CAPACITY_REJECTED",'
         '"recovery_action":"REPARTITION"}',
     )
     assert spy.abort_reason is None
@@ -106,10 +106,10 @@ def test_spy_treats_capacity_rejection_as_recoverable(tmp_path: Path) -> None:
 
 def test_spy_aborts_nonrecoverable_application_failure(tmp_path: Path) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "spy.ndjson", execution_id="exec-123")
+    spy = module.ModalExecutionSpy(("app",), tmp_path / "spy.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
     spy._record(
         "app",
-        '{"execution_id":"exec-123","event":"application_result","application_status":"FAILED","error_type":"ValueError"}',
+        'fc-ROOT {"execution_id":"exec-123","event":"application_result","application_status":"FAILED","error_type":"ValueError"}',
     )
     assert spy.abort_reason is not None
     assert "non-recoverable" in spy.abort_reason
@@ -117,10 +117,10 @@ def test_spy_aborts_nonrecoverable_application_failure(tmp_path: Path) -> None:
 
 def test_spy_aborts_underpartitioned_measured_request(tmp_path: Path) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "spy.ndjson", execution_id="exec-123")
+    spy = module.ModalExecutionSpy(("app",), tmp_path / "spy.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
     spy._record(
         "app",
-        '{"execution_id":"exec-123","event":"editorial_repartition","observed_input_tokens":1000000,'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_repartition","observed_input_tokens":1000000,'
         '"target_input_tokens":250000,"partition_count":2,'
         '"ranges":[[0,50],[50,100]]}',
     )
@@ -130,10 +130,10 @@ def test_spy_aborts_underpartitioned_measured_request(tmp_path: Path) -> None:
 
 def test_spy_accepts_valid_multiway_repartition(tmp_path: Path) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "spy.ndjson", execution_id="exec-123")
+    spy = module.ModalExecutionSpy(("app",), tmp_path / "spy.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
     spy._record(
         "app",
-        '{"execution_id":"exec-123","event":"editorial_repartition","observed_input_tokens":1000000,'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_repartition","observed_input_tokens":1000000,'
         '"target_input_tokens":250000,"partition_count":4,'
         '"ranges":[[0,25],[25,50],[50,75],[75,100]]}',
     )
@@ -143,90 +143,90 @@ def test_spy_accepts_valid_multiway_repartition(tmp_path: Path) -> None:
 def test_spy_aborts_projection_expansion_and_nonshrinking_context(tmp_path: Path) -> None:
     module = _module()
     projection = module.ModalExecutionSpy(
-        ("app",), tmp_path / "projection.ndjson", execution_id="exec-123"
+        ("app",), tmp_path / "projection.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT"
     )
     projection._record(
         "app",
-        '{"execution_id":"exec-123","event":"editorial_evidence_projection","raw_event_count":10,'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_evidence_projection","raw_event_count":10,'
         '"projected_event_count":11,"raw_serialized_bytes":100,'
         '"projected_serialized_bytes":101}',
     )
     assert projection.abort_reason is not None
 
     context = module.ModalExecutionSpy(
-        ("app",), tmp_path / "context.ndjson", execution_id="exec-123"
+        ("app",), tmp_path / "context.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT"
     )
     context._record(
         "app",
-        '{"execution_id":"exec-123","event":"editorial_context_repartition","previous_range":[0,100],"next_range":[0,100]}',
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_context_repartition","previous_range":[0,100],"next_range":[0,100]}',
     )
     assert context.abort_reason is not None
 
 
 def test_spy_aborts_repeated_identical_request_plan_without_progress(tmp_path: Path) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "repeat.ndjson", execution_id="exec-123")
+    spy = module.ModalExecutionSpy(("app",), tmp_path / "repeat.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
     plan = (
-        '{"execution_id":"exec-123","event":"editorial_request_plan","task":"source_hazards:w0-w9",'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_request_plan","task":"source_hazards:w0-w9",'
         '"input_tokens":1000,"context_limit_tokens":2000,'
         '"available_output_tokens":1000,"generation_budget_tokens":100,'
         '"serialized_request_bytes":5000}'
     )
-    spy._record("app", plan)
+    spy._record("app", "fc-ROOT " + plan)
     assert spy.abort_reason is None
-    spy._record("app", plan)
+    spy._record("app", "fc-ROOT " + plan)
     assert spy.abort_reason is not None
     assert "without forward progress" in spy.abort_reason
 
 
 def test_spy_allows_same_plan_after_producer_terminal_progress(tmp_path: Path) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "progress.ndjson", execution_id="exec-123")
+    spy = module.ModalExecutionSpy(("app",), tmp_path / "progress.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
     plan = (
-        '{"execution_id":"exec-123","event":"editorial_request_plan","task":"semantic_cores:w0-w9",'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_request_plan","task":"semantic_cores:w0-w9",'
         '"input_tokens":1000,"context_limit_tokens":2000,'
         '"available_output_tokens":1000,"generation_budget_tokens":100,'
         '"serialized_request_bytes":5000}'
     )
     spy._record(
         "app",
-        '{"execution_id":"exec-123","event":"editorial_remote_call_start","invocation_id":"inv-1",'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_remote_call_start","invocation_id":"inv-1",'
         '"task":"semantic_cores:w0-w9"}',
     )
-    spy._record("app", plan)
+    spy._record("app", "fc-ROOT " + plan)
     spy._record(
         "app",
-        '{"execution_id":"exec-123","event":"editorial_remote_call_terminal","invocation_id":"inv-1",'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_remote_call_terminal","invocation_id":"inv-1",'
         '"task":"semantic_cores:w0-w9","status":"COMPLETE"}',
     )
     spy._record(
         "app",
-        '{"execution_id":"exec-123","event":"editorial_remote_call_start","invocation_id":"inv-2",'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_remote_call_start","invocation_id":"inv-2",'
         '"task":"semantic_cores:w0-w9"}',
     )
-    spy._record("app", plan)
+    spy._record("app", "fc-ROOT " + plan)
     assert spy.abort_reason is None
 
 
 def test_spy_aborts_invalid_generation_plan(tmp_path: Path) -> None:
     module = _module()
     context = module.ModalExecutionSpy(
-        ("app",), tmp_path / "context-plan.ndjson", execution_id="exec-123"
+        ("app",), tmp_path / "context-plan.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT"
     )
     context._record(
         "app",
-        '{"execution_id":"exec-123","event":"editorial_request_plan","task":"x","input_tokens":100,'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_request_plan","task":"x","input_tokens":100,'
         '"context_limit_tokens":100,"available_output_tokens":1,'
         '"generation_budget_tokens":1,"serialized_request_bytes":100}',
     )
     assert context.abort_reason is not None
 
     output = module.ModalExecutionSpy(
-        ("app",), tmp_path / "output-plan.ndjson", execution_id="exec-123"
+        ("app",), tmp_path / "output-plan.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT"
     )
     output._record(
         "app",
-        '{"execution_id":"exec-123","event":"editorial_request_plan","task":"x","input_tokens":50,'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_request_plan","task":"x","input_tokens":50,'
         '"context_limit_tokens":100,"available_output_tokens":20,'
         '"generation_budget_tokens":21,"serialized_request_bytes":100}',
     )
@@ -238,7 +238,7 @@ def test_spy_log_follow_uses_live_stream_without_historical_range(
     monkeypatch,
 ) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "spy.ndjson", execution_id="exec-123")
+    spy = module.ModalExecutionSpy(("app",), tmp_path / "spy.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
 
     class _Process:
         stdout = iter(())
@@ -275,7 +275,7 @@ def test_spy_aborts_if_active_log_follower_reaches_clean_eof(
     monkeypatch,
 ) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "spy-eof.ndjson", execution_id="exec-123")
+    spy = module.ModalExecutionSpy(("app",), tmp_path / "spy-eof.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
 
     class _Process:
         stdout = iter(())
@@ -302,10 +302,10 @@ def test_spy_aborts_if_active_log_follower_reaches_clean_eof(
 
 def test_spy_accepts_measured_capacity_probe(tmp_path: Path) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "probe.ndjson", execution_id="exec-123")
+    spy = module.ModalExecutionSpy(("app",), tmp_path / "probe.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
     spy._record(
         "app",
-        '{"execution_id":"exec-123","event":"editorial_capacity_probe","status":"CAPACITY_REJECTED",'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_capacity_probe","status":"CAPACITY_REJECTED",'
         '"task":"source_hazards:acceptance_probe:video","input_tokens":4239373,'
         '"context_limit_tokens":262144,"serialized_request_bytes":10000000}',
     )
@@ -315,10 +315,10 @@ def test_spy_accepts_measured_capacity_probe(tmp_path: Path) -> None:
 
 def test_spy_rejects_capacity_probe_without_measured_context(tmp_path: Path) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "bad-probe.ndjson", execution_id="exec-123")
+    spy = module.ModalExecutionSpy(("app",), tmp_path / "bad-probe.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
     spy._record(
         "app",
-        '{"execution_id":"exec-123","event":"editorial_capacity_probe","status":"CAPACITY_REJECTED","input_tokens":4239373}',
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_capacity_probe","status":"CAPACITY_REJECTED","input_tokens":4239373}',
     )
     assert spy.abort_reason is not None
     assert "omitted measured token/context" in spy.abort_reason
@@ -336,27 +336,27 @@ def test_spy_scopes_pipeline_and_model_events_to_one_execution(tmp_path: Path) -
     spy._record(
         "clipper-production-pipeline",
         "2026-08-28T12:00:00Z fc-OTHER "
-        '{"execution_id":"exec-123","event":"editorial_evidence_projection","raw_event_count":10,'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_evidence_projection","raw_event_count":10,'
         '"projected_event_count":1,"raw_serialized_bytes":100,'
         '"projected_serialized_bytes":10}',
     )
     spy._record(
         "clipper-production-pipeline",
         "2026-08-28T12:00:01Z fc-ABC123 "
-        '{"execution_id":"exec-123","event":"editorial_evidence_projection","raw_event_count":10,'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_evidence_projection","raw_event_count":10,'
         '"projected_event_count":1,"raw_serialized_bytes":100,'
         '"projected_serialized_bytes":10}',
     )
     spy._record(
         "clipper-open-editor",
         "2026-08-28T12:00:02Z fc-CHILD1 "
-        '{"execution_id":"exec-123","event":"editorial_generation_complete","execution_id":"other",'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_generation_complete","execution_id":"other",'
         '"task":"source_hazards:x","duration_seconds":1}',
     )
     spy._record(
         "clipper-open-editor",
         "2026-08-28T12:00:03Z fc-CHILD2 "
-        '{"execution_id":"exec-123","event":"editorial_generation_complete","execution_id":"exec-123",'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_generation_complete","execution_id":"exec-123",'
         '"task":"source_hazards:x","duration_seconds":1}',
     )
 
@@ -375,7 +375,7 @@ def test_spy_rejects_non_finite_generation_stall_timeout(
     module = _module()
     monkeypatch.setenv("CLIPPER_MODAL_GENERATION_STALL_SECONDS", value)
     with pytest.raises(ValueError, match="finite and positive"):
-        module.ModalExecutionSpy(("app",), tmp_path / "bad-stall.ndjson", execution_id="exec-123")
+        module.ModalExecutionSpy(("app",), tmp_path / "bad-stall.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
 
 
 def test_spy_aborts_editorial_remote_call_that_exceeds_progress_deadline(
@@ -388,12 +388,13 @@ def test_spy_aborts_editorial_remote_call_that_exceeds_progress_deadline(
         tmp_path / "stall.ndjson",
         generation_stall_seconds=10,
         execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
     )
     clock = {"now": 100.0}
     monkeypatch.setattr(module.time, "monotonic", lambda: clock["now"])
     spy._record(
         "clipper-production-pipeline",
-        '{"execution_id":"exec-123","event":"editorial_remote_call_start","execution_id":"exec-123",'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_remote_call_start","execution_id":"exec-123",'
         '"invocation_id":"inv-1","task":"source_hazards:x"}',
     )
     assert spy.abort_reason is None
@@ -406,10 +407,10 @@ def test_spy_aborts_editorial_remote_call_that_exceeds_progress_deadline(
 
 def test_spy_aborts_explicit_editorial_execution_timeout(tmp_path: Path) -> None:
     module = _module()
-    spy = module.ModalExecutionSpy(("app",), tmp_path / "timeout.ndjson", execution_id="exec-123")
+    spy = module.ModalExecutionSpy(("app",), tmp_path / "timeout.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT")
     spy._record(
         "app",
-        '{"execution_id":"exec-123","event":"editorial_execution_timeout","task":"source_hazards:x",'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_execution_timeout","task":"source_hazards:x",'
         '"timeout_seconds":900,"recovery_action":"REPARTITION"}',
     )
     assert spy.abort_reason is not None
@@ -424,20 +425,21 @@ def test_spy_requires_closed_pipeline_editorial_calls_before_terminal_barrier(
         ("clipper-open-editor", "clipper-production-pipeline"),
         tmp_path / "terminal.ndjson",
         execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
     )
     spy._record(
         "clipper-production-pipeline",
-        '{"execution_id":"exec-123","event":"editorial_remote_call_start","execution_id":"exec-123",'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_remote_call_start","execution_id":"exec-123",'
         '"invocation_id":"inv-1","task":"source_hazards:x"}',
     )
     spy._record(
         "clipper-production-pipeline",
-        '{"execution_id":"exec-123","event":"editorial_remote_call_terminal","execution_id":"exec-123",'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_remote_call_terminal","execution_id":"exec-123",'
         '"invocation_id":"inv-1","task":"source_hazards:x","status":"COMPLETE"}',
     )
     spy._record(
         "clipper-production-pipeline",
-        '{"execution_id":"exec-123","event":"production_cycle_terminal","execution_id":"exec-123",'
+        'fc-ROOT {"execution_id":"exec-123","event":"production_cycle_terminal","execution_id":"exec-123",'
         '"status":"PASS","pipeline_status":"SUCCESS","review_status":"NOT_RENDERED"}',
     )
 
@@ -454,15 +456,16 @@ def test_spy_rejects_production_terminal_while_editorial_call_is_active(tmp_path
         ("clipper-open-editor", "clipper-production-pipeline"),
         tmp_path / "active-at-terminal.ndjson",
         execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
     )
     spy._record(
         "clipper-production-pipeline",
-        '{"execution_id":"exec-123","event":"editorial_remote_call_start","execution_id":"exec-123",'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_remote_call_start","execution_id":"exec-123",'
         '"invocation_id":"inv-1","task":"quality_windows:x"}',
     )
     spy._record(
         "clipper-production-pipeline",
-        '{"execution_id":"exec-123","event":"production_cycle_terminal","execution_id":"exec-123","status":"PASS"}',
+        'fc-ROOT {"execution_id":"exec-123","event":"production_cycle_terminal","execution_id":"exec-123","status":"PASS"}',
     )
 
     assert spy.abort_reason is not None
@@ -476,26 +479,27 @@ def test_late_model_diagnostic_cannot_invalidate_closed_pipeline_barrier(tmp_pat
         ("clipper-open-editor", "clipper-production-pipeline"),
         tmp_path / "late-diagnostic.ndjson",
         execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
     )
     spy._record(
         "clipper-production-pipeline",
-        '{"execution_id":"exec-123","event":"editorial_remote_call_start","execution_id":"exec-123",'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_remote_call_start","execution_id":"exec-123",'
         '"invocation_id":"inv-1","task":"quality_windows:x"}',
     )
     spy._record(
         "clipper-production-pipeline",
-        '{"execution_id":"exec-123","event":"editorial_remote_call_terminal","execution_id":"exec-123",'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_remote_call_terminal","execution_id":"exec-123",'
         '"invocation_id":"inv-1","task":"quality_windows:x","status":"COMPLETE"}',
     )
     spy._record(
         "clipper-production-pipeline",
-        '{"execution_id":"exec-123","event":"production_cycle_terminal","execution_id":"exec-123","status":"PASS"}',
+        'fc-ROOT {"execution_id":"exec-123","event":"production_cycle_terminal","execution_id":"exec-123","status":"PASS"}',
     )
     assert spy.wait_for_producer_barrier(timeout_seconds=0.1) is True
 
     spy._record(
         "clipper-open-editor",
-        '{"execution_id":"exec-123","event":"editorial_execution_timeout","execution_id":"exec-123",'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_execution_timeout","execution_id":"exec-123",'
         '"task":"quality_windows:x","timeout_seconds":900,"recovery_action":"REPARTITION"}',
     )
 
@@ -517,7 +521,7 @@ def test_spy_cannot_pass_terminal_drain_without_terminal_event(
         lambda seconds: clock.__setitem__("now", clock["now"] + seconds),
     )
     spy = module.ModalExecutionSpy(
-        ("app",), tmp_path / "missing-terminal.ndjson", execution_id="exec-123"
+        ("app",), tmp_path / "missing-terminal.ndjson", execution_id="exec-123", root_function_call_id="fc-ROOT"
     )
 
     assert spy.wait_for_producer_barrier(timeout_seconds=0.5) is False
@@ -529,10 +533,11 @@ def test_spy_retains_execution_scoped_editorial_runtime_metadata(tmp_path: Path)
         ("clipper-open-editor", "clipper-production-pipeline"),
         tmp_path / "runtime-metadata.ndjson",
         execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
     )
     spy._record(
         "clipper-open-editor",
-        '{"execution_id":"exec-123","event":"editorial_request_plan","execution_id":"exec-123",'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_request_plan","execution_id":"exec-123",'
         '"invocation_id":"inv-runtime","task":"source_hazards:x",'
         '"input_tokens":12345,"context_limit_tokens":262144,'
         '"available_output_tokens":249799,"generation_budget_tokens":512,'
@@ -559,10 +564,11 @@ def test_spy_stall_snapshot_is_safe_during_concurrent_terminal_record(tmp_path: 
         tmp_path / "concurrent-stall.ndjson",
         generation_stall_seconds=999,
         execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
     )
     spy._record(
         "clipper-production-pipeline",
-        '{"execution_id":"exec-123","event":"editorial_remote_call_start","execution_id":"exec-123",'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_remote_call_start","execution_id":"exec-123",'
         '"invocation_id":"inv-1","task":"source_hazards:x"}',
     )
 
@@ -582,7 +588,7 @@ def test_spy_stall_snapshot_is_safe_during_concurrent_terminal_record(tmp_path: 
         started.wait(timeout=1)
         spy._record(
             "clipper-production-pipeline",
-            '{"execution_id":"exec-123","event":"editorial_remote_call_terminal","execution_id":"exec-123",'
+            'fc-ROOT {"execution_id":"exec-123","event":"editorial_remote_call_terminal","execution_id":"exec-123",'
             '"invocation_id":"inv-1","task":"source_hazards:x","status":"COMPLETE"}',
         )
         finished.set()
@@ -603,15 +609,16 @@ def test_spy_accepts_complete_authoritative_deadline_rejection(tmp_path: Path) -
         ("clipper-open-editor", "clipper-production-pipeline"),
         tmp_path / "deadline-terminal.ndjson",
         execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
     )
     spy._record(
         "clipper-production-pipeline",
-        '{"execution_id":"exec-123","event":"editorial_remote_call_start","execution_id":"exec-123",'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_remote_call_start","execution_id":"exec-123",'
         '"invocation_id":"inv-deadline","task":"source_hazards:deadline_probe:video"}',
     )
     spy._record(
         "clipper-production-pipeline",
-        '{"execution_id":"exec-123","event":"editorial_remote_call_terminal","execution_id":"exec-123",'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_remote_call_terminal","execution_id":"exec-123",'
         '"invocation_id":"inv-deadline","task":"source_hazards:deadline_probe:video",'
         '"status":"CAPACITY_REJECTED","reason":"generation_runtime_deadline",'
         '"generation_deadline_seconds":300.0,"elapsed_seconds":300.2,'
@@ -644,16 +651,17 @@ def test_spy_rejects_incomplete_authoritative_deadline_evidence(
         ("clipper-open-editor", "clipper-production-pipeline"),
         tmp_path / "bad-deadline-terminal.ndjson",
         execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
     )
     spy._record(
         "clipper-production-pipeline",
-        '{"execution_id":"exec-123","event":"editorial_remote_call_start","execution_id":"exec-123",'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_remote_call_start","execution_id":"exec-123",'
         '"invocation_id":"inv-deadline","task":"source_hazards:deadline_probe:video"}',
     )
     elapsed = "" if "elapsed_seconds" in terminal_suffix else ',"elapsed_seconds":300.2'
     spy._record(
         "clipper-production-pipeline",
-        '{"execution_id":"exec-123","event":"editorial_remote_call_terminal","execution_id":"exec-123",'
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_remote_call_terminal","execution_id":"exec-123",'
         '"invocation_id":"inv-deadline","task":"source_hazards:deadline_probe:video",'
         '"status":"CAPACITY_REJECTED","reason":"generation_runtime_deadline",'
         '"generation_deadline_seconds":300.0' + elapsed + "," + terminal_suffix + "}",
@@ -668,17 +676,18 @@ def test_spy_terminal_barrier_waits_for_active_vision_generation(tmp_path: Path)
         ("clipper-open-editor", "clipper-production-pipeline"),
         tmp_path / "vision-terminal-barrier.ndjson",
         execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
     )
     spy._record(
         "clipper-open-editor",
         "2026-09-11T13:00:00Z fc-VISION1 "
-        '{"execution_id":"exec-123","event":"vision_generation_start","execution_id":"exec-123",'
+        'fc-ROOT {"execution_id":"exec-123","event":"vision_generation_start","execution_id":"exec-123",'
         '"worker_lifecycle_id":"vision-1","task":"source_policy_visual_scout",'
         '"attempt":1,"frames":8}',
     )
     spy._record(
         "clipper-production-pipeline",
-        '{"execution_id":"exec-123","event":"production_cycle_terminal","execution_id":"exec-123",'
+        'fc-ROOT {"execution_id":"exec-123","event":"production_cycle_terminal","execution_id":"exec-123",'
         '"status":"PASS","pipeline_status":"SUCCESS","review_status":"NOT_RENDERED"}',
     )
 
@@ -688,7 +697,7 @@ def test_spy_terminal_barrier_waits_for_active_vision_generation(tmp_path: Path)
     spy._record(
         "clipper-open-editor",
         "2026-09-11T13:00:01Z fc-VISION1 "
-        '{"execution_id":"exec-123","event":"vision_inference_error","execution_id":"exec-123",'
+        'fc-ROOT {"execution_id":"exec-123","event":"vision_inference_error","execution_id":"exec-123",'
         '"worker_lifecycle_id":"vision-1","task":"source_policy_visual_scout",'
         '"error_type":"InputCancellation"}',
     )
@@ -701,12 +710,13 @@ def test_spy_keeps_parallel_generations_from_one_warm_container_distinct(tmp_pat
         ("clipper-open-editor", "clipper-production-pipeline"),
         tmp_path / "vision-call-identity.ndjson",
         execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
     )
     for call_id in ("fc-VISIONA", "fc-VISIONB"):
         spy._record(
             "clipper-open-editor",
             f"2026-09-11T13:00:00Z {call_id} "
-            '{"execution_id":"exec-123","event":"vision_generation_start","execution_id":"exec-123",'
+            'fc-ROOT {"execution_id":"exec-123","event":"vision_generation_start","execution_id":"exec-123",'
             '"worker_lifecycle_id":"same-container","task":"source_policy_visual_scout",'
             '"attempt":1,"frames":8}',
         )
@@ -715,7 +725,7 @@ def test_spy_keeps_parallel_generations_from_one_warm_container_distinct(tmp_pat
     spy._record(
         "clipper-open-editor",
         "2026-09-11T13:00:01Z fc-VISIONA "
-        '{"execution_id":"exec-123","event":"vision_generation_complete","execution_id":"exec-123",'
+        'fc-ROOT {"execution_id":"exec-123","event":"vision_generation_complete","execution_id":"exec-123",'
         '"worker_lifecycle_id":"same-container","task":"source_policy_visual_scout"}',
     )
     assert [item["invocation_id"] for item in spy.summary()["active_vision_generations"]] == [
@@ -729,10 +739,11 @@ def test_spy_rejects_duplicate_or_unmatched_vision_lifecycle(tmp_path: Path) -> 
         ("clipper-open-editor", "clipper-production-pipeline"),
         tmp_path / "vision-duplicate.ndjson",
         execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
     )
     line = (
         "2026-09-11T13:00:00Z fc-VISION1 "
-        '{"execution_id":"exec-123","event":"vision_generation_start","execution_id":"exec-123",'
+        'fc-ROOT {"execution_id":"exec-123","event":"vision_generation_start","execution_id":"exec-123",'
         '"worker_lifecycle_id":"container","task":"source_policy_visual_scout",'
         '"attempt":1,"frames":8}'
     )
@@ -744,11 +755,12 @@ def test_spy_rejects_duplicate_or_unmatched_vision_lifecycle(tmp_path: Path) -> 
         ("clipper-open-editor", "clipper-production-pipeline"),
         tmp_path / "vision-unmatched.ndjson",
         execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
     )
     unmatched._record(
         "clipper-open-editor",
         "2026-09-11T13:00:01Z fc-VISION2 "
-        '{"execution_id":"exec-123","event":"vision_inference_error","execution_id":"exec-123",'
+        'fc-ROOT {"execution_id":"exec-123","event":"vision_inference_error","execution_id":"exec-123",'
         '"worker_lifecycle_id":"container","task":"source_policy_visual_scout",'
         '"error_type":"InputCancellation"}',
     )
@@ -763,7 +775,7 @@ def test_spy_refuses_a_line_it_cannot_attribute_to_any_run(tmp_path: Path) -> No
 
     spy._record(
         "clipper-production-pipeline",
-        '{"execution_id":"exec-123","event":"production_cycle_terminal","status":"PASS"}',
+        'fc-ROOT {"execution_id":"exec-123","event":"production_cycle_terminal","status":"PASS"}',
     )
 
     assert spy.event_counts == {}
@@ -785,7 +797,7 @@ def test_spy_refuses_a_pipeline_line_from_another_call_of_the_same_execution(
     spy._record(
         "clipper-production-pipeline",
         "2026-08-28T12:00:00Z fc-OTHER "
-        '{"execution_id":"exec-123","event":"production_cycle_terminal","status":"PASS"}',
+        'fc-ROOT {"execution_id":"exec-123","event":"production_cycle_terminal","status":"PASS"}',
     )
 
     assert spy.event_counts == {}
@@ -794,7 +806,7 @@ def test_spy_refuses_a_pipeline_line_from_another_call_of_the_same_execution(
     spy._record(
         "clipper-production-pipeline",
         "2026-08-28T12:00:01Z fc-ROOT "
-        '{"execution_id":"exec-123","event":"production_cycle_terminal","status":"PASS"}',
+        'fc-ROOT {"execution_id":"exec-123","event":"production_cycle_terminal","status":"PASS"}',
     )
 
     assert spy.event_counts["production_cycle_terminal"] == 1
@@ -824,7 +836,7 @@ def test_spy_refuses_a_line_it_cannot_attribute_to_any_run(tmp_path: Path) -> No
 
     spy._record(
         "clipper-production-pipeline",
-        '{"execution_id":"exec-123","event":"production_cycle_terminal","status":"PASS"}',
+        'fc-ROOT {"execution_id":"exec-123","event":"production_cycle_terminal","status":"PASS"}',
     )
 
     assert spy.event_counts == {}
@@ -846,7 +858,7 @@ def test_spy_refuses_a_pipeline_line_from_another_call_of_the_same_execution(
     spy._record(
         "clipper-production-pipeline",
         "2026-08-28T12:00:00Z fc-OTHER "
-        '{"execution_id":"exec-123","event":"production_cycle_terminal","status":"PASS"}',
+        'fc-ROOT {"execution_id":"exec-123","event":"production_cycle_terminal","status":"PASS"}',
     )
 
     assert spy.event_counts == {}
@@ -855,7 +867,7 @@ def test_spy_refuses_a_pipeline_line_from_another_call_of_the_same_execution(
     spy._record(
         "clipper-production-pipeline",
         "2026-08-28T12:00:01Z fc-ROOT "
-        '{"execution_id":"exec-123","event":"production_cycle_terminal","status":"PASS"}',
+        'fc-ROOT {"execution_id":"exec-123","event":"production_cycle_terminal","status":"PASS"}',
     )
 
     assert spy.event_counts["production_cycle_terminal"] == 1

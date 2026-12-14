@@ -4,6 +4,17 @@ Written because the workspace container was lost twice and the recovery plan
 lived only in a chat. Nothing here replaces the review record in the review
 thread; it records how the branch is being rebuilt and what is still unproven.
 
+## Two rules for replaying a file, learned the hard way
+
+1. Skip git-history commands inside the transcript stream for that file. A
+   `git checkout <file>` in the middle of the stream silently reverts the edits
+   that came before it, and the replay then looks like it ran and produced
+   nothing.
+2. Verify every insertion by parsing the result, not by the script's own
+   "added" message. For YAML, load it and list the keys; for Python, parse it and
+   check for duplicate top-level names. An edit that prints success and changes
+   nothing is the normal case, not the exception.
+
 ## What was lost
 
 The workspace container was replaced on 2026-12-14 at about 21:42. The working
