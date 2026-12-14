@@ -71,13 +71,42 @@ def test_modal_vision_deadline_cancels_remote_call_and_surfaces_repartition(
 
 
 def test_vision_deadline_is_repartitionable_capacity_signal() -> None:
+    """FP-43: the permission comes from the fields, not from the words.
+
+    This is the shape the provider emits when it has confirmed the timed-out call
+    reached terminal state; every field below is set by inspect() before it raises.
+    """
     error = ModalRemoteError(
         function_name="VisionModel.inspect",
         error_type="VisionGenerationDeadlineError",
         message="vision generation exceeded the bounded client deadline",
-        details={"reason": "generation_runtime_deadline"},
+        details={
+            "reason": "generation_runtime_deadline",
+            "cancellation_confirmed": True,
+            "recovery_action": "REPARTITION",
+        },
     )
     assert visual_ai._is_vision_capacity_error(error)
+
+
+def test_a_deadline_message_without_structured_confirmation_is_not_repartitionable() -> None:
+    """FP-43: text alone must not grant permission to repartition.
+
+    Two counterexamples the old substring match accepted: a bare RuntimeError whose
+    message carries the marker, and a deadline error missing the confirmation the
+    provider sets when the call is known to have terminated.
+    """
+    assert not visual_ai._is_vision_capacity_error(
+        RuntimeError("vision generation exceeded the bounded client deadline")
+    )
+    assert not visual_ai._is_vision_capacity_error(
+        ModalRemoteError(
+            function_name="VisionModel.inspect",
+            error_type="VisionGenerationDeadlineError",
+            message="vision generation exceeded the bounded client deadline",
+            details={"reason": "generation_runtime_deadline"},
+        )
+    )
 
 
 def test_source_policy_dynamic_batches_never_exceed_safe_cap(

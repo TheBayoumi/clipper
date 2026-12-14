@@ -750,22 +750,42 @@ def _write_source_policy_checkpoint(
     )
 
 
+_CAPACITY_TEXT_MARKERS = (
+    "outofmemoryerror",
+    "out of memory",
+    "exceeds model context",
+    "request too large",
+    "payload too large",
+    "visionoutputcapacityerror",
+    "vision output capacity exhausted",
+)
+
+
+def _deadline_is_structurally_confirmed(exc: BaseException) -> bool:
+    """FP-43: a deadline error may be repartitioned only on structured evidence.
+
+    Text alone grants nothing. Any exception can carry the words "vision
+    generation exceeded the bounded client deadline" in its message without the
+    remote call having reached a terminal state, so the permission to repartition
+    is read from the fields the provider sets when it has confirmed termination -
+    never from the message.
+    """
+    details = getattr(exc, "details", None)
+    if not isinstance(details, dict):
+        return False
+    return (
+        getattr(exc, "error_type", None) == "VisionGenerationDeadlineError"
+        and details.get("reason") == "generation_runtime_deadline"
+        and details.get("cancellation_confirmed") is True
+        and details.get("recovery_action") == "REPARTITION"
+    )
+
+
 def _is_vision_capacity_error(exc: BaseException) -> bool:
     text = f"{type(exc).__name__}: {exc}".lower()
-    return any(
-        marker in text
-        for marker in (
-            "outofmemoryerror",
-            "out of memory",
-            "exceeds model context",
-            "request too large",
-            "payload too large",
-            "visionoutputcapacityerror",
-            "vision output capacity exhausted",
-            "visiongenerationdeadlineerror",
-            "vision generation exceeded the bounded client deadline",
-        )
-    )
+    if any(marker in text for marker in _CAPACITY_TEXT_MARKERS):
+        return True
+    return _deadline_is_structurally_confirmed(exc)
 
 
 def _capacity_cache_key(requested_identity: ModelIdentity) -> str:
