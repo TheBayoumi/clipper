@@ -743,3 +743,17 @@ def test_the_workflow_validator_itself_enforces_the_ceiling(tmp_path: Path) -> N
         import os
 
         os.chdir(monkeypatched)
+
+
+def test_the_acquisition_carries_the_same_identity() -> None:
+    """FP-53: every resolution of the application re-establishes its identity."""
+    watchdog = _watchdog()
+    pipeline = Path("scripts/modal_pipeline.py").read_text(encoding="utf-8")
+    execution = Path("src/clipper/modal_execution.py").read_text(encoding="utf-8")
+
+    assert "deployment_identity=_carried_deployment_identity()" in watchdog
+    assert 'payload["deployment_identity"] = deployment_identity' in execution
+    # The acquisition function checks it before it does any work.
+    acquire = pipeline.index("def acquire_source(")
+    body = pipeline[acquire : acquire + 600]
+    assert "require_carried_identity(payload)" in body

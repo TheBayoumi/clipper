@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+
 import hashlib
 import importlib
 import json
@@ -760,6 +762,10 @@ def _acquire_remote_source(
     }
     if execution_id:
         payload["execution_id"] = execution_id
+    if deployment_identity is not None:
+        # FP-03, FP-53: the identity the deployment was verified as travels with
+        # the request, so the callee can refuse to answer as a different one.
+        payload["deployment_identity"] = deployment_identity
     if deployment_identity is not None:
         # FP-03, FP-53: the identity the deployment was verified as travels with
         # the request, so the callee can refuse to answer as a different one.
