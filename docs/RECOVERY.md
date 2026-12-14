@@ -381,3 +381,24 @@ The three mutations the review's matrix asked to be killed, and what kills them:
 One existing test was under-specified and changed with the rule: it built a
 deadline error with only `reason` set and expected repartition, a shape the
 provider never emits.
+
+### The decision is persisted, not just printed
+
+The plan printed its repartition telemetry and kept no record, so after the
+invocation the only trace of the decision was a log line. `DagStore` now has
+`record_partition_decision`, which writes the decision through the same atomic
+`_write_json` as every other run artifact, under
+`partition-decisions/<stage>/<decision id>.json`. The store persists; the planner
+decides. A record that cannot be written raises, so it fails the plan.
+
+The tests, and the mutations that kill them:
+- dropping the `selected` record fails
+  test_a_repartition_decision_is_persisted_and_survives_the_call.
+- dropping the `refused` record fails
+  test_a_refused_repartition_is_persisted_before_the_error_leaves.
+- making the store swallow the write error fails
+  test_a_decision_that_cannot_be_persisted_stops_the_plan.
+
+Both behavioural tests go through `planner.plan()` and read the record back off
+disk after it returns, so they prove the runner's call and not only the callee's
+behaviour.
