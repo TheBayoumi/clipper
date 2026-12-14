@@ -14,9 +14,9 @@ in it.
 | 1-3 | Contracts as reviewed | Requalified at a812ba56 (0 P1, 0 P2) |
 | 4.1 | FP-28 authority attribution | Closed: pre-root lines refused; authority requires the root call id |
 | 4.2 | FP-43 vision cancellation, repartition, decision evidence | Closed at 16fe76b8, accepted by the review |
-| 4.3 | FP-27 | Closed at this commit: a failed publication is a recorded degraded state that the status row and the exit code carry |
+| 4.3 | FP-27 | Closed: publication failure, missing credentials and a stalled client are recorded degradations the watchdog reports; reporting never blocks the safety path |
 | 4.4 | FP-30 | Closed: a terminal seen before its start is a violation and the barrier cannot pass |
-| 4.5 | FP-26 | Open: a remote response cannot overwrite locally established identity |
+| 4.5 | FP-26 | Closed: the manifest is built from local inputs, remote evidence is allowlisted, provenance is compared not adopted |
 | 5 | FP-54 -> FP-22; FP-36 (editorial lifecycle terminality) | Not started, 3 items |
 | 6 | FP-16, FP-25, FP-18, FP-37, FP-21, FP-44, FP-19, FP-51, FP-38, FP-39, FP-40+41, FP-20 (artifact and media binding) | Not started, 12 items |
 | 7 | FP-14 -> FP-13 -> FP-12 -> FP-09 (review gate and push path) | Not started, 4 items |

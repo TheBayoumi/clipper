@@ -27,6 +27,20 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+# FP-26: the remote answer is evidence, not authority. Only these fields may
+# reach a manifest, and the ones the verifier compares are written from the
+# local bytes afterwards so a remote value can never stand in for them.
+REMOTE_EVIDENCE_ALLOWLIST: dict[str, tuple[str, ...]] = {
+    "keyframe": ("image_sha256",),
+    "speaking": ("video_sha256",),
+}
+
+
+def _remote_evidence(response: dict[str, Any], mode: str) -> dict[str, Any]:
+    allowed = REMOTE_EVIDENCE_ALLOWLIST[mode]
+    return {key: response[key] for key in allowed if key in response}
+
+
 def render_keyframes(args: argparse.Namespace) -> None:
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
@@ -53,10 +67,11 @@ def render_keyframes(args: argparse.Namespace) -> None:
             response = function.remote(source, request)
             png = response.pop("png")
             png_file.write_bytes(png)
-            if sha(png) != response["image_sha256"]:
+            if sha(png) != response.get("image_sha256"):
                 raise RuntimeError("Modal returned keyframe SHA mismatch")
+            evidence.update(_remote_evidence(response, "keyframe"))
             evidence.update(
-                response,
+                image_sha256=sha(png),
                 status="FRAME_GENERATED_TECHNICAL_CANDIDATE",
                 stage="KEYFRAME_AWAITING_VISUAL_REVIEW",
                 creative_review="PENDING",
@@ -102,6 +117,10 @@ def render_speaking(args: argparse.Namespace) -> None:
         "creative_review": "PENDING",
         "publish_eligible": False,
         "status": "INCOMPLETE",
+        "image_sha256": source_sha,
+        "audio_sha256": audio_sha,
+        "prompt_sha256": sha(args.prompt.encode("utf-8")),
+        "seed": args.seed,
     }
     try:
         function = modal.Function.from_name(
@@ -111,7 +130,7 @@ def render_speaking(args: argparse.Namespace) -> None:
         )
         response = function.remote(reference, audio, source_sha, audio_sha, args.prompt, args.seed)
         video = response.pop("video")
-        if sha(video) != response["video_sha256"]:
+        if sha(video) != response.get("video_sha256"):
             raise RuntimeError("Modal returned video SHA mismatch")
         if (
             response.get("model_id") != WAN_MODEL_ID
@@ -119,7 +138,11 @@ def render_speaking(args: argparse.Namespace) -> None:
         ):
             raise RuntimeError("Wan model provenance mismatch")
         candidate.write_bytes(video)
-        evidence.update(response, status="CANDIDATE_GENERATED_NOT_VISUALLY_APPROVED")
+        evidence.update(_remote_evidence(response, "speaking"))
+        evidence.update(
+            video_sha256=sha(video),
+            status="CANDIDATE_GENERATED_NOT_VISUALLY_APPROVED",
+        )
     except Exception as exc:
         evidence.update(
             status="GENERATION_FAILED",

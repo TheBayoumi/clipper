@@ -494,3 +494,31 @@ The mutations and the tests they kill:
 test_a_terminal_after_its_start_still_satisfies_the_barrier is the positive
 control, so the rule cannot pass by refusing every terminal.
 
+## FP-26: the remote answer is evidence, not authority
+
+`render_speaking` built its manifest and then ran `evidence.update(response, ...)`,
+so the Modal answer could rewrite the schema, the model identity, the review
+status and `publish_eligible`, and could inject fields of its own.
+`render_keyframes` did the same thing to the keyframe manifest, which is why this
+item is blast-complete.
+
+The manifest is now built from validated local inputs: the schema, the model
+identity, `creative_review` PENDING, `publish_eligible` false, and the source,
+narration and prompt digests plus the seed, all computed here. Remote evidence is
+allowlisted per mode and copied only for the fields the verifier compares, after
+which the locally computed digest is written so a remote value can never stand in
+for it. Provenance is compared against the pinned constants and a mismatch is a
+refusal, not an adoption.
+
+The mutations and the tests they kill:
+- speaking copies the whole response again: fails eight cases of
+  test_a_remote_response_cannot_overwrite_a_locally_established_field.
+- keyframes copies the whole response again: fails
+  test_a_keyframe_response_cannot_overwrite_local_evidence.
+- the local digests drop out of the speaking manifest: fails five tests,
+  including test_a_passing_response_writes_every_field_its_consumers_read, which
+  runs the real `verified_wan_output` over the manifest.
+
+test_a_response_claiming_another_model_is_refused is the provenance case: a lie
+about the model is refused rather than recorded.
+

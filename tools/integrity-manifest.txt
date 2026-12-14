@@ -362,6 +362,7 @@ tests/test_identity_records.py
 tests/test_inline_recorder.py
 tests/test_invalidation_recorder.py
 tests/test_modal_deploy_speech_smoke_contract.py
+tests/test_modal_deployed_client.py
 tests/test_modal_editorial_recovery.py
 tests/test_modal_endpoint_bootstrap.py
 tests/test_modal_endpoint_identity_contract.py
