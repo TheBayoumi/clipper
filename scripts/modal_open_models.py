@@ -1591,10 +1591,10 @@ def _editorial_infer(
             with torch.inference_mode():
                 candidate = structured_model(rendered, schema, **kwargs)
             cache_attempt_seconds = max(0.0, time.perf_counter() - cache_attempt_started)
-            if (
-                plan.get("capacity_repartitionable") is True
-                and cache_attempt_seconds >= EDITORIAL_GENERATION_DEADLINE_SECONDS
-            ):
+            # FP-36: the deadline applies to every late return. Repartitionability
+            # decides how a capacity rejection is recovered, not whether a result
+            # that arrived after the boundary may be used.
+            if cache_attempt_seconds >= EDITORIAL_GENERATION_DEADLINE_SECONDS:
                 late_candidate_parseable = False
                 if isinstance(candidate, str):
                     try:
@@ -1688,10 +1688,7 @@ def _editorial_infer(
             ) from exc
         except Exception as exc:
             cache_attempt_seconds = max(0.0, time.perf_counter() - cache_attempt_started)
-            if (
-                plan.get("capacity_repartitionable") is True
-                and cache_attempt_seconds >= EDITORIAL_GENERATION_DEADLINE_SECONDS
-            ):
+            if cache_attempt_seconds >= EDITORIAL_GENERATION_DEADLINE_SECONDS:
                 raise _editorial_generation_deadline_error(
                     plan=plan,
                     lifecycle_id=lifecycle_id,

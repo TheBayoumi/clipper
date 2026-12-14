@@ -350,6 +350,7 @@ tests/test_dispatch_reconciliation.py
 tests/test_editorial_capacity_controller.py
 tests/test_editorial_capacity_state.py
 tests/test_editorial_evidence_projection.py
+tests/test_editorial_generation_deadline.py
 tests/test_editorial_integrity.py
 tests/test_editorial_runtime_capacity.py
 tests/test_fixture.py

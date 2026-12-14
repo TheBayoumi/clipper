@@ -19,7 +19,7 @@ in it.
 | 4.5 | FP-26 | Closed and accepted: local inputs build the manifest, remote evidence is allowlisted, the response digest is computed here |
 | 5.1 | FP-54 | Closed: closure is terminality by identity; reconciliation validates the relationship and never closes the original |
 | 5.2 | FP-22 | Built: the chain must be acyclic, unbranched and end at a terminated lifecycle; awaiting the review's confirmation of the cycle lengths |
-| 5.3 | FP-36 | Open |
+| 5.3 | FP-36 | Closed: the generation deadline rejects every late return, on both the return and exception paths |
 | 6 | FP-16, FP-25, FP-18, FP-37, FP-21, FP-44, FP-19, FP-51, FP-38, FP-39, FP-40+41, FP-20 (artifact and media binding) | Not started, 12 items |
 | 7 | FP-14 -> FP-13 -> FP-12 -> FP-09 (review gate and push path) | Not started, 4 items |
 | Closeout | Whole-stage review, push, CI green, backup | Not started |

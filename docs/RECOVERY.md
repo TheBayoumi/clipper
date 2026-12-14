@@ -707,3 +707,31 @@ replacement lifecycle that names no observed start is refused, so the endpoint
 check cannot be satisfied by a lifecycle identifier that FP-54's start/terminal
 validation never saw.
 
+## FP-36: the generation deadline applies to every late return
+
+The finding: `scripts/modal_open_models.py` permitted late returns for
+non-repartitionable requests while it already rejected repartitionable ones. Both
+deadline checks were gated on repartitionability:
+
+    if plan.get("capacity_repartitionable") is True and cache_attempt_seconds >= EDITORIAL_GENERATION_DEADLINE_SECONDS:
+
+once at the normal return path and once in the exception path. Repartitionability
+decides how a capacity rejection is recovered, not whether a result that arrived
+after the boundary may be used.
+
+Both gates are gone. The structured rejection is unchanged: the deadline error
+spreads `**plan`, so a consumer still sees `capacity_repartitionable` and no false
+REPARTITION claim appears.
+
+The harness drives the real path: `_editorial_infer` is called with a fake
+structured model that sleeps past a shortened deadline, so the code under test is
+the generation path itself rather than a reimplementation of the check. Two
+tests cover the return path and one covers the exception path, and the mutations
+prove the harness reaches the code:
+- restoring the gate at the return path fails
+  test_a_late_return_on_a_non_repartitionable_request_is_rejected;
+- restoring the gate at the exception path fails
+  test_a_late_failure_on_a_non_repartitionable_request_is_a_deadline_rejection.
+The repartitionable test is the positive control: the existing rejection path still
+records its structured detail.
+
