@@ -359,3 +359,52 @@ def test_the_recorded_identity_is_the_media_it_stores(tmp_path: Path) -> None:
     evidence = json.loads(media.with_suffix(".source.json").read_text())
     assert evidence["sha256"] == hashlib.sha256(media.read_bytes()).hexdigest()
     assert evidence["canonical_identity"]["video_id"] == "v1"
+
+
+def test_a_stale_info_file_is_not_taken_for_the_current_download(tmp_path: Path) -> None:
+    """FP-44: metadata from an earlier attempt cannot label a resumed download."""
+    client = YouTubeClient(None)
+    video = VideoCandidate("v1", "T", "UC1", "C", "https://www.youtube.com/watch?v=v1")
+    media = tmp_path / "v1.mkv"
+    media.with_suffix(".info.json").write_text(json.dumps(_media_payload()), encoding="utf-8")
+
+    def fake_run(command, **_kwargs):
+        if "--dump-single-json" in command:
+            return Mock(stdout=json.dumps(_media_payload()))
+        media.write_bytes(b"video")
+        return Mock(stdout="")
+
+    with (
+        patch("clipper.youtube._run", side_effect=fake_run),
+        pytest.raises(YouTubeError, match="no identity evidence"),
+    ):
+        client.download_media(video, tmp_path)
+
+
+def test_cached_media_is_judged_by_its_stored_evidence_not_a_fresh_extraction(
+    tmp_path: Path,
+) -> None:
+    client = YouTubeClient(None)
+    video = VideoCandidate("v1", "T", "UC1", "C", "https://www.youtube.com/watch?v=v1")
+    media = tmp_path / "v1.mkv"
+    media.write_bytes(b"cached")
+    media.with_suffix(".source.json").write_text(
+        json.dumps(
+            {
+                "canonical_identity": {
+                    "video_id": "v1",
+                    "channel_id": "UC1",
+                    "webpage_url": "https://www.youtube.com/watch?v=v1",
+                },
+                "sha256": hashlib.sha256(b"a different master").hexdigest(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with (
+        patch("clipper.youtube.YouTubeClient._video_info") as video_info,
+        pytest.raises(YouTubeError, match="does not match identity evidence"),
+    ):
+        client.download_media(video, tmp_path)
+    video_info.assert_not_called()

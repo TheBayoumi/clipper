@@ -527,6 +527,11 @@ class YouTubeClient:
                 raise YouTubeError("cached source media hash does not match identity evidence")
             return output
 
+        # FP-44: a stale info file from an earlier attempt must not be mistaken
+        # for the metadata this download produced.
+        stale_info = output.with_suffix(".info.json")
+        if stale_info.is_file():
+            stale_info.unlink()
         initial_info = self._video_info(video.url)
         final_identity = _validated_source_identity(video, initial_info)
         initial_selected, initial_available = self._select_video_format(initial_info, None)
