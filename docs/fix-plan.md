@@ -26,6 +26,12 @@ existing lifecycle or run-evidence mechanism, do not add a telemetry subsystem.
 The planner currently prints `repartition.telemetry(stage=...)` and keeps no
 record of its own, so the decision is not inspectable afterwards except in a log.
 
+The reviewer chose the mechanism: the run's evidence path. `scripts/modal_pipeline.py`
+already writes run evidence through `_atomic_write_json`, and the planner is
+called from inside that cycle, so the decision record belongs there rather than in
+a store of its own. FP-43 stays PARTIAL (1 P1) until the decision is persisted
+there and a consumer-level test proves it survives the exception.
+
 ## How each item is closed
 
 A finding is closed when three things exist: the behaviour, a test that fails
