@@ -629,7 +629,7 @@ def test_the_workflow_validator_itself_enforces_the_ceiling(tmp_path: Path) -> N
         _json.dumps({"max_gpu_seconds": 100.0, "max_estimated_usd": 5.0}), encoding="utf-8"
     )
 
-    def run(records: list[dict[str, object]]) -> None:
+    def run(records: list[dict[str, object]], *, mode: str = "resume") -> None:
         namespace: dict[str, object] = {
             "math": __import__("math"),
             "json": _json,
@@ -637,7 +637,7 @@ def test_the_workflow_validator_itself_enforces_the_ceiling(tmp_path: Path) -> N
             "Path": Path,
             "metadata": {"usage": records},
         }
-        namespace["os"].environ.setdefault("CLIPPER_EXECUTION_MODE", "resume")
+        namespace["os"].environ["CLIPPER_EXECUTION_MODE"] = mode
         exec(compile(fragment, "production-pipeline.yml", "exec"), namespace)  # noqa: S102
 
     monkeypatched = Path.cwd()
@@ -737,7 +737,8 @@ def test_the_workflow_validator_itself_enforces_the_ceiling(tmp_path: Path) -> N
                         "estimated_cost_usd": 1.0,
                         "duration_seconds": 1.0,
                     }
-                ]
+                ],
+                mode="fresh-inference",
             )
     finally:
         import os
