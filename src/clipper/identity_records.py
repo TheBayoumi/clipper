@@ -206,19 +206,24 @@ class GrantRecord:
     def from_payload(cls, payload: Mapping[str, object]) -> GrantRecord:
         _check_protocol(payload)
         _fields(payload, cls.FIELDS)
-        return cls(
-            approval_id=_approval(payload),
-            approved_sha=_commit(payload, "approved_sha"),
-            request_sha256=_digest(payload, "request_sha256"),
-            reservation_ref=_text(payload, "reservation_ref"),
-            dispatch_ref=_text(payload, "dispatch_ref"),
-            run_id=_count(payload, "run_id"),
-            run_attempt=_count(payload, "run_attempt"),
-            issued_at=_text(payload, "issued_at"),
-            expires_at=_text(payload, "expires_at"),
-            max_gpu_seconds=_limit(payload, "max_gpu_seconds"),
-            max_estimated_usd=_limit(payload, "max_estimated_usd"),
-        ).checked().checked().checked()
+        return (
+            cls(
+                approval_id=_approval(payload),
+                approved_sha=_commit(payload, "approved_sha"),
+                request_sha256=_digest(payload, "request_sha256"),
+                reservation_ref=_text(payload, "reservation_ref"),
+                dispatch_ref=_text(payload, "dispatch_ref"),
+                run_id=_count(payload, "run_id"),
+                run_attempt=_count(payload, "run_attempt"),
+                issued_at=_text(payload, "issued_at"),
+                expires_at=_text(payload, "expires_at"),
+                max_gpu_seconds=_limit(payload, "max_gpu_seconds"),
+                max_estimated_usd=_limit(payload, "max_estimated_usd"),
+            )
+            .checked()
+            .checked()
+            .checked()
+        )
 
 
 @dataclass(frozen=True)

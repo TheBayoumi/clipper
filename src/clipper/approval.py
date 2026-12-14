@@ -273,16 +273,24 @@ def evaluate_approval(
         chosen = None
         blocked = True
     if blocked:
-        return ApprovalEvaluation(None, frozenset(newly), "a newer owner command is malformed or its order is unknown")
+        return ApprovalEvaluation(
+            None, frozenset(newly), "a newer owner command is malformed or its order is unknown"
+        )
     if chosen is None:
-        return ApprovalEvaluation(None, frozenset(newly), "the owner has no current approval for this commit")
+        return ApprovalEvaluation(
+            None, frozenset(newly), "the owner has no current approval for this commit"
+        )
     if chosen.approval_id in set(invalidated):
         return ApprovalEvaluation(None, frozenset(newly), "the approval is recorded as invalidated")
     age = now - chosen.created_at
     if age < timedelta(0):
-        return ApprovalEvaluation(None, frozenset(newly), "the owner's approval is dated in the future")
+        return ApprovalEvaluation(
+            None, frozenset(newly), "the owner's approval is dated in the future"
+        )
     if age > max_age:
-        return ApprovalEvaluation(None, frozenset(newly), "the owner's approval is older than the freshness window")
+        return ApprovalEvaluation(
+            None, frozenset(newly), "the owner's approval is older than the freshness window"
+        )
     return ApprovalEvaluation(chosen, frozenset(newly), None)
 
 

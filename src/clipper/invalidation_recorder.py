@@ -143,6 +143,8 @@ def check_liveness(now: datetime, last_success: datetime, *, limit: timedelta = 
         raise RecorderError("the recorder's clocks must carry a timezone")
     if not timedelta(0) < limit <= LIVENESS:
         raise RecorderError("the liveness window is fixed at one hour and cannot be widened")
+    if not timedelta(0) < limit <= LIVENESS:
+        raise RecorderError("the liveness window is fixed at one hour and cannot be widened")
     if last_success > now:
         raise RecorderError("the recorder's last success is dated in the future")
     if now - last_success > limit:
