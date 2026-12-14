@@ -8,6 +8,7 @@ import json
 import struct
 import sys
 from pathlib import Path
+from typing import Callable
 
 import pytest
 
@@ -20,7 +21,13 @@ sys.modules[SPEC.name] = rig
 SPEC.loader.exec_module(rig)
 
 
-def fixture_glb(tmp_path: Path, *, skinned: bool = True, visemes: bool = True) -> Path:
+def fixture_glb(
+    tmp_path: Path,
+    *,
+    skinned: bool = True,
+    visemes: bool = True,
+    edit: Callable[[dict], None] | None = None,
+) -> Path:
     nodes = [{"name": f"Joint_{i}"} for i in range(16)]
     nodes.append({"name": "Host", "mesh": 0, **({"skin": 0} if skinned else {})})
     attributes = {"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2}
@@ -56,6 +63,8 @@ def fixture_glb(tmp_path: Path, *, skinned: bool = True, visemes: bool = True) -
             *[{"count": 3, "type": "VEC3"} for _ in range(4)],
         ],
     }
+    if edit is not None:
+        edit(data)
     payload = json.dumps(data, separators=(",", ":")).encode()
     payload += b" " * ((-len(payload)) % 4)
     binary = bytes(240)
@@ -126,3 +135,39 @@ def test_skin_weights_cannot_be_missing_for_skinned_mesh(tmp_path: Path) -> None
     )
     with pytest.raises(rig.RigContractError, match="vertex skin weights"):
         rig.audit_rig(model, digest(model))
+
+
+def test_a_skin_that_repeats_one_joint_index_is_refused(tmp_path: Path) -> None:
+    """FP-19: a joint count is a count of distinct joints."""
+    repeated = list(range(15)) + [0]
+    path = fixture_glb(tmp_path, edit=lambda data: data["skins"][0].update(joints=repeated))
+
+    with pytest.raises(rig.RigContractError, match="repeats a joint index"):
+        rig.audit_rig(path, digest(path))
+
+
+def test_a_negative_joint_index_is_refused(tmp_path: Path) -> None:
+    """FP-19: a reference is a nonnegative index, never a Python negative slice."""
+    negative = list(range(16))
+    negative[3] = -1
+    path = fixture_glb(tmp_path, edit=lambda data: data["skins"][0].update(joints=negative))
+
+    with pytest.raises(rig.RigContractError):
+        rig.audit_rig(path, digest(path))
+
+
+def test_a_negative_accessor_reference_is_refused(tmp_path: Path) -> None:
+    path = fixture_glb(
+        tmp_path,
+        edit=lambda data: data["meshes"][0]["primitives"][0]["attributes"].update(WEIGHTS_0=-1),
+    )
+
+    with pytest.raises(rig.RigContractError, match="accessor references"):
+        rig.audit_rig(path, digest(path))
+
+
+def test_an_unweighted_joint_is_legitimate(tmp_path: Path) -> None:
+    """FP-19: the contract is distinct joints and typed references, not weighting."""
+    path = fixture_glb(tmp_path)
+    report = rig.audit_rig(path, digest(path))
+    assert report["unique_joint_count"] == 16

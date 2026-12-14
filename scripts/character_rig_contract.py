@@ -83,24 +83,48 @@ def audit_rig(glb: Path, expected_sha256: str) -> dict[str, Any]:
         raise RigContractError("no mesh instance bound to a skeleton")
     joint_ids: set[int] = set()
     for node in skinned_nodes:
+        # FP-19: a reference is a nonnegative index into the array it names.
+        # Python's negative indexing would otherwise resolve -1 to the last node.
+        skin_index, mesh_index = node.get("skin"), node.get("mesh")
+        if (
+            type(skin_index) is not int
+            or type(mesh_index) is not int
+            or not 0 <= skin_index < len(skins)
+            or not 0 <= mesh_index < len(meshes)
+        ):
+            raise RigContractError("invalid glTF skin-node references")
         try:
-            joints = skins[node["skin"]]["joints"]
-            mesh = meshes[node["mesh"]]
+            joints = skins[skin_index]["joints"]
+            mesh = meshes[mesh_index]
         except (IndexError, KeyError, TypeError) as exc:
             raise RigContractError("invalid glTF skin-node references") from exc
         if len(joints) < 16 or any(type(j) is not int or j < 0 or j >= len(nodes) for j in joints):
             raise RigContractError("skeletal hierarchy lacks essential body joints")
+        # FP-19: joint count is a count of distinct joints. A skin that repeats
+        # one index inflates it without adding a joint. Weighting every joint is
+        # not required: an unweighted joint is legitimate.
+        if len(set(joints)) != len(joints):
+            raise RigContractError("skeleton repeats a joint index")
         joint_ids.update(joints)
         for primitive in mesh.get("primitives", []):
             attributes = primitive.get("attributes", {})
             if not all(name in attributes for name in ("POSITION", "JOINTS_0", "WEIGHTS_0")):
                 raise RigContractError("skinned actor geometry lacks vertex skin weights")
+            # FP-19: accessor references are nonnegative indices, and each
+            # accessor has to satisfy the contract its attribute implies.
+            indices = [attributes[name] for name in ("POSITION", "JOINTS_0", "WEIGHTS_0")]
+            if any(type(index) is not int or not 0 <= index < len(accessors) for index in indices):
+                raise RigContractError("invalid vertex skin weight accessor references")
             try:
-                position, bone_ids, weights = (
-                    accessors[attributes[name]] for name in ("POSITION", "JOINTS_0", "WEIGHTS_0")
-                )
+                position, bone_ids, weights = (accessors[index] for index in indices)
             except (IndexError, KeyError, TypeError) as exc:
                 raise RigContractError("invalid vertex skin weight accessor references") from exc
+            if position.get("type") != "VEC3":
+                raise RigContractError("position accessor must be VEC3")
+            if bone_ids.get("componentType") not in (None, 5121, 5123):
+                raise RigContractError("joint indices must be unsigned bytes or shorts")
+            if weights.get("componentType") not in (None, 5126):
+                raise RigContractError("skin weights must be floating point")
             if (
                 position.get("count", 0) < 3
                 or bone_ids.get("count") != position["count"]
