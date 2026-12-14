@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 import json
-from http.client import IncompleteRead
+from http.client import BadStatusLine, IncompleteRead, LineTooLong, UnknownProtocol
 from unittest.mock import Mock
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
@@ -350,6 +350,204 @@ def test_an_oversized_response_is_refused(monkeypatch: pytest.MonkeyPatch) -> No
 
     with pytest.raises(IdentityError, match="oversized"):
         repo.create_ref(REF, TAG)
+
+
+def test_a_response_that_ended_early_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    short = Response(201, ref_body())
+    short.length = 32
+    repo, _ = adapter(monkeypatch, short)
+
+    with pytest.raises(IdentityError, match="incomplete"):
+        repo.create_ref(REF, TAG)
+
+
+def test_an_incomplete_read_is_classified_as_unverifiable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Truncated(io.BytesIO):
+        def read(self, size: int = -1) -> bytes:
+            raise IncompleteRead(b"partial")
+
+    repo, _ = adapter(monkeypatch, Truncated())
+
+    with pytest.raises(IdentityError, match="could not be verified"):
+        repo.create_tag(HEAD, MESSAGE)
+
+
+def test_a_response_exactly_at_the_limit_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = json.dumps(ref_body()).encode()
+    at_limit = io.BytesIO(body + b" " * (65536 - len(body)))
+    at_limit.status = 201
+    repo, _ = adapter(monkeypatch, at_limit)
+
+    repo.create_ref(REF, TAG)
+
+
+def test_a_ref_lookup_rejects_a_different_ref(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, _ = adapter(
+        monkeypatch,
+        Response(200, ref_body(ref="refs/clipper-mints/production-request/" + "e" * 64)),
+    )
+
+    with pytest.raises(IdentityError, match="different ref"):
+        repo.read_ref(REF)
+
+
+@pytest.mark.parametrize("bad_sha", ["not-a-sha", "c" * 39, "C" * 40, None])
+def test_a_ref_lookup_rejects_an_invalid_target_sha(
+    monkeypatch: pytest.MonkeyPatch, bad_sha: object
+) -> None:
+    repo, _ = adapter(monkeypatch, Response(200, ref_body(object={"type": "tag", "sha": bad_sha})))
+
+    with pytest.raises(IdentityError):
+        repo.read_ref(REF)
+
+
+def test_a_tag_lookup_rejects_an_invalid_commit_sha(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, _ = adapter(
+        monkeypatch, Response(200, tag_body(object={"type": "commit", "sha": "not-a-sha"}))
+    )
+
+    with pytest.raises(IdentityError, match="invalid Git object SHA"):
+        repo.read_tag(TAG)
+
+
+@pytest.mark.parametrize("code", [401, 403, 500])
+def test_a_failed_lookup_raises_rather_than_returning_none(
+    monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    repo, _ = adapter(monkeypatch, HTTPError("https://api.github.com", code, "x", None, None))
+
+    with pytest.raises(IdentityError):
+        repo.read_ref(REF)
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "refs/heads/main",
+        "refs/clipper-mints/../escape",
+        "refs/clipper-nonces//double",
+        "refs/clipper-grants/1",
+    ],
+)
+def test_a_ref_outside_the_namespaces_never_reaches_the_network(
+    monkeypatch: pytest.MonkeyPatch, ref: str
+) -> None:
+    repo, opener = adapter(monkeypatch)
+
+    with pytest.raises(IdentityError):
+        repo.create_ref(ref, TAG)
+    assert opener.call_count == 0
+
+
+def test_an_oversized_response_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    padding = " " * 70000
+    oversized = io.BytesIO((json.dumps(ref_body()) + padding).encode())
+    oversized.status = 201
+    repo, _ = adapter(monkeypatch, oversized)
+
+    with pytest.raises(IdentityError, match="oversized"):
+        repo.create_ref(REF, TAG)
+
+
+def test_a_ref_lookup_rejects_a_different_ref(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, _ = adapter(
+        monkeypatch,
+        Response(200, ref_body(ref="refs/clipper-mints/production-request/" + "e" * 64)),
+    )
+
+    with pytest.raises(IdentityError, match="different ref"):
+        repo.read_ref(REF)
+
+
+@pytest.mark.parametrize("bad_sha", ["not-a-sha", "c" * 39, "C" * 40, None])
+def test_a_ref_lookup_rejects_an_invalid_target_sha(
+    monkeypatch: pytest.MonkeyPatch, bad_sha: object
+) -> None:
+    repo, _ = adapter(monkeypatch, Response(200, ref_body(object={"type": "tag", "sha": bad_sha})))
+
+    with pytest.raises(IdentityError):
+        repo.read_ref(REF)
+
+
+def test_a_tag_lookup_rejects_an_invalid_commit_sha(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, _ = adapter(
+        monkeypatch, Response(200, tag_body(object={"type": "commit", "sha": "not-a-sha"}))
+    )
+
+    with pytest.raises(IdentityError, match="invalid Git object SHA"):
+        repo.read_tag(TAG)
+
+
+@pytest.mark.parametrize("code", [401, 403, 500])
+def test_a_failed_lookup_raises_rather_than_returning_none(
+    monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    repo, _ = adapter(monkeypatch, HTTPError("https://api.github.com", code, "x", None, None))
+
+    with pytest.raises(IdentityError):
+        repo.read_ref(REF)
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "refs/heads/main",
+        "refs/clipper-mints/../escape",
+        "refs/clipper-nonces//double",
+        "refs/clipper-grants/1",
+    ],
+)
+def test_a_ref_outside_the_namespaces_never_reaches_the_network(
+    monkeypatch: pytest.MonkeyPatch, ref: str
+) -> None:
+    repo, opener = adapter(monkeypatch)
+
+    with pytest.raises(IdentityError):
+        repo.create_ref(ref, TAG)
+    assert opener.call_count == 0
+
+
+def test_an_oversized_response_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    padding = " " * 70000
+    oversized = io.BytesIO((json.dumps(ref_body()) + padding).encode())
+    oversized.status = 201
+    repo, _ = adapter(monkeypatch, oversized)
+
+    with pytest.raises(IdentityError, match="oversized"):
+        repo.create_ref(REF, TAG)
+
+
+def test_a_response_that_ended_early_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    short = Response(201, ref_body())
+    short.length = 32
+    repo, _ = adapter(monkeypatch, short)
+
+    with pytest.raises(IdentityError, match="incomplete"):
+        repo.create_ref(REF, TAG)
+
+
+def test_an_incomplete_read_is_classified_as_unverifiable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Truncated(io.BytesIO):
+        def read(self, size: int = -1) -> bytes:
+            raise IncompleteRead(b"partial")
+
+    repo, _ = adapter(monkeypatch, Truncated())
+
+    with pytest.raises(IdentityError, match="could not be verified"):
+        repo.create_tag(HEAD, MESSAGE)
+
+
+def test_a_response_exactly_at_the_limit_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = json.dumps(ref_body()).encode()
+    at_limit = io.BytesIO(body + b" " * (65536 - len(body)))
+    at_limit.status = 201
+    repo, _ = adapter(monkeypatch, at_limit)
+
+    repo.create_ref(REF, TAG)
 
 
 def test_a_response_that_ended_early_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
