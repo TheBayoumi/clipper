@@ -146,21 +146,6 @@ def test_a_regenerated_manifest_for_a_substituted_image_is_refused(tmp_path: Pat
         )
 
 
-def test_a_manifest_with_an_impossible_crop_fraction_is_refused(tmp_path: Path) -> None:
-    pdf, out, manifest = _rendered(tmp_path, crop=True)
-    # Internally consistent at an impossible fraction: only the range check can
-    # refuse this, so the test pins that check rather than the height check.
-    manifest["crop_fraction"] = 2.0
-    for entry in manifest["images"]:
-        if entry["crop"]:
-            entry["height"] = entry["height"] * 2
-    (out / bench.RENDER_MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
-    expected = _sha(out / bench.RENDER_MANIFEST)
-
-    with pytest.raises(SystemExit, match="crop fraction"):
-        bench.verified_render(out, pdf, crop=True, dpi=bench.DPI, expected_manifest_sha256=expected)
-
-
 def test_a_cropped_image_of_the_wrong_height_is_refused(tmp_path: Path) -> None:
     pdf, out, manifest = _rendered(tmp_path, crop=True)
     for entry in manifest["images"]:

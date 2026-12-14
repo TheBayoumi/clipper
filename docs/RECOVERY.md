@@ -834,3 +834,21 @@ pins video id, channel id and canonical URL, so the comparison against the
 pre-download extraction cannot fire on a field that validation would let through.
 It is kept as defence in depth; the mutation that matters is removing the read of
 the download's own info, and that kills both rejection tests.
+
+## Stage 6 batch three follow-ups: FP-19 bounds, FP-21 caller-held digest
+
+FP-19. Bounds are now validated explicitly for skin, mesh and accessor references
+instead of relying on a caught IndexError, which is what let a negative index
+through Python's negative indexing. Five new tests cover the upper bound of each
+collection, a non-VEC4 joint attribute and an unsigned-only joint component type;
+all five mutations are killed. The unweighted-joint case stays permitted.
+
+FP-21. The render prints the manifest digest and the workflow hands it to both
+scoring passes, so scoring never derives its expectation from the manifest it is
+validating; a substituted image with a regenerated, internally consistent
+manifest is refused. Crop fraction and page mapping are validated rather than
+merely recorded: a cropped image whose height does not match the declared
+fraction is refused, and every opener page must be mapped.
+Redundant guard, recorded: the crop-fraction range check cannot be isolated by a
+test, because the height check refuses the same manifests. It is kept as a guard
+and deliberately not claimed as proven.
