@@ -20,7 +20,8 @@ in it.
 | 5.1 | FP-54 | Closed and accepted |
 | 5.2 | FP-22 | Closed and accepted: acyclic, unbranched, endpoint bound to a validated invocation |
 | 5.3 | FP-36 | Closed and accepted: the deadline rejects every late return, on both paths |
-| 6 | FP-16, FP-25, FP-18, FP-37, FP-21, FP-44, FP-19, FP-51, FP-38, FP-39, FP-40+41, FP-20 (artifact and media binding) | Not started, 12 items |
+| 6.1 | FP-16 | Closed: the shared audio inspection reads the data chunk and holds the file to its declared length |
+| 6.2-6.12 | FP-25, FP-18, FP-37, FP-21, FP-44, FP-19, FP-51, FP-38, FP-39, FP-40+41, FP-20 | Not started, 11 items |
 | 7 | FP-14 -> FP-13 -> FP-12 -> FP-09 (review gate and push path) | Not started, 4 items |
 | Closeout | Whole-stage review, push, CI green, backup | Not started |
 
@@ -145,7 +146,11 @@ because the invariant was violated, and not merely because something raised.
   come from malformed evidence.
 - Demonstrate that removing the intended protection kills the named regression,
   and that the mutation applied at all.
-- A run whose output was cut short is not a pass. Confirm the run reached its own
+- A run whose output was cut short is not a pass.
+- A passing test is not evidence until you have seen it fail for the right reason
+  and confirmed the harness reaches the code under test. A harness that quietly
+  bypasses the code passes every test and proves nothing; the check is to mutate
+  the fix and watch the named test fail. Confirm the run reached its own
   summary or produced its report file before reading it as green.
 
 ## The book gate

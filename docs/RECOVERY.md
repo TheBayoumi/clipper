@@ -735,3 +735,17 @@ prove the harness reaches the code:
 The repartitionable test is the positive control: the existing rejection path still
 records its structured detail.
 
+## FP-16: the audio inspection reads the data chunk
+
+`inspect_audio` in `scripts/book_audio_timeline.py` accepted a duration derived
+from the WAV header without reading the PCM data, so a file whose header declared
+thirty to sixty seconds and whose data chunk held a fraction of that was accepted
+by the shared inspection path that synthesis, alignment and timeline sealing all
+use.
+
+The inspection now reads the declared number of frames and refuses a file whose
+data chunk is shorter, naming the declared frames, the declared byte count and
+what it actually read. The mutation that removes the comparison fails
+test_a_truncated_wav_is_refused_by_the_shared_inspection_path;
+test_a_complete_wav_of_the_declared_length_passes is the positive control.
+

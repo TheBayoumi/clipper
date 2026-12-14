@@ -394,3 +394,34 @@ def test_undeclared_book_intro_blocks_general_assembly_before_probe(
     with pytest.raises(assembly.AssemblyError, match="plan must declare"):
         assembly.assemble(edl, audio, assets, tmp_path / "blocked")
     assert invoked == []
+
+
+def _truncated_wav(path: Path, declared_seconds: float, actual_seconds: float) -> None:
+    """A WAV whose header declares one length and whose data chunk holds another."""
+    with wave.open(str(path), "wb") as recording:
+        recording.setnchannels(1)
+        recording.setsampwidth(2)
+        recording.setframerate(timeline.RATE)
+        recording.writeframes(b"\0\0" * round(declared_seconds * timeline.RATE))
+    raw = path.read_bytes()
+    keep = 44 + round(actual_seconds * timeline.RATE) * 2
+    path.write_bytes(raw[:keep])
+
+
+def test_a_truncated_wav_is_refused_by_the_shared_inspection_path(tmp_path: Path) -> None:
+    """FP-16: the header is a claim; the data chunk is the evidence."""
+    path = tmp_path / "narration.wav"
+    _truncated_wav(path, declared_seconds=37.0, actual_seconds=2.0)
+
+    with pytest.raises(timeline.AudioTimelineError):
+        timeline.inspect_audio(path)
+
+
+def test_a_complete_wav_of_the_declared_length_passes(tmp_path: Path) -> None:
+    """The positive control: a real file of the same declared length is accepted."""
+    path = tmp_path / "narration.wav"
+    _wav(path, duration=37.0)
+
+    frames, _sha = timeline.inspect_audio(path)
+
+    assert frames == round(37.0 * timeline.RATE)

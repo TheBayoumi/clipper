@@ -51,6 +51,17 @@ def inspect_audio(path: Path) -> tuple[int, str]:
             ):
                 raise AudioTimelineError("full narration must be PCM16 mono 24 kHz")
             frames = reader.getnframes()
+            # FP-16: the header is a claim about how many frames follow. Read the
+            # data chunk and hold the file to it, because every consumer of this
+            # inspection trusts the count it returns.
+            declared_bytes = frames * reader.getsampwidth() * reader.getnchannels()
+            payload = reader.readframes(frames)
+            if len(payload) != declared_bytes:
+                raise AudioTimelineError(
+                    "narration data is shorter than its declared length: "
+                    f"declared_frames={frames} declared_bytes={declared_bytes} "
+                    f"read_bytes={len(payload)}"
+                )
     except (OSError, EOFError, wave.Error) as exc:
         raise AudioTimelineError("cannot read original Kokoro narration") from exc
     if not 30 <= frames / RATE <= 60:
