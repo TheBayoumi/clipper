@@ -527,8 +527,11 @@ def test_the_model_classes_check_identity_before_loading_weights() -> None:
         # the check precedes the weight load
         assert body.index("require_carried_identity(") < body.index("_load_", load), cls
 
-    # and the identity reaches construction, not the first call
-    assert 'parameters.setdefault("deployment_identity", json.loads(model_identity))' in provider
+    # and the identity reaches construction, not the first call, assigned rather
+    # than defaulted: the reviewer ruled authenticated-identity precedence, so a
+    # caller-supplied class parameter cannot substitute a different deployment.
+    assert 'parameters["deployment_identity"] = json.dumps(' in provider
+    assert 'parameters.setdefault("deployment_identity"' not in provider
     assert "cls(**parameters)" in provider
 
 
