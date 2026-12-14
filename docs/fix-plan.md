@@ -21,7 +21,8 @@ in it.
 | 5.2 | FP-22 | Closed and accepted: acyclic, unbranched, endpoint bound to a validated invocation |
 | 5.3 | FP-36 | Closed and accepted: the deadline rejects every late return, on both paths |
 | 6.1 | FP-16 | Closed: the shared audio inspection reads the data chunk and holds the file to its declared length |
-| 6.2-6.12 | FP-25, FP-18, FP-37, FP-21, FP-44, FP-19, FP-51, FP-38, FP-39, FP-40+41, FP-20 | Not started, 11 items |
+| 6.2 | FP-25 | Closed: the plan's audio digest anchors the narration and the render evidence |
+| 6.3-6.12 | FP-18, FP-37, FP-21, FP-44, FP-19, FP-51, FP-38, FP-39, FP-40+41, FP-20 | Not started, 10 items |
 | 7 | FP-14 -> FP-13 -> FP-12 -> FP-09 (review gate and push path) | Not started, 4 items |
 | Closeout | Whole-stage review, push, CI green, backup | Not started |
 

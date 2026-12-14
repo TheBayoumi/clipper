@@ -55,6 +55,7 @@ def test_scene_zero_rejects_old_audio_video_even_if_old_mp4_hash_is_valid(
             "id": "scene-00",
             "keyframe_name": "hook",
             "audio": "scene-00.wav",
+            "audio_sha256": old_audio_sha,
             "prompt": prompt,
             "seed": 735,
             "duration_seconds": 9.0,
@@ -65,6 +66,7 @@ def test_scene_zero_rejects_old_audio_video_even_if_old_mp4_hash_is_valid(
             "id": f"scene-0{i}",
             "keyframe_name": "hook",
             "audio": "scene-00.wav",
+            "audio_sha256": old_audio_sha,
             "prompt": prompt,
             "seed": 735 + i,
             "duration_seconds": 9.0,
@@ -74,7 +76,9 @@ def test_scene_zero_rejects_old_audio_video_even_if_old_mp4_hash_is_valid(
     plan = {"schema": episode.SCHEMA, "seconds": 36, "shots": shots}
     plan["fingerprint"] = creative.digest(plan)
 
-    with pytest.raises(episode.EpisodeError, match="current-audio Wan shot scene-00"):
+    # FP-25: the plan's digest is the anchor, so the old narration is refused
+    # before any evidence is consulted.
+    with pytest.raises(episode.EpisodeError, match="narration does not match the plan"):
         episode.prepare_concat(
             plan,
             [clip_dir, clip_dir, clip_dir, clip_dir],
@@ -86,6 +90,12 @@ def test_scene_zero_rejects_old_audio_video_even_if_old_mp4_hash_is_valid(
     # also pass before FFprobe, and an old audio hash always fails earlier.
     manifest["audio_sha256"] = digest(audio.read_bytes())
     (clip_dir / "model-evidence.json").write_text(json.dumps(manifest))
+    # FP-25 also anchors the plan's own digest, so a plan still naming the old
+    # narration is refused before evidence is consulted; bind the plan to the
+    # current audio to reach the creative-review gate this test is about.
+    for shot in plan["shots"]:
+        shot["audio_sha256"] = digest(audio.read_bytes())
+    plan["fingerprint"] = creative.digest({k: v for k, v in plan.items() if k != "fingerprint"})
 
     media_commands: list[list[str]] = []
 

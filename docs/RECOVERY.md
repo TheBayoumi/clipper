@@ -749,3 +749,30 @@ what it actually read. The mutation that removes the comparison fails
 test_a_truncated_wav_is_refused_by_the_shared_inspection_path;
 test_a_complete_wav_of_the_declared_length_passes is the positive control.
 
+## FP-25: the plan's audio digest anchors the shot, not the file on disk
+
+`prepare_concat` in `scripts/wan_full_book_episode.py` verified each shot against
+the hash of the narration file that was present, so a substituted WAV passed as
+long as the render evidence was substituted with it - the check compared two
+things that had both been replaced.
+
+The plan's own `audio_sha256` is now the anchor: the narration on disk must match
+the digest the plan recorded, and that digest is what the render evidence is
+verified against. Both artefacts are held to the plan, on the clean-master and
+captioned paths, which share this function.
+
+The mutations and the tests:
+- removing the plan-digest comparison fails
+  test_a_substituted_narration_is_refused_even_with_matching_render_evidence,
+  which substitutes the WAV *and* rewrites the manifest so only the plan can
+  still catch it;
+- the second test substitutes the render while the narration matches, and is
+  refused by the render verification.
+
+One fixture corrected with the rule, named as a behavioural correction:
+test_scene_zero_rejects_old_audio_video_even_if_old_mp4_hash_is_valid built plans
+without `audio_sha256`, which the real plan builder always writes. Its second
+phase now binds the plan to the current audio as well as the manifest, because
+updating the manifest alone is no longer the only thing between a stale shot and
+the creative-review gate.
+

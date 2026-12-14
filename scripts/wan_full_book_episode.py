@@ -252,11 +252,17 @@ def prepare_concat(
         # Every scene, including the hook, must be generated from the current
         # source-plan image and baritone audio. The historical B-roll cache has
         # a different audio hash and is never accepted as a synced S2V shot.
+        # FP-25: the plan's own digest is the anchor. Verifying against the file
+        # that is present now would accept a substituted narration as long as the
+        # render evidence was substituted with it.
+        voice_sha256 = digest(voice.read_bytes())
+        if voice_sha256 != str(shot.get("audio_sha256") or ""):
+            raise EpisodeError(f"shot {name} narration does not match the plan's audio digest")
         if not verified_wan_output(
             video,
             manifest,
             digest(ref.read_bytes()),
-            digest(voice.read_bytes()),
+            voice_sha256,
             shot["prompt"],
             shot["seed"],
         ):
