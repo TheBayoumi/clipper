@@ -82,7 +82,7 @@ def _worker(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 
 
 def _request(module: ModuleType) -> dict[str, Any]:
-    return {
+    request = {
         "schema": module.SCHEMA,
         "model_id": module.MODEL_ID,
         "model_revision": module.MODEL_REVISION,
@@ -90,13 +90,23 @@ def _request(module: ModuleType) -> dict[str, Any]:
         "stage": "KEYFRAME_REQUEST_NOT_RENDERED",
         "publish_eligible": False,
         "source_image_sha256": hashlib.sha256(REFERENCE).hexdigest(),
-        "fingerprint": "a" * 64,
         "prompt": "A precise approved storyboard reference. " * 12,
         "render_width": 832,
         "render_height": 1472,
         "steps": 40,
         "seed": 724,
     }
+    # FP-37: the key is the digest of the request's own fields, so a fixture that
+    # wants a legitimate cache hit has to carry a key its fields produce.
+    identity = {
+        key: value
+        for key, value in request.items()
+        if key not in {"stage", "creative_review", "publish_eligible"}
+    }
+    request["fingerprint"] = hashlib.sha256(
+        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return request
 
 
 def _request_main(monkeypatch: pytest.MonkeyPatch, module: ModuleType) -> dict[str, Any]:
