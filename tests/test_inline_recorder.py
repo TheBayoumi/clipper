@@ -267,3 +267,35 @@ def test_a_failed_gap_publication_never_refreshes_the_marker(
 
     assert result.returncode == 1
     assert [item["ref"] for item in fake.created] == []
+
+
+def test_authorisation_refuses_an_unresolved_coverage_gap(
+    serve: Callable[[FakeGitHub], str], tmp_path: Path
+) -> None:
+    future = int(time.time()) + 3600
+    began = int(time.time()) - 7200
+    fake = FakeGitHub(
+        [comment()],
+        [f"refs/clipper-invalidation-gaps/{began}-{future}", FRESH_MARKER],
+    )
+
+    result = run_inline(serve(fake), tmp_path, job="authorise", extra_env=authorise_env())
+
+    assert result.returncode == 1
+    assert "unresolved" in result.stdout
+
+
+def test_authorisation_refuses_an_unresolved_coverage_gap(
+    serve: Callable[[FakeGitHub], str], tmp_path: Path
+) -> None:
+    future = int(time.time()) + 3600
+    began = int(time.time()) - 7200
+    fake = FakeGitHub(
+        [comment()],
+        [f"refs/clipper-invalidation-gaps/{began}-{future}", FRESH_MARKER],
+    )
+
+    result = run_inline(serve(fake), tmp_path, job="authorise", extra_env=authorise_env())
+
+    assert result.returncode == 1
+    assert "unresolved" in result.stdout
