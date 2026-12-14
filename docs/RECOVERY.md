@@ -352,3 +352,32 @@ rather than attributed. Nothing in the suite depended on the old behaviour, whic
 is itself the finding - the window existed and no test looked at it.
 test_a_pipeline_line_before_the_root_call_is_known_is_not_attributed fails when
 the old branch is restored.
+
+## FP-43: the repartition decision reads fields, not words
+
+The defect: `_is_vision_capacity_error` classified by substring match on
+`f"{type(exc).__name__}: {exc}".lower()`, so a bare `RuntimeError("vision
+generation exceeded the bounded client deadline")` was treated as a capacity
+signal and the run repartitioned, although nothing in it says the remote call
+ended. The reviewer's scope: use structured recovery information for
+cancellation-related deadline errors, and do not rewrite the classifier.
+
+The deadline markers left the text list. A deadline error is repartitionable only
+when it carries the fields the provider sets after it has confirmed termination:
+`error_type` `VisionGenerationDeadlineError`, `reason` `generation_runtime_deadline`,
+`cancellation_confirmed` true, `recovery_action` `REPARTITION`. The other capacity
+markers keep text matching, because an out-of-memory or an oversized payload is
+self-describing.
+
+The three mutations the review's matrix asked to be killed, and what kills them:
+- allowing an unconfirmed cancellation to start replacement inference: fails
+  test_modal_vision_deadline_fails_closed_when_cancel_fails,
+  ..._when_terminal_confirmation_times_out and ..._on_confirmation_transport_error.
+- removing the persistence of the partition decision from the provider's error:
+  fails test_modal_vision_deadline_cancels_remote_call_and_surfaces_repartition.
+- disabling legitimate repartition entirely: fails
+  test_vision_deadline_is_repartitionable_capacity_signal.
+
+One existing test was under-specified and changed with the rule: it built a
+deadline error with only `reason` set and expected repartition, a shape the
+provider never emits.
