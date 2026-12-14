@@ -106,7 +106,14 @@ def write_manifest(path: Path, payload: dict[str, object]) -> None:
     path.write_text(json.dumps(payload, indent=1, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def verified_render(images_dir: Path, pdf: Path, *, crop: bool, dpi: int) -> dict[str, object]:
+def verified_render(
+    images_dir: Path,
+    pdf: Path,
+    *,
+    crop: bool,
+    dpi: int,
+    expected_manifest_sha256: str,
+) -> dict[str, object]:
     """The render manifest, proven to describe this PDF and this mode (FP-21).
 
     Scoring selects images by filename, so without this the benchmark would
@@ -116,6 +123,8 @@ def verified_render(images_dir: Path, pdf: Path, *, crop: bool, dpi: int) -> dic
     manifest_path = images_dir / RENDER_MANIFEST
     if not manifest_path.is_file():
         raise SystemExit("no render manifest; run `render` before scoring")
+    if not expected_manifest_sha256 or sha256_file(manifest_path) != expected_manifest_sha256:
+        raise SystemExit("render manifest is not the one this run produced")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest.get("schema") != RENDER_SCHEMA:
         raise SystemExit("render manifest schema is not the current one")
@@ -127,6 +136,22 @@ def verified_render(images_dir: Path, pdf: Path, *, crop: bool, dpi: int) -> dic
         bool(item.get("crop")) == crop for item in manifest.get("images", [])
     ):
         raise SystemExit("rendered images do not include the requested crop mode")
+    fraction = manifest.get("crop_fraction")
+    if not isinstance(fraction, (int, float)) or not 0 < float(fraction) <= 1:
+        raise SystemExit("render manifest carries no usable crop fraction")
+    full_height = {
+        int(item["page"]): int(item["height"])
+        for item in manifest.get("images", [])
+        if not bool(item.get("crop"))
+    }
+    for item in manifest.get("images", []):
+        if not bool(item.get("crop")):
+            continue
+        page = int(item["page"])
+        if page in full_height:
+            expected_height = round(full_height[page] * float(fraction))
+            if abs(int(item["height"]) - expected_height) > 1:
+                raise SystemExit("cropped image height does not match the declared crop fraction")
     return manifest
 
 
@@ -224,6 +249,9 @@ def cmd_render(args: argparse.Namespace) -> int:
         },
     )
     print(f"rendered {len(fixture['openers'])} pages at {args.dpi} dpi")
+    # FP-21: the caller keeps this digest and hands it to scoring, so scoring
+    # never derives its expectation from the manifest it is validating.
+    print(f"render manifest sha256={sha256_file(out_dir / RENDER_MANIFEST)}")
     return 0
 
 
@@ -343,7 +371,20 @@ def cmd_run(args: argparse.Namespace) -> int:
     if missing:
         raise SystemExit(f"contents pages give no title for chapter numbers {missing}")
     images = Path(args.images_dir)
-    manifest = verified_render(images, Path(args.pdf), crop=bool(args.crop), dpi=args.dpi)
+    manifest = verified_render(
+        images,
+        Path(args.pdf),
+        crop=bool(args.crop),
+        dpi=args.dpi,
+        expected_manifest_sha256=args.expected_manifest_sha256,
+    )
+    mapped = {
+        int(item.get("page", -1))
+        for item in manifest.get("images", [])
+        if bool(item.get("crop")) == bool(args.crop)
+    }
+    if any(entry["page"] not in mapped for entry in fixture["openers"]):
+        raise SystemExit("render manifest does not map every opener page")
     scratch = Path(args.out).parent / "ocr-scratch"
     scratch.mkdir(parents=True, exist_ok=True)
     rows = []
@@ -413,6 +454,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--out", required=True)
     run.add_argument("--crop", action="store_true")
     run.add_argument("--dpi", type=int, default=DPI)
+    run.add_argument("--expected-manifest-sha256", required=True)
     run.set_defaults(func=cmd_run)
     worker = sub.add_parser("_worker")
     worker.add_argument("candidate")

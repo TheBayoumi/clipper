@@ -65,20 +65,25 @@ jobs:
         run: python scripts/ocr_opener_benchmark.py fetch --out "$RUNNER_TEMP/source.pdf"
 
       - name: Render opener pages into the runner temp directory
+        id: render
         run: |
-          python scripts/ocr_opener_benchmark.py render \
-            --pdf "$RUNNER_TEMP/source.pdf" --out-dir "$RUNNER_TEMP/pages" --crop
+          out=$(python scripts/ocr_opener_benchmark.py render \
+            --pdf "$RUNNER_TEMP/source.pdf" --out-dir "$RUNNER_TEMP/pages" --crop)
+          echo "$out"
+          echo "manifest_sha=$(printf '%s\n' "$out" | sed -n 's/.*sha256=//p' | tail -1)" >> "$GITHUB_OUTPUT"
 
       - name: Run candidate on full pages
         run: |
           python scripts/ocr_opener_benchmark.py run --candidate ${{ matrix.candidate }} \
             --pdf "$RUNNER_TEMP/source.pdf" --images-dir "$RUNNER_TEMP/pages" \
+            --expected-manifest-sha256 "${{ steps.render.outputs.manifest_sha }}" \
             --out "$RUNNER_TEMP/full.json"
 
       - name: Run candidate on the top 35% crop
         run: |
           python scripts/ocr_opener_benchmark.py run --candidate ${{ matrix.candidate }} --crop \
             --pdf "$RUNNER_TEMP/source.pdf" --images-dir "$RUNNER_TEMP/pages" \
+            --expected-manifest-sha256 "${{ steps.render.outputs.manifest_sha }}" \
             --out "$RUNNER_TEMP/crop.json"
 
       - name: Write result table to the job summary

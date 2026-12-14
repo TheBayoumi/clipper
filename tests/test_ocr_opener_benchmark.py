@@ -95,19 +95,79 @@ def test_a_manifest_for_another_pdf_is_refused(tmp_path: Path) -> None:
     (out / bench.RENDER_MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
 
     with pytest.raises(SystemExit, match="different PDF"):
-        bench.verified_render(out, pdf, crop=False, dpi=bench.DPI)
+        bench.verified_render(
+            out,
+            pdf,
+            crop=False,
+            dpi=bench.DPI,
+            expected_manifest_sha256=_sha(out / bench.RENDER_MANIFEST),
+        )
 
 
 def test_a_render_at_another_dpi_is_refused(tmp_path: Path) -> None:
     pdf, out, _manifest = _rendered(tmp_path)
 
     with pytest.raises(SystemExit, match="different DPI"):
-        bench.verified_render(out, pdf, crop=False, dpi=bench.DPI + 1)
+        bench.verified_render(
+            out,
+            pdf,
+            crop=False,
+            dpi=bench.DPI + 1,
+            expected_manifest_sha256=_sha(out / bench.RENDER_MANIFEST),
+        )
 
 
 def test_scoring_without_a_render_manifest_is_refused(tmp_path: Path) -> None:
     pdf, out, _manifest = _rendered(tmp_path)
+    expected = _sha(out / bench.RENDER_MANIFEST)
     (out / bench.RENDER_MANIFEST).unlink()
 
     with pytest.raises(SystemExit, match="no render manifest"):
-        bench.verified_render(out, pdf, crop=False, dpi=bench.DPI)
+        bench.verified_render(
+            out, pdf, crop=False, dpi=bench.DPI, expected_manifest_sha256=expected
+        )
+
+
+def test_a_regenerated_manifest_for_a_substituted_image_is_refused(tmp_path: Path) -> None:
+    """FP-21: internal consistency is not provenance; the caller holds the digest."""
+    pdf, out, manifest = _rendered(tmp_path)
+    expected = _sha(out / bench.RENDER_MANIFEST)
+
+    page = out / "page-1.png"
+    page.write_bytes(page.read_bytes() + b"substituted")
+    for entry in manifest["images"]:
+        if entry["file"] == page.name:
+            entry["sha256"] = _sha(page)
+    (out / bench.RENDER_MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(SystemExit, match="not the one this run produced"):
+        bench.verified_render(
+            out, pdf, crop=False, dpi=bench.DPI, expected_manifest_sha256=expected
+        )
+
+
+def test_a_manifest_with_an_impossible_crop_fraction_is_refused(tmp_path: Path) -> None:
+    pdf, out, manifest = _rendered(tmp_path, crop=True)
+    # Internally consistent at an impossible fraction: only the range check can
+    # refuse this, so the test pins that check rather than the height check.
+    manifest["crop_fraction"] = 2.0
+    for entry in manifest["images"]:
+        if entry["crop"]:
+            entry["height"] = entry["height"] * 2
+    (out / bench.RENDER_MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
+    expected = _sha(out / bench.RENDER_MANIFEST)
+
+    with pytest.raises(SystemExit, match="crop fraction"):
+        bench.verified_render(out, pdf, crop=True, dpi=bench.DPI, expected_manifest_sha256=expected)
+
+
+def test_a_cropped_image_of_the_wrong_height_is_refused(tmp_path: Path) -> None:
+    pdf, out, manifest = _rendered(tmp_path, crop=True)
+    for entry in manifest["images"]:
+        if entry["crop"]:
+            entry["height"] = entry["height"] * 2
+    (out / bench.RENDER_MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
+    expected = _sha(out / bench.RENDER_MANIFEST)
+
+    with pytest.raises(SystemExit, match="crop fraction"):
+        bench.verified_render(out, pdf, crop=True, dpi=bench.DPI, expected_manifest_sha256=expected)
