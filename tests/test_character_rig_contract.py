@@ -171,3 +171,54 @@ def test_an_unweighted_joint_is_legitimate(tmp_path: Path) -> None:
     path = fixture_glb(tmp_path)
     report = rig.audit_rig(path, digest(path))
     assert report["unique_joint_count"] == 16
+
+
+def test_a_joint_index_at_the_node_bound_is_refused(tmp_path: Path) -> None:
+    """FP-19: the upper bound of the collection a reference names."""
+    beyond = list(range(15)) + [17]  # the fixture has sixteen joints plus the actor node
+    path = fixture_glb(tmp_path, edit=lambda data: data["skins"][0].update(joints=beyond))
+
+    with pytest.raises(rig.RigContractError, match="essential body joints"):
+        rig.audit_rig(path, digest(path))
+
+
+def test_a_skin_or_mesh_index_at_the_bound_is_refused(tmp_path: Path) -> None:
+    path = fixture_glb(
+        tmp_path,
+        edit=lambda data: data["nodes"][-1].update(mesh=len(data["meshes"])),
+    )
+
+    with pytest.raises(rig.RigContractError, match="skin-node references"):
+        rig.audit_rig(path, digest(path))
+
+
+def test_an_accessor_index_at_the_bound_is_refused(tmp_path: Path) -> None:
+    path = fixture_glb(
+        tmp_path,
+        edit=lambda data: data["meshes"][0]["primitives"][0]["attributes"].update(
+            POSITION=len(data["accessors"])
+        ),
+    )
+
+    with pytest.raises(rig.RigContractError, match="accessor references"):
+        rig.audit_rig(path, digest(path))
+
+
+def test_joint_attributes_must_be_vec4(tmp_path: Path) -> None:
+    path = fixture_glb(
+        tmp_path,
+        edit=lambda data: data["accessors"][1].update(type="VEC3"),
+    )
+
+    with pytest.raises(rig.RigContractError, match="all geometry vertices"):
+        rig.audit_rig(path, digest(path))
+
+
+def test_joint_indices_must_be_unsigned(tmp_path: Path) -> None:
+    path = fixture_glb(
+        tmp_path,
+        edit=lambda data: data["accessors"][1].update(componentType=5126),
+    )
+
+    with pytest.raises(rig.RigContractError, match="unsigned"):
+        rig.audit_rig(path, digest(path))

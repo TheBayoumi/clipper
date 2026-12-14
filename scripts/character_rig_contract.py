@@ -96,7 +96,7 @@ def audit_rig(glb: Path, expected_sha256: str) -> dict[str, Any]:
         try:
             joints = skins[skin_index]["joints"]
             mesh = meshes[mesh_index]
-        except (IndexError, KeyError, TypeError) as exc:
+        except (KeyError, TypeError) as exc:
             raise RigContractError("invalid glTF skin-node references") from exc
         if len(joints) < 16 or any(type(j) is not int or j < 0 or j >= len(nodes) for j in joints):
             raise RigContractError("skeletal hierarchy lacks essential body joints")
@@ -117,7 +117,7 @@ def audit_rig(glb: Path, expected_sha256: str) -> dict[str, Any]:
                 raise RigContractError("invalid vertex skin weight accessor references")
             try:
                 position, bone_ids, weights = (accessors[index] for index in indices)
-            except (IndexError, KeyError, TypeError) as exc:
+            except (KeyError, TypeError) as exc:
                 raise RigContractError("invalid vertex skin weight accessor references") from exc
             if position.get("type") != "VEC3":
                 raise RigContractError("position accessor must be VEC3")
