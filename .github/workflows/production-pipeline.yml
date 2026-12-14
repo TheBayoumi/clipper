@@ -96,6 +96,9 @@ env:
   CLIPPER_YOUTUBE_COOKIES_B64: ${{ secrets.CLIPPER_YOUTUBE_COOKIES_B64 }}
   CLIPPER_MODAL_APP: clipper-open-editor
   CLIPPER_MODAL_PIPELINE_APP: clipper-production-pipeline
+  # FP-03: where the verified application identities are written, so the
+  # watchdog can carry the one the deployment was checked as.
+  CLIPPER_DEPLOYMENT_IDENTITY_FILE: open-evidence/modal-deployed-sha-identities.json
   CLIPPER_EDITORIAL_EXECUTION_TIMEOUT_SECONDS: 900
   CLIPPER_EDITORIAL_RUNTIME_SAFE_INPUT_TOKENS: 32768
   CLIPPER_EDITORIAL_GENERATION_DEADLINE_SECONDS: 300
