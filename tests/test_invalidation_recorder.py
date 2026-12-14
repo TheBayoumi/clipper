@@ -57,6 +57,10 @@ def snapshot(*listings: recorder.Listing, discovery_complete: bool = True) -> re
     )
 
 
+def snapshot(*listings: object, discovery_complete: bool = True) -> recorder.Snapshot:
+    return recorder.Snapshot(listings=tuple(listings), discovery_complete=discovery_complete)  # type: ignore[arg-type]
+
+
 def comment(
     body: str = APPROVED,
     *,
@@ -408,3 +412,28 @@ def test_a_bootstrap_after_a_gap_sets_the_cutoff() -> None:
     boot = recorder.bootstrap_ref(NOW - timedelta(hours=1))
 
     assert recorder.coverage_cutoff([gap, boot]) == NOW - timedelta(hours=1)
+
+
+def test_discovery_that_did_not_finish_refuses_the_pass() -> None:
+    with pytest.raises(recorder.RecorderError, match="discovery is incomplete"):
+        recorder.plan(
+            snapshot(recorder.Listing(SHA, [comment()]), discovery_complete=False), owner_id=OWNER
+        )
+
+
+def test_an_empty_snapshot_without_discovery_evidence_refuses_the_pass() -> None:
+    with pytest.raises(recorder.RecorderError, match="discovery is incomplete"):
+        recorder.plan(snapshot(discovery_complete=False), owner_id=OWNER)
+
+
+def test_an_unreadable_approval_does_not_read_as_an_absent_revoke() -> None:
+    edited = comment()
+    edited["updated_at"] = "2026-12-14T11:30:00Z"
+
+    with pytest.raises(recorder.RecorderError, match="cannot be established"):
+        recorder.plan(snapshot(recorder.Listing(SHA, [edited])), owner_id=OWNER)
+
+
+def test_the_liveness_window_cannot_be_widened() -> None:
+    with pytest.raises(recorder.RecorderError, match="fixed at one hour"):
+        recorder.check_liveness(NOW, NOW - timedelta(minutes=5), limit=timedelta(hours=5))
