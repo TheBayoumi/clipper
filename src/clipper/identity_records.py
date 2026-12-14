@@ -20,6 +20,7 @@ PROTOCOL = "1.0"
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _APPROVAL = re.compile(r"[1-9][0-9]{0,19}")
+_VERSION = re.compile(r"([0-9]+)\.([0-9]+)")
 
 
 class RecordError(ValueError):
@@ -42,8 +43,10 @@ def _check_protocol(payload: Mapping[str, object]) -> None:
     value = payload.get("protocol")
     if not isinstance(value, str):
         raise RecordError("a record must carry a protocol version")
-    major = value.split(".", 1)[0]
-    if major != PROTOCOL.split(".", 1)[0]:
+    # A bare major ("1") is not a version this build implements: the record's
+    # minor is part of the contract, so both parts must be present.
+    match = _VERSION.fullmatch(value)
+    if match is None or match.group(1) != PROTOCOL.split(".", 1)[0]:
         raise RecordError(f"unsupported protocol {value!r}; this build implements {PROTOCOL}")
 
 
