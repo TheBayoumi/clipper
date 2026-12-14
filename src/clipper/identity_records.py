@@ -218,7 +218,7 @@ class GrantRecord:
             expires_at=_text(payload, "expires_at"),
             max_gpu_seconds=_limit(payload, "max_gpu_seconds"),
             max_estimated_usd=_limit(payload, "max_estimated_usd"),
-        ).checked()
+        ).checked().checked().checked()
 
 
 @dataclass(frozen=True)
