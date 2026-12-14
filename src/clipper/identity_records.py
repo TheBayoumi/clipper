@@ -218,10 +218,26 @@ class GrantRecord:
         """Whether the grant names the reservation of its own approval."""
         return self.reservation_ref == reservation_ref(self.approval_id)
 
+    def checked(self) -> GrantRecord:
+        self.check_binding()
+        return self
+
+    def checked(self) -> GrantRecord:
+        self.check_binding()
+        return self
+
     def check_binding(self) -> None:
         """Refuse a grant that names another approval's reservation."""
         if not self.reservation_belongs_to_approval():
             raise RecordError("the grant does not name the reservation of its own approval")
+
+    def checked(self) -> GrantRecord:
+        self.check_binding()
+        return self
+
+    def checked(self) -> GrantRecord:
+        self.check_binding()
+        return self
 
     def check_binding(self) -> None:
         """Refuse a grant that names another approval's reservation."""
@@ -232,10 +248,26 @@ class GrantRecord:
         """Whether the grant names the reservation of its own approval."""
         return self.reservation_ref == reservation_ref(self.approval_id)
 
+    def checked(self) -> GrantRecord:
+        self.check_binding()
+        return self
+
+    def checked(self) -> GrantRecord:
+        self.check_binding()
+        return self
+
     def check_binding(self) -> None:
         """Refuse a grant that names another approval's reservation."""
         if not self.reservation_belongs_to_approval():
             raise RecordError("the grant does not name the reservation of its own approval")
+
+    def checked(self) -> GrantRecord:
+        self.check_binding()
+        return self
+
+    def checked(self) -> GrantRecord:
+        self.check_binding()
+        return self
 
     def check_binding(self) -> None:
         """Refuse a grant that names another approval's reservation."""
