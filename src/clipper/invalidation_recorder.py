@@ -32,9 +32,10 @@ does, it is recorded as open and no finding is closed on the strength of it.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import re
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from clipper import approval, approval_ledger
 
@@ -68,6 +69,8 @@ class Snapshot:
     plan nothing at all and still look successful.
     """
 
+    discovered_commits: frozenset[str]
+    discovered_commits: frozenset[str]
     listings: tuple[Listing, ...]
     discovery_complete: bool
 
@@ -82,6 +85,26 @@ def plan(snapshot: Snapshot, *, owner_id: int) -> tuple[str, ...]:
         raise RecorderError(
             "the repository-wide comment discovery is incomplete; "
             "an uninspected commit is not evidence that it carries no revoke"
+        )
+    inspected = [listing.commit_sha for listing in snapshot.listings]
+    if len(inspected) != len(set(inspected)):
+        raise RecorderError("a commit was listed twice in one snapshot")
+    if frozenset(inspected) != snapshot.discovered_commits:
+        missing = sorted(snapshot.discovered_commits - frozenset(inspected))
+        extra = sorted(frozenset(inspected) - snapshot.discovered_commits)
+        raise RecorderError(
+            "the inspected commits do not match the discovered commits; "
+            f"missing {missing}, unexpected {extra}"
+        )
+    inspected = [listing.commit_sha for listing in snapshot.listings]
+    if len(inspected) != len(set(inspected)):
+        raise RecorderError("a commit was listed twice in one snapshot")
+    if frozenset(inspected) != snapshot.discovered_commits:
+        missing = sorted(snapshot.discovered_commits - frozenset(inspected))
+        extra = sorted(frozenset(inspected) - snapshot.discovered_commits)
+        raise RecorderError(
+            "the inspected commits do not match the discovered commits; "
+            f"missing {missing}, unexpected {extra}"
         )
     refs: set[str] = set()
     for listing in snapshot.listings:
@@ -120,3 +143,77 @@ def check_liveness(now: datetime, last_success: datetime, *, limit: timedelta = 
             f"the recorder has not completed a pass in {now - last_success}; "
             "the invalidation ledger is stale"
         )
+
+
+# Coverage, which is a different question from availability. The liveness marker
+# says the recorder is running now. A gap record says there was a stretch during
+# which it was not, and an approval that predates the newest recovery cannot be
+# trusted however healthy the recorder looks today.
+
+GAP_NAMESPACE = "refs/clipper-invalidation-gaps/"
+_GAP = re.compile(r"refs/clipper-invalidation-gaps/(bootstrap-)?([0-9]{1,12})(?:-([0-9]{1,12}))?")
+
+
+def gap_ref(last_success: datetime, recovered_at: datetime) -> str:
+    """The immutable record of one outage, naming both ends of it."""
+    if last_success.tzinfo is None or recovered_at.tzinfo is None:
+        raise RecorderError("a gap record needs timezone-aware timestamps")
+    if recovered_at <= last_success:
+        raise RecorderError("a gap record must recover after it began")
+    return f"{GAP_NAMESPACE}{int(last_success.timestamp())}-{int(recovered_at.timestamp())}"
+
+
+def bootstrap_ref(at: datetime) -> str:
+    """The record that the recorder existed from this moment on.
+
+    Without it, approvals written before the recorder ever ran would look covered.
+    """
+    if at.tzinfo is None:
+        raise RecorderError("a bootstrap record needs a timezone-aware timestamp")
+    return f"{GAP_NAMESPACE}bootstrap-{int(at.timestamp())}"
+
+
+def coverage_cutoff(refs: Iterable[str]) -> datetime:
+    """The moment before which no approval can be trusted.
+
+    The newest gap recovery, or the bootstrap moment when there has been no gap.
+    A ledger with neither has no coverage at all and refuses.
+    """
+    newest: datetime | None = None
+    bootstrapped: datetime | None = None
+    for ref in refs:
+        if not ref.startswith(GAP_NAMESPACE):
+            continue
+        match = _GAP.fullmatch(ref)
+        if match is None:
+            raise RecorderError(f"a coverage ref is malformed: {ref}")
+        if match.group(1):
+            bootstrapped = datetime.fromtimestamp(int(match.group(2)), tz=UTC)
+        else:
+            newest = datetime.fromtimestamp(int(match.group(3)), tz=UTC)
+    if newest is not None:
+        return newest
+    if bootstrapped is not None:
+        return bootstrapped
+    raise RecorderError("no coverage record exists; the invalidation history is not covered")
+
+
+def require_covered(created_at: datetime, cutoff: datetime) -> None:
+    """Refuse an approval that is not strictly newer than the coverage cutoff."""
+    if created_at.tzinfo is None or cutoff.tzinfo is None:
+        raise RecorderError("coverage checks need timezone-aware timestamps")
+    if created_at <= cutoff:
+        raise RecorderError(
+            "the approval predates the newest coverage gap; a fresh owner approval is required"
+        )
+
+
+def pass_order(*, stale: bool) -> tuple[str, ...]:
+    """What the job must do, in order, and it may not reorder these steps.
+
+    A gap is published and verified before the marker is refreshed, so a later
+    healthy marker can never erase the record of the outage that preceded it.
+    """
+    if stale:
+        return ("publish_gap", "verify_gap", "refresh_marker")
+    return ("refresh_marker",)
