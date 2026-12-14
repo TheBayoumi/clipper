@@ -238,3 +238,28 @@ recorder calls it and the module no longer defined it. It is back, sharing one
 `_walk` with `evaluate_approval` so the two cannot drift, and it reports
 `unverifiable` from the same evidence-failure flag authorisation uses, rather
 than from a second flag of its own.
+
+## Shadowed definitions: tests that never ran
+
+A file spliced twice keeps both copies. Python binds the last one and nothing
+reports the shadowing, so the earlier copy never runs. In a test file that is a
+test that silently stops existing, and it is invisible: the suite is green, the
+name appears once in the report, and the invariant the deleted copy was written
+to pin is gone.
+
+`tools/check_no_shadowed_definitions.py` parses every module under `src` and
+`tests` and fails if one scope binds the same name twice. It runs before every
+gate. Inside a function only definitions count, because a plain rebinding is
+normal Python; at module level a repeated binding counts too, because that is the
+splice. Run against the recovered tree it found 20 shadowed definitions in 365
+modules: nine test names in `test_github_identity_refs.py` (up to four copies
+each), three in `test_modal_execution_spy.py`, two in `test_inline_recorder.py`,
+two helpers in `test_invalidation_recorder.py`, `_ContextLimit` in
+`test_books_argument_batching.py`, and three module-level definitions in source
+(`identity_records.reservation_ref`, `modal_execution._authenticated_deployment_identities`,
+`modal_execution._load_ceilings`).
+
+Which copy to keep: the last, because the last is the one that has been running,
+so removing the earlier ones cannot change behaviour. The one exception is a case
+where the last copy contradicts a newer test that pins a distinction the review
+asked for; there the review wins and the log says so.
