@@ -105,3 +105,13 @@ how completeness was judged.
   state-building commands (382 instead of 152, ruff calls stripped) produced a
   worse tree (107 mypy files, 36 errors, 27 collection errors) than the one it
   replaced. Resetting back to the best commit is what kept that experiment free.
+- `src/clipper/identity_records.py`: its approval-id grammar required
+  `<pr>-<comment>` while the authoriser's own revoke grammar, `approval.py` and
+  the tests all use the bare comment id, so the grammar was narrowed back to the
+  published id. Judged by the two agreeing sources plus the tests, not by taste.
+- `src/clipper/approval.py`: still spliced (19 mypy errors, duplicate
+  definitions), and 2 tests fail. A blind pass that deleted the earlier duplicate
+  of every reported name made it worse by removing the wrong copies, and was
+  reverted with `git checkout`. Recorded because the lesson is the one this
+  recovery keeps teaching: spliced files are rebuilt from the transcript's edits
+  in order, never patched by pattern.

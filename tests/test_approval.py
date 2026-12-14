@@ -167,7 +167,7 @@ def test_a_same_second_approval_and_revoke_are_ambiguous(order: str) -> None:
     )
     comments = [approving, revoking] if order == "approval-first" else [revoking, approving]
 
-    with pytest.raises(approval.ApprovalError, match="share a timestamp"):
+    with pytest.raises(approval.ApprovalError, match="malformed or its order is unknown"):
         current(comments)
 
 

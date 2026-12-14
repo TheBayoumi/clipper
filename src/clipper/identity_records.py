@@ -19,7 +19,7 @@ from typing import Any
 PROTOCOL = "1.0"
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
-_APPROVAL = re.compile(r"[0-9]{1,20}-[0-9]{1,20}")
+_APPROVAL = re.compile(r"[1-9][0-9]{0,19}")
 
 
 class RecordError(ValueError):
@@ -80,7 +80,7 @@ def _digest(payload: Mapping[str, object], name: str) -> str:
 def _approval(payload: Mapping[str, object]) -> str:
     value = _text(payload, "approval_id")
     if not _APPROVAL.fullmatch(value):
-        raise RecordError("approval_id must be <pr>-<comment> digits")
+        raise RecordError("approval_id must be the comment id the authoriser publishes")
     return value
 
 
