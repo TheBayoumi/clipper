@@ -171,14 +171,19 @@ def test_production_workflow_enforces_current_model_and_budget_evidence() -> Non
         'estimated_usd = sum(float(item.get("estimated_cost_usd") or 0) for item in usage_records)'
         in workflow
     )
-    assert "CLIPPER_MAX_GPU_SECONDS" not in workflow
-    assert "CLIPPER_MAX_ESTIMATED_USD" not in workflow
-    assert "gpu_limit" not in workflow
-    assert "cost_limit" not in workflow
-    assert "gpu_seconds > gpu_limit" not in workflow
-    assert "estimated_usd > cost_limit" not in workflow
-    assert "GPU budget exceeded" not in workflow
-    assert "estimated cost budget exceeded" not in workflow
+    # FP-46: the ceilings are read from the committed request and enforced on the
+    # totals before any passing record is written, and this test fails if any of
+    # those pieces is removed.
+    assert 'ceilings_path = Path("acceptance/production-run-request.json")' in workflow
+    assert 'for limit_name in ("max_gpu_seconds", "max_estimated_usd"):' in workflow
+    assert 'if gpu_seconds > float(ceilings["max_gpu_seconds"]):' in workflow
+    assert 'if estimated_usd > float(ceilings["max_estimated_usd"]):' in workflow
+    assert "GPU budget exceeded" in workflow
+    assert "estimated cost budget exceeded" in workflow
+    assert "recorded {usage_name} usage is not finite and nonnegative" in workflow
+    assert (
+        "the committed request is absent, so its ceilings cannot be enforced" in workflow
+    )
 
 
 def test_production_workflow_requires_exact_head_modal_deployment_without_mutation() -> None:
@@ -355,3 +360,316 @@ def test_the_ceiling_names_stay_out_of_the_bootstrap_workflow() -> None:
     """The absence assertion FP-55 leaves alone, which stays true. The Modal
     payload half is already owned by tests/test_modal_execution.py:1128-1129."""
     assert "max_gpu_seconds" not in _bootstrap_workflow()
+
+
+def test_deployments_to_the_same_apps_cannot_interleave() -> None:
+    """FP-03: the app names are the shared resource, so the ref cannot key it."""
+    document = yaml.safe_load(_modal_deploy_workflow())
+
+    concurrency = document["concurrency"]
+    assert "github.ref" not in concurrency["group"]
+    # A cancelled deployment could leave one app on one SHA and the other on another.
+    assert concurrency["cancel-in-progress"] is False
+
+
+def test_the_deployed_identity_is_reverified_immediately_before_invocation() -> None:
+    """FP-03, FP-53, FP-57, FP-07: the record is checked again at the invocation."""
+    workflow = _workflow()
+
+    verified = workflow.index("Verify immutable deployed Modal SHA identities")
+    reverified = workflow.index("Re-verify deployed Modal identities before invocation")
+    invoked = workflow.index("Run current-model pipeline with cancellable Modal spy")
+
+    assert verified < reverified < invoked
+    body = workflow[reverified:invoked]
+    # An absent record fails closed.
+    assert "the deployment identity record is absent" in body
+    # A different deployed SHA than the recorded evidence is refused.
+    assert "was redeployed after the identity check" in body
+    assert "no longer answers as it did when verified" in body
+
+
+def test_the_verified_identity_is_carried_into_the_invocation() -> None:
+    """FP-03, FP-07: the callee checks the identity the caller carried."""
+    watchdog = _watchdog()
+    pipeline = Path("scripts/modal_pipeline.py").read_text(encoding="utf-8")
+    workflow = _workflow()
+
+    # The caller carries it, and refuses when there is no record to carry.
+    assert '"deployment_identity": _carried_deployment_identity()' in watchdog
+    assert "the deployment identity record is absent" in watchdog
+    assert "CLIPPER_DEPLOYMENT_IDENTITY_FILE" in workflow
+
+    # The callee compares what it was told to expect with what it is.
+    assert "def require_carried_identity(" in pipeline
+    assert "require_carried_identity(payload)" in pipeline
+    assert "the request carries no deployment identity" in pipeline
+    assert "this deployment is not the one the request was verified against" in pipeline
+    assert "this deployment was produced by a different run than the one verified" in pipeline
+
+
+def test_the_identity_carries_the_deployment_run_that_produced_it() -> None:
+    """FP-57: deployment-origin evidence, compared at the preflight."""
+    deploy = _modal_deploy_workflow()
+    pipeline = Path("scripts/modal_pipeline.py").read_text(encoding="utf-8")
+    workflow = _workflow()
+
+    assert "CLIPPER_DEPLOYMENT_RUN_ID: ${{ github.run_id }}" in deploy
+    assert '"deployment_run_id": DEPLOYMENT_RUN_ID' in pipeline
+    assert 'os.getenv("CLIPPER_DEPLOYMENT_RUN_ID", "")' in pipeline
+    # The preflight refuses an application deployed by another run.
+    assert "the deployment prerequisite names no run" in workflow
+    assert "was deployed by run" in workflow
+
+
+def test_the_deployment_artifact_is_selected_by_the_run_that_produced_it() -> None:
+    """FP-57: an artifact name and SHA alone do not authenticate its origin."""
+    workflow = _workflow()
+
+    selected = workflow.index("Select the deployment artifact of the exact run")
+    verified = workflow.index("Verify immutable deployed Modal SHA identities")
+    assert selected < verified
+
+    body = workflow[selected:verified]
+    # The expected run is captured before anything is selected.
+    assert "the deployment prerequisite names no run" in body
+    # The artifact is fetched from that run alone.
+    assert 'f"modal-workers-{sha}"' in body
+    assert "/actions/runs/" in body and "/artifacts" in body
+    # Its producing run is authenticated against the captured one.
+    assert "was produced by run" in body
+    assert "workflow_run" in body
+    # And it must carry the identity record.
+    assert "the deployment artifact carries no identity record" in body
+
+
+def test_the_artifact_identity_is_compared_with_the_live_application() -> None:
+    """FP-57: what the deployment recorded must agree with what answers now."""
+    workflow = _workflow()
+
+    assert "the deployment artifact's identity record is absent" in workflow
+    assert "the deployment artifact records no {name} identity" in workflow
+    assert "does not answer as the deployment recorded it" in workflow
+    # The authenticated record is what execution carries.
+    assert 'Path("open-evidence/modal-deployed-sha-identities.json").write_text' in workflow
+    assert (
+        "CLIPPER_DEPLOYMENT_IDENTITY_FILE: open-evidence/modal-deployed-sha-identities.json"
+        in workflow
+    )
+
+
+def test_the_model_identity_reaches_every_provider_call() -> None:
+    """FP-07: the authenticated model deployment travels into the call graph."""
+    watchdog = _watchdog()
+    pipeline = Path("scripts/modal_pipeline.py").read_text(encoding="utf-8")
+    modal_provider = Path("src/clipper/providers/modal.py").read_text(encoding="utf-8")
+    speech_provider = Path("src/clipper/providers/modal_speech.py").read_text(encoding="utf-8")
+
+    # Both identities are carried, and a record missing either one is refused.
+    assert '"deployment_identities": _authenticated_deployment_identities()' in watchdog
+    assert "the deployment identity record names no {name} application" in watchdog
+
+    # The root refuses a request without the model identity and exports it.
+    assert "the request carries no model deployment identity" in pipeline
+    assert 'os.environ["CLIPPER_MODEL_DEPLOYMENT_IDENTITY"] = json.dumps(' in pipeline
+
+    # Every provider call carries it.
+    assert 'request.setdefault("deployment_identity", self._authenticated_deployment_identity())' in modal_provider
+    assert 'context["deployment_identity"] = model_identity' in speech_provider
+
+
+def test_the_model_worker_refuses_a_call_for_another_deployment() -> None:
+    """FP-07: the receiving worker checks the identity it was told to expect."""
+    models = Path("scripts/modal_open_models.py").read_text(encoding="utf-8")
+
+    assert "def require_carried_identity(payload: dict[str, Any]) -> None:" in models
+    assert "the request carries no model deployment identity" in models
+    assert "this model deployment is not the one the request was verified" in models
+    for entry in ("transcribe", "align", "diarize", "editorial_capacity_state_writer", "acquire_source"):
+        start = models.index(f"def {entry}(payload: dict[str, Any]) -> dict[str, Any]:")
+        body = models[start : start + 900]
+        assert "require_carried_identity(payload)" in body, entry
+
+
+def test_a_missing_identity_field_fails_closed() -> None:
+    """FP-07: equal-but-absent is not identity; both sides must establish it."""
+    models = Path("scripts/modal_open_models.py").read_text(encoding="utf-8")
+
+    assert "class DeploymentIdentityError(RuntimeError):" in models
+    assert "the request carries no {field} for the model deployment it was verified against" in models
+    assert "this model deployment does not know its own {field}" in models
+    # the internal capacity-state writer carries the executing deployment's identity
+    assert '"deployment_identity": _deployment_identity_record(),' in models
+    # and an identity refusal is not swallowed by the persist handler
+    assert "    except DeploymentIdentityError:\n" in models
+
+
+def test_the_model_classes_check_identity_before_loading_weights() -> None:
+    """FP-07: a foreign deployment must refuse before its GPU is spent."""
+    models = Path("scripts/modal_open_models.py").read_text(encoding="utf-8")
+    provider = Path("src/clipper/providers/modal.py").read_text(encoding="utf-8")
+
+    for cls in ("EditorialModel", "VisionModel", "VisionModelLarge"):
+        start = models.index(f"class {cls}:")
+        body = models[start : start + 900]
+        assert "def __init__(self, deployment_identity:" in body, cls
+        load = body.index("def load_model(self) -> None:")
+        assert body.index("require_carried_identity(") > load, cls
+        # the check precedes the weight load
+        assert body.index("require_carried_identity(") < body.index("_load_", load), cls
+
+    # and the identity reaches construction, not the first call
+    assert 'parameters.setdefault("deployment_identity", json.loads(model_identity))' in provider
+    assert "cls(**parameters)" in provider
+
+
+def _pipeline_identity_functions() -> dict[str, object]:
+    """Load the deployment-identity helpers from the real script, without Modal."""
+    import ast
+
+    source = Path("scripts/modal_pipeline.py").read_text(encoding="utf-8")
+    module = ast.parse(source)
+    names = {"_deployment_identity_record", "deployment_identity", "require_carried_identity"}
+    functions = [
+        node
+        for node in module.body
+        if isinstance(node, ast.FunctionDef) and node.name in names
+    ]
+    assert {node.name for node in functions} == names
+    for node in functions:
+        node.decorator_list = []
+    tree = ast.Module(
+        body=[
+            ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0),
+            *functions,
+        ],
+        type_ignores=[],
+    )
+    ast.fix_missing_locations(tree)
+    namespace: dict[str, object] = {
+        "Any": object,
+        "APP_NAME": "clipper-pipeline",
+        "DEPLOYED_GIT_SHA": "a" * 40,
+        "DEPLOYMENT_RUN_ID": "1234",
+        "DEPLOYMENT_ATTEMPT": "1",
+    }
+    exec(compile(tree, "scripts/modal_pipeline.py", "exec"), namespace)  # noqa: S102
+    return namespace
+
+
+def test_the_pipeline_identity_check_needs_every_field_established() -> None:
+    """FP-07: a field absent on both sides is not a match."""
+    namespace = _pipeline_identity_functions()
+    require = namespace["require_carried_identity"]
+    good = {
+        "app": "clipper-pipeline",
+        "deployed_git_sha": "a" * 40,
+        "deployment_run_id": "1234",
+        "deployment_attempt": "1",
+    }
+    require({"deployment_identity": good})  # the matching identity is accepted
+
+    import pytest
+
+    for field in ("app", "deployed_git_sha", "deployment_run_id", "deployment_attempt"):
+        empty = dict(good, **{field: ""})
+        with pytest.raises(RuntimeError, match="carries no"):
+            require({"deployment_identity": empty})
+        missing = {k: v for k, v in good.items() if k != field}
+        with pytest.raises(RuntimeError, match="carries no"):
+            require({"deployment_identity": missing})
+    with pytest.raises(RuntimeError, match="carries no deployment identity"):
+        require({})
+    with pytest.raises(RuntimeError, match="different run"):
+        require({"deployment_identity": dict(good, deployment_run_id="9999")})
+
+
+def test_the_deployment_smoke_states_the_deployment_it_verifies() -> None:
+    """FP-07: the smoke constructs the model class, which now refuses without one."""
+    workflow = Path(".github/workflows/modal-workers-deploy.yml").read_text(encoding="utf-8")
+
+    assert ")(deployment_identity=json.dumps(identity, sort_keys=True))" in workflow
+    assert '"deployed_git_sha": os.environ["CLIPPER_DEPLOYED_GIT_SHA"].strip().lower()' in workflow
+    assert '"deployment_run_id": os.environ["CLIPPER_DEPLOYMENT_RUN_ID"].strip()' in workflow
+    # no bare construction of a model class that would refuse at container start
+    assert '"EditorialModel"\n          )()' not in workflow
+
+
+def test_the_identity_a_check_compares_against_is_read_locally() -> None:
+    """FP-53: asking another container what deployment this is would be answerable by it."""
+    for path in ("scripts/modal_open_models.py", "scripts/modal_pipeline.py"):
+        source = Path(path).read_text(encoding="utf-8")
+        assert "def _deployment_identity_record() -> dict[str, Any]:" in source, path
+        check = source.split("def require_carried_identity(", 1)[1].split("\ndef ", 1)[0]
+        assert "live = _deployment_identity_record()" in check, path
+        # the decorated remote function is not what a local check compares against
+        assert "live = deployment_identity()" not in check, path
+
+
+def test_the_workflow_validator_itself_enforces_the_ceiling(tmp_path: Path) -> None:
+    """FP-46: the enforcement is proved by running the workflow's own text."""
+    import json as _json
+    import textwrap
+
+    workflow = _workflow()
+    start = workflow.index("          usage_records = []")
+    end = workflow.index('          review_root = Path("hilp-review")', start)
+    fragment = textwrap.dedent(workflow[start:end])
+
+    request = tmp_path / "acceptance" / "production-run-request.json"
+    request.parent.mkdir(parents=True, exist_ok=True)
+    request.write_text(
+        _json.dumps({"max_gpu_seconds": 100.0, "max_estimated_usd": 5.0}), encoding="utf-8"
+    )
+
+    def run(records: list[dict[str, object]]) -> None:
+        namespace: dict[str, object] = {
+            "math": __import__("math"),
+            "json": _json,
+            "os": __import__("os"),
+            "Path": Path,
+            "metadata": {"usage": records},
+        }
+        namespace["os"].environ.setdefault("CLIPPER_EXECUTION_MODE", "resume")
+        exec(compile(fragment, "production-pipeline.yml", "exec"), namespace)  # noqa: S102
+
+    monkeypatched = Path.cwd()
+    try:
+        import os
+
+        os.chdir(tmp_path)
+        # at the ceiling: accepted
+        run([{"provider": "modal", "gpu_seconds": 100.0, "estimated_cost_usd": 5.0, "duration_seconds": 1.0}])
+        # over the GPU ceiling: refused
+        with pytest.raises(RuntimeError, match="GPU budget exceeded"):
+            run([{"provider": "modal", "gpu_seconds": 100.5, "estimated_cost_usd": 1.0, "duration_seconds": 1.0}])
+        # over the cost ceiling: refused
+        with pytest.raises(RuntimeError, match="estimated cost budget exceeded"):
+            run([{"provider": "modal", "gpu_seconds": 1.0, "estimated_cost_usd": 5.5, "duration_seconds": 1.0}])
+        # a record that is not finite: refused before aggregation
+        with pytest.raises(RuntimeError, match="not a finite number"):
+            run([{"provider": "modal", "gpu_seconds": float("nan"), "estimated_cost_usd": 1.0, "duration_seconds": 1.0}])
+        # a negative record: refused before aggregation
+        with pytest.raises(RuntimeError, match="is negative"):
+            run([{"provider": "modal", "gpu_seconds": -1.0, "estimated_cost_usd": 1.0, "duration_seconds": 1.0}])
+        # a record that looks like usage but is missing a field: refused, not skipped
+        with pytest.raises(RuntimeError, match="usage record is missing"):
+            run(
+                [
+                    {
+                        "provider": "modal",
+                        "gpu_seconds": 1.0,
+                        "estimated_cost_usd": 1.0,
+                    }
+                ]
+            )
+        # a boolean standing in for a number: refused, because bool is an int subclass
+        with pytest.raises(RuntimeError, match="not a finite number"):
+            run([{"provider": "modal", "gpu_seconds": True, "estimated_cost_usd": 1.0, "duration_seconds": 1.0}])
+        # text standing in for a number: not collected, so no record and no passing total
+        with pytest.raises(RuntimeError, match="fresh inference persisted no current-model usage"):
+            run([{"provider": "modal", "gpu_seconds": "1.0", "estimated_cost_usd": 1.0, "duration_seconds": 1.0}])
+    finally:
+        import os
+
+        os.chdir(monkeypatched)

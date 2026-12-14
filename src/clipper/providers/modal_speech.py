@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import logging
 import os
 import subprocess
@@ -8,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ..canonical import CanonicalTimeline, canonical_timeline_from_word_payloads
+from ..deployment_identity import require_matching_identity
 from .base import InferenceUsage, ModelIdentity, ProviderResult
 from .local import ProviderUnavailable
 from .speech import apply_speaker_turns, apply_whisperx_alignment
@@ -169,6 +171,28 @@ class _ModalSpeechBase:
         self.function_name = function_name
         self.identity = identity
         self.media_bridge = media_bridge
+        # FP-07: the deployment this provider was built for, read once, so a later
+        # change to the process environment cannot re-point it.
+        self._deployment_identity: dict[str, Any] | None = None
+
+    def _authenticated_deployment_identity(self) -> dict[str, Any]:
+        if self._deployment_identity is None:
+            model_identity = os.getenv("CLIPPER_MODEL_DEPLOYMENT_IDENTITY", "").strip()
+            if not model_identity:
+                raise RuntimeError(
+                    "the speech provider has no authenticated model deployment identity"
+                )
+            record = json.loads(model_identity)
+            if not isinstance(record, dict):
+                raise RuntimeError("the authenticated model deployment identity is not a record")
+            self._deployment_identity = record
+        return self._deployment_identity
+
+    def _require_answer_identity(self, response: Any, *, consumer: str) -> None:
+        """FP-07/T8: the answer must come from the deployment this provider was built for."""
+        require_matching_identity(
+            response, self._authenticated_deployment_identity(), consumer=consumer
+        )
 
     def _function(self) -> Any:
         try:
@@ -188,6 +212,9 @@ class _ModalSpeechBase:
             context["execution_id"] = execution_id
         if expected_git_sha:
             context["expected_git_sha"] = expected_git_sha.lower()
+        model_identity = os.getenv("CLIPPER_MODEL_DEPLOYMENT_IDENTITY", "").strip()
+        if model_identity:
+            context["deployment_identity"] = model_identity
         return context
 
     def _resolved_identity(self, response: dict[str, Any]) -> ModelIdentity:
@@ -263,6 +290,7 @@ class ModalTranscriptionProvider(_ModalSpeechBase):
         )
         if not isinstance(response, dict) or not isinstance(response.get("words"), list):
             raise ValueError("Modal transcription provider returned an invalid response")
+        self._require_answer_identity(response, consumer="transcription")
         words = [item for item in response["words"] if isinstance(item, dict)]
         timeline = canonical_timeline_from_word_payloads(
             video_id,
@@ -290,6 +318,7 @@ class ModalAlignmentProvider(_ModalSpeechBase):
         raw_segments = response.get("segments") if isinstance(response, dict) else None
         if not isinstance(raw_segments, list):
             raise ValueError("Modal alignment provider returned an invalid response")
+        self._require_answer_identity(response, consumer="alignment")
         segments = [item for item in raw_segments if isinstance(item, dict)]
         value = apply_whisperx_alignment(timeline, segments)
         return ProviderResult(
@@ -314,6 +343,7 @@ class ModalDiarizationProvider(_ModalSpeechBase):
         raw_turns = response.get("turns") if isinstance(response, dict) else None
         if not isinstance(raw_turns, list):
             raise ValueError("Modal diarization provider returned an invalid response")
+        self._require_answer_identity(response, consumer="diarization")
         turns: list[tuple[float, float, str]] = []
         for raw in raw_turns:
             if not isinstance(raw, (list, tuple)) or len(raw) != 3:

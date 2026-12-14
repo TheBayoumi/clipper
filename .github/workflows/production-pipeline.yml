@@ -31,6 +31,51 @@ on:
         required: true
         type: boolean
         default: false
+      approval_id:
+        description: Approval comment id this dispatch carries; empty for a request-file push
+        required: false
+        type: string
+        default: ""
+      approved_sha:
+        description: Commit the owner approved; must equal the checked-out source SHA
+        required: false
+        type: string
+        default: ""
+      request_sha256:
+        description: Canonical digest of the committed request the owner approved
+        required: false
+        type: string
+        default: ""
+      reservation_ref:
+        description: Reservation ref this dispatch consumes
+        required: false
+        type: string
+        default: ""
+      dispatch_tag:
+        description: Dispatch tag published before the dispatch
+        required: false
+        type: string
+        default: ""
+      mint_nonce:
+        description: Reservation nonce, carried so this run can reproduce its own identity
+        required: false
+        type: string
+        default: ""
+      authoriser_run_id:
+        description: Run id of the authorising workflow run that dispatched this run
+        required: false
+        type: string
+        default: ""
+      authoriser_run_attempt:
+        description: Attempt of the authorising run; must be 1
+        required: false
+        type: string
+        default: ""
+      workflow_ref:
+        description: Workflow ref of the authorising run, recorded as provenance
+        required: false
+        type: string
+        default: ""
   push:
     paths:
       - "acceptance/production-run-request.json"
@@ -99,6 +144,208 @@ jobs:
           test "$actual" = "$EXPECTED_SOURCE_SHA"
           echo "CLIPPER_ACCEPTANCE_SHA=$actual" >> "$GITHUB_ENV"
           printf '%s\n' "$actual" > exact-head-sha.txt
+
+      - name: Bind the dispatched identity to this run
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DISPATCH_APPROVAL_ID: ${{ inputs.approval_id }}
+          DISPATCH_APPROVED_SHA: ${{ inputs.approved_sha }}
+          DISPATCH_REQUEST_SHA256: ${{ inputs.request_sha256 }}
+          DISPATCH_RESERVATION_REF: ${{ inputs.reservation_ref }}
+          DISPATCH_TAG: ${{ inputs.dispatch_tag }}
+          DISPATCH_MINT_NONCE: ${{ inputs.mint_nonce }}
+          DISPATCH_AUTHORISER_RUN_ID: ${{ inputs.authoriser_run_id }}
+          DISPATCH_AUTHORISER_RUN_ATTEMPT: ${{ inputs.authoriser_run_attempt }}
+          DISPATCH_WORKFLOW_REF: ${{ inputs.workflow_ref }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          CHECKED_OUT_SHA="${CLIPPER_ACCEPTANCE_SHA:-}" python3 - <<'PY'
+          import json
+          import math
+          import os
+          import re
+          import sys
+          import http.client
+          import urllib.error
+          import urllib.request
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+
+
+          class Refuse(Exception):
+              """This run is not the dispatched run, so it does no work."""
+
+
+          MAX_BODY = 4 * 1024 * 1024
+          API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          TOKEN = os.environ["GH_TOKEN"]
+          APPROVAL_ID = os.environ.get("DISPATCH_APPROVAL_ID", "")
+          APPROVED_SHA = os.environ.get("DISPATCH_APPROVED_SHA", "")
+          REQUEST_SHA256 = os.environ.get("DISPATCH_REQUEST_SHA256", "")
+          RESERVATION_REF = os.environ.get("DISPATCH_RESERVATION_REF", "")
+          DISPATCH_REF = os.environ.get("DISPATCH_TAG", "")
+          MINT_NONCE = os.environ.get("DISPATCH_MINT_NONCE", "")
+          AUTHORISER_RUN_ID = os.environ.get("DISPATCH_AUTHORISER_RUN_ID", "")
+          AUTHORISER_RUN_ATTEMPT = os.environ.get("DISPATCH_AUTHORISER_RUN_ATTEMPT", "")
+          GRANT_WAIT_SECONDS = int(os.environ.get("CLIPPER_GRANT_WAIT_SECONDS", "60"))
+          WORKFLOW_REF = os.environ.get("DISPATCH_WORKFLOW_REF", "")
+          CHECKED_OUT_SHA = os.environ.get("CHECKED_OUT_SHA", "")
+          RUN_ID = os.environ.get("RUN_ID", "")
+          RUN_ATTEMPT = os.environ.get("RUN_ATTEMPT", "")
+          EVENT_NAME = os.environ.get("EVENT_NAME", "")
+          PRODUCTION_WORKFLOW = "production-pipeline.yml"
+
+          COMMIT = re.compile(r"[0-9a-f]{40}")
+          DIGEST = re.compile(r"[0-9a-f]{64}")
+          APPROVAL = re.compile(r"[1-9][0-9]{0,19}")
+          NONCE = re.compile(r"[0-9a-f]{32}")
+          RESERVATION = re.compile(r"refs/clipper-mints/production-request/([1-9][0-9]{0,19})")
+          TAG = re.compile(r"refs/tags/clipper-dispatch/([1-9][0-9]{0,19})")
+
+
+          def request(path):
+              # C4-F09: GitHub addresses one ref without its refs/ prefix on read.
+              if "/git/ref/" in path:
+                  head, tail = path.split("/git/ref/", 1)
+                  if tail.startswith("refs/"):
+                      path = head + "/git/ref/" + tail[len("refs/") :]
+              req = urllib.request.Request(
+                  API + path,
+                  headers={
+                      "Authorization": f"Bearer {TOKEN}",
+                      "Accept": "application/vnd.github+json",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as response:
+                      declared = response.headers.get("Content-Length")
+                      raw = response.read(MAX_BODY + 1)
+              except urllib.error.HTTPError as exc:
+                  raise Refuse(f"GET {path} failed with HTTP {exc.code}") from None
+              except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+                  raise Refuse(f"GET {path} could not be read: {exc}") from None
+              if len(raw) > MAX_BODY:
+                  raise Refuse(f"GET {path} returned an oversized body")
+              if declared is not None and declared.isdigit() and int(declared) > len(raw):
+                  raise Refuse(f"GET {path} was truncated in transit")
+              return json.loads(raw) if raw else {}
+
+
+          def stamp(value, name):
+              if not isinstance(value, str):
+                  raise Refuse(f"{name} is missing")
+              try:
+                  parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+              except ValueError:
+                  raise Refuse(f"{name} is not ISO 8601") from None
+              if parsed.tzinfo is None:
+                  raise Refuse(f"{name} carries no timezone")
+              return parsed
+
+
+          def identity():
+              """The dispatch identity this run must carry, or a refusal."""
+              if RUN_ATTEMPT != "1":
+                  raise Refuse("this run is not on its first attempt")
+              if EVENT_NAME != "workflow_dispatch":
+                  raise Refuse("this run was not dispatched")
+              if APPROVAL.fullmatch(APPROVAL_ID) is None:
+                  raise Refuse("the approval id was not carried to this run")
+              if COMMIT.fullmatch(APPROVED_SHA) is None:
+                  raise Refuse("the approved SHA was not carried to this run")
+              if DIGEST.fullmatch(REQUEST_SHA256) is None:
+                  raise Refuse("the request digest was not carried to this run")
+              if NONCE.fullmatch(MINT_NONCE) is None:
+                  raise Refuse("the reservation nonce was not carried to this run")
+              reservation = RESERVATION.fullmatch(RESERVATION_REF)
+              if reservation is None or reservation.group(1) != APPROVAL_ID:
+                  raise Refuse("the reservation ref does not belong to this approval")
+              tag = TAG.fullmatch(DISPATCH_REF)
+              if tag is None or tag.group(1) != APPROVAL_ID:
+                  raise Refuse("the dispatch tag does not belong to this approval")
+              if APPROVAL.fullmatch(AUTHORISER_RUN_ID) is None:
+                  raise Refuse("the authorising run id was not carried to this run")
+              if AUTHORISER_RUN_ATTEMPT != "1":
+                  raise Refuse("the authorising run was not on its first attempt")
+              if CHECKED_OUT_SHA != APPROVED_SHA:
+                  raise Refuse("the checked-out source is not the approved commit")
+              # C4-F07: exact identity, repository prefix included, not a suffix match.
+              # C4-F07: WORKFLOW_REF is the inherited dispatch input, so it names the
+              # workflow that authorised this dispatch, not the one receiving it.
+              if WORKFLOW_REF != (
+                  f"{REPO}/.github/workflows/production-authorisation.yml@refs/heads/main"
+              ):
+                  raise Refuse("the authorising workflow ref is not this workflow on main")
+              run = request(f"/repos/{REPO}/actions/runs/{RUN_ID}")
+              if not isinstance(run, dict):
+                  raise Refuse("this run's own record could not be read")
+              if str(run.get("id")) != RUN_ID:
+                  raise Refuse("this run's record names a different run")
+              if run.get("run_attempt") != 1:
+                  raise Refuse("this run's record is not on its first attempt")
+              if run.get("event") != "workflow_dispatch":
+                  raise Refuse("this run's record was not dispatched")
+              if run.get("head_sha") != APPROVED_SHA:
+                  raise Refuse("this run's record is on a different commit")
+              path = run.get("path")
+              if not isinstance(path, str) or not path.endswith("/" + PRODUCTION_WORKFLOW):
+                  raise Refuse("this run's record is a different workflow")
+              created = stamp(run.get("created_at"), "the run's creation time")
+              return {
+                  "protocol": "1.0",
+                  "approval_id": APPROVAL_ID,
+                  "approved_sha": APPROVED_SHA,
+                  "request_sha256": REQUEST_SHA256,
+                  "reservation_ref": RESERVATION_REF,
+                  "dispatch_ref": DISPATCH_REF,
+                  "mint_nonce": MINT_NONCE,
+                  "authoriser_run_id": int(AUTHORISER_RUN_ID),
+                  "authoriser_run_attempt": 1,
+                  "target_workflow": PRODUCTION_WORKFLOW,
+                  "expected_event": "workflow_dispatch",
+                  "production_run_id": int(RUN_ID),
+                  "production_run_attempt": 1,
+                  "workflow_identity": f"{REPO}/{PRODUCTION_WORKFLOW}",
+                  "event_type": "workflow_dispatch",
+                  "dispatch_window_start": created.isoformat(),
+                  "dispatch_window_end": datetime.now(timezone.utc).isoformat(),
+              }
+
+
+          def main():
+              record = identity()
+              Path("dispatch-identity.json").write_text(
+                  json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+              )
+              environment = os.environ.get("GITHUB_ENV")
+              if environment:
+                  carried = {
+                      "CLIPPER_APPROVAL_ID": APPROVAL_ID,
+                      "CLIPPER_APPROVED_SHA": APPROVED_SHA,
+                      "CLIPPER_REQUEST_SHA256": REQUEST_SHA256,
+                      "CLIPPER_RESERVATION_REF": RESERVATION_REF,
+                      "CLIPPER_DISPATCH_REF": DISPATCH_REF,
+                      "CLIPPER_PRODUCTION_RUN_ID": RUN_ID,
+                      "CLIPPER_PRODUCTION_RUN_ATTEMPT": RUN_ATTEMPT,
+                      "CLIPPER_AUTHORISER_RUN_ID": AUTHORISER_RUN_ID,
+                  }
+                  with open(environment, "a", encoding="utf-8") as handle:
+                      for name, value in carried.items():
+                          handle.write(f"{name}={value}\n")
+              print(json.dumps({"bound": record["production_run_id"], "approval_id": APPROVAL_ID}))
+
+
+          try:
+              main()
+          except Refuse as failure:
+              print(json.dumps({"refused": str(failure)}))
+              sys.exit(1)
+          PY
 
       - name: Install orchestration dependencies
         run: |
@@ -472,6 +719,93 @@ jobs:
           print(json.dumps(evidence, indent=2))
           PY
 
+      - name: Select the deployment artifact of the exact run
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+          import zipfile
+          from pathlib import Path
+
+          repository = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["CLIPPER_ACCEPTANCE_SHA"].lower()
+          prerequisite = json.loads(
+              Path("open-evidence/modal-deployment-prerequisite.json").read_text(
+                  encoding="utf-8"
+              )
+          )
+          # FP-57: the run that produced the deployment is captured before any
+          # artifact is selected, and the artifact is fetched from that run alone.
+          expected_run = str(prerequisite.get("run_id") or "")
+          if not expected_run:
+              raise SystemExit("the deployment prerequisite names no run")
+          name = f"modal-workers-{sha}"
+          url = (
+              f"https://api.github.com/repos/{repository}/actions/runs/"
+              f"{expected_run}/artifacts"
+          )
+          request = urllib.request.Request(
+              url,
+              headers={
+                  "Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+              },
+          )
+          with urllib.request.urlopen(request, timeout=30) as response:
+              listing = json.load(response)
+          artifacts = listing.get("artifacts")
+          if not isinstance(artifacts, list):
+              raise SystemExit("the run's artifacts could not be listed")
+          matches = [
+              item
+              for item in artifacts
+              if isinstance(item, dict)
+              and item.get("name") == name
+              and not item.get("expired")
+          ]
+          if len(matches) != 1:
+              raise SystemExit(f"run {expected_run} carries {len(matches)} artifacts named {name}")
+          artifact = matches[0]
+          producing = str(artifact.get("workflow_run", {}).get("id") or "")
+          if producing != expected_run:
+              raise SystemExit(
+                  f"artifact {name} was produced by run {producing!r}, not {expected_run!r}"
+              )
+          archive = Path("open-evidence/deployment-artifact.zip")
+          download = urllib.request.Request(
+              str(artifact.get("archive_download_url") or ""),
+              headers={"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}"},
+          )
+          with urllib.request.urlopen(download, timeout=60) as response:
+              archive.write_bytes(response.read())
+          with zipfile.ZipFile(archive) as bundle:
+              names = set(bundle.namelist())
+              if "modal-deployed-sha-identities.json" not in names:
+                  raise SystemExit("the deployment artifact carries no identity record")
+              bundle.extract(
+                  "modal-deployed-sha-identities.json",
+                  "open-evidence/artifact-identities",
+              )
+          Path("open-evidence/modal-deployment-artifact.json").write_text(
+              json.dumps(
+                  {
+                      "artifact": name,
+                      "artifact_id": artifact.get("id"),
+                      "producing_run_id": producing,
+                      "expected_run_id": expected_run,
+                      "acceptance_sha": sha,
+                  },
+                  indent=2,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+          PY
+
       - name: Verify immutable deployed Modal SHA identities
         run: |
           python - <<'PY'
@@ -481,6 +815,14 @@ jobs:
           import modal
 
           expected = os.environ["CLIPPER_ACCEPTANCE_SHA"].lower()
+          prerequisite = json.loads(
+              Path("open-evidence/modal-deployment-prerequisite.json").read_text(
+                  encoding="utf-8"
+              )
+          )
+          deployment_run = str(prerequisite.get("run_id") or "")
+          if not deployment_run:
+              raise RuntimeError("the deployment prerequisite names no run")
           identities = {
               "model": modal.Function.from_name(
                   os.environ["CLIPPER_MODAL_APP"], "deployment_identity"
@@ -489,14 +831,37 @@ jobs:
                   os.environ["CLIPPER_MODAL_PIPELINE_APP"], "deployment_identity"
               ).remote(),
           }
+          # FP-57: the identity records the deployment itself produced, which the
+          # artifact carries, are compared with what the live applications answer.
+          artifact_path = Path(
+              "open-evidence/artifact-identities/modal-deployed-sha-identities.json"
+          )
+          if not artifact_path.is_file():
+              raise RuntimeError("the deployment artifact's identity record is absent")
+          artifact_identities = json.loads(artifact_path.read_text(encoding="utf-8"))
           for name, value in identities.items():
               if not isinstance(value, dict):
                   raise RuntimeError(f"{name} deployment identity is not an object: {value!r}")
+              recorded = artifact_identities.get(name)
+              if not isinstance(recorded, dict):
+                  raise RuntimeError(f"the deployment artifact records no {name} identity")
+              if recorded != value:
+                  raise RuntimeError(
+                      f"{name} does not answer as the deployment recorded it: "
+                      f"recorded={recorded!r} live={value!r}"
+                  )
               actual = str(value.get("deployed_git_sha") or "").lower()
               if actual != expected:
                   raise RuntimeError(
                       f"{name} deployed SHA mismatch before inference: "
                       f"expected={expected} actual={actual}"
+                  )
+              # FP-57: the identity must come from the deployment run this run waited
+              # for, not from some other deployment into the same application name.
+              origin = str(value.get("deployment_run_id") or "")
+              if origin != deployment_run:
+                  raise RuntimeError(
+                      f"{name} was deployed by run {origin!r}, not by {deployment_run!r}"
                   )
           Path("open-evidence/modal-deployed-sha-identities.json").write_text(
               json.dumps(identities, indent=2) + "\n",
@@ -575,6 +940,35 @@ jobs:
             open-evidence/source-master.json \
             open-evidence/source-egress-attempts.json \
             open-evidence/source-budget.json
+
+      - name: Re-verify deployed Modal identities before invocation
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          import modal
+
+          record = Path("open-evidence/modal-deployed-sha-identities.json")
+          if not record.is_file():
+              raise SystemExit("the deployment identity record is absent")
+          recorded = json.loads(record.read_text(encoding="utf-8"))
+          expected = os.environ["CLIPPER_ACCEPTANCE_SHA"].lower()
+          apps = {
+              "model": os.environ["CLIPPER_MODAL_APP"],
+              "pipeline": os.environ["CLIPPER_MODAL_PIPELINE_APP"],
+          }
+          for name, app in apps.items():
+              live = modal.Function.from_name(app, "deployment_identity").remote()
+              if not isinstance(live, dict):
+                  raise SystemExit(f"{name} deployment identity is not an object")
+              if str(live.get("deployed_git_sha") or "").lower() != expected:
+                  raise SystemExit(f"{name} was redeployed after the identity check")
+              if recorded.get(name) != live:
+                  raise SystemExit(f"{name} no longer answers as it did when verified")
+          PY
 
       - name: Run current-model pipeline with cancellable Modal spy
         env:
@@ -947,6 +1341,7 @@ jobs:
           python - <<'PY'
           import hashlib
           import json
+          import math
           import os
           import subprocess
           from pathlib import Path
@@ -1045,14 +1440,40 @@ jobs:
               raise RuntimeError(f"required current editorial stages were not executed: {observed}")
 
           usage_records = []
+          usage_fields = ("duration_seconds", "gpu_seconds", "estimated_cost_usd")
           def collect(value):
               if isinstance(value, dict):
+                  if isinstance(value.get("provider"), str) and any(
+                      name in value for name in usage_fields
+                  ):
+                      # FP-50: a record that names a provider and carries any usage
+                      # field is either complete and numeric or refused. Skipping it
+                      # would let a partial total pass as the whole one.
+                      missing = [name for name in usage_fields if name not in value]
+                      if missing:
+                          raise RuntimeError(
+                              "usage record is missing " + ", ".join(missing)
+                          )
                   if (
                       isinstance(value.get("provider"), str)
                       and isinstance(value.get("duration_seconds"), (int, float))
                       and isinstance(value.get("gpu_seconds"), (int, float))
                       and isinstance(value.get("estimated_cost_usd"), (int, float))
                   ):
+                      # FP-50: each record is validated before it is aggregated, so a
+                      # negative or non-finite figure cannot be summed away.
+                      for usage_name in ("duration_seconds", "gpu_seconds", "estimated_cost_usd"):
+                          usage_value = value.get(usage_name)
+                          if isinstance(usage_value, bool) or not math.isfinite(
+                              float(usage_value)
+                          ):
+                              raise RuntimeError(
+                                  f"usage record {usage_name} is not a finite number"
+                              )
+                          if float(usage_value) < 0:
+                              raise RuntimeError(
+                                  f"usage record {usage_name} is negative"
+                              )
                       usage_records.append(value)
                   for child in value.values():
                       collect(child)
@@ -1064,6 +1485,45 @@ jobs:
               raise RuntimeError("fresh inference persisted no current-model usage records")
           gpu_seconds = sum(float(item.get("gpu_seconds") or 0) for item in usage_records)
           estimated_usd = sum(float(item.get("estimated_cost_usd") or 0) for item in usage_records)
+          # FP-11, FP-50, FP-34: the declared ceilings are enforced on the totals here,
+          # before any passing record is written, and unusable accounting fails closed.
+          for usage_name, usage_value in (
+              ("gpu_seconds", gpu_seconds),
+              ("estimated_usd", estimated_usd),
+          ):
+              if isinstance(usage_value, bool) or not isinstance(usage_value, (int, float)):
+                  raise RuntimeError(f"recorded {usage_name} usage is not a number")
+              if not math.isfinite(usage_value) or usage_value < 0:
+                  raise RuntimeError(
+                      f"recorded {usage_name} usage is not finite and nonnegative"
+                  )
+          ceilings_path = Path("acceptance/production-run-request.json")
+          if not ceilings_path.is_file():
+              raise RuntimeError(
+                  "the committed request is absent, so its ceilings cannot be enforced"
+              )
+          ceilings = json.loads(ceilings_path.read_text(encoding="utf-8"))
+          for limit_name in ("max_gpu_seconds", "max_estimated_usd"):
+              limit_value = ceilings.get(limit_name)
+              if (
+                  isinstance(limit_value, bool)
+                  or not isinstance(limit_value, (int, float))
+                  or (isinstance(limit_value, float) and not math.isfinite(limit_value))
+                  or limit_value <= 0
+              ):
+                  raise RuntimeError(
+                      f"the committed request's {limit_name} is not a positive finite number"
+                  )
+          if gpu_seconds > float(ceilings["max_gpu_seconds"]):
+              raise RuntimeError(
+                  f"GPU budget exceeded: {gpu_seconds:.3f}s > "
+                  f"{float(ceilings['max_gpu_seconds']):.3f}s"
+              )
+          if estimated_usd > float(ceilings["max_estimated_usd"]):
+              raise RuntimeError(
+                  f"estimated cost budget exceeded: {estimated_usd:.2f} > "
+                  f"{float(ceilings['max_estimated_usd']):.2f}"
+              )
 
           review_root = Path("hilp-review")
           review_root.mkdir(parents=True, exist_ok=True)

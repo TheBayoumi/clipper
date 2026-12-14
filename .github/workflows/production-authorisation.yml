@@ -1,0 +1,170 @@
+name: Production authorisation
+
+# One workflow file, two jobs. This job is the recorder that makes the
+# invalidation ledger durable; the authorisation job joins it in the same file
+# when the inline authoriser lands. Nothing here imports the review branch: the
+# script below is the implementation, and the tests extract it from this file and
+# run it.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-authorisation-recorder
+  cancel-in-progress: false
+
+jobs:
+  record-invalidations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Record invalidations
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPROVAL_OWNER_ID: ${{ vars.APPROVAL_OWNER_ID }}
+          LIVENESS_MINUTES: "60"
+        run: |
+          python3 - <<'PY'
+          import json
+          import math
+          import os
+          import re
+          import sys
+          import http.client
+          import urllib.error
+          import urllib.request
+          from datetime import datetime, timedelta, timezone
+
+
+          class Refuse(Exception):
+              """The pass cannot be trusted, so it records nothing and fails."""
+
+          class EditedApproval(Refuse):
+              """An approval that is positively established as edited."""
+
+
+          MAX_BODY = 4 * 1024 * 1024
+          API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          TOKEN = os.environ["GH_TOKEN"]
+          OWNER_ID = int(os.environ["APPROVAL_OWNER_ID"])
+          LIVENESS = timedelta(minutes=int(os.environ.get("LIVENESS_MINUTES", "60")))
+          # The scan is measured from when it started: a completion time does not
+          # prove every comment was observed at that instant.
+          STARTED = datetime.now(timezone.utc)
+
+          INVALIDATIONS = "refs/clipper-invalidations/"
+          GAPS = "refs/clipper-invalidation-gaps/"
+          MARKERS = "refs/clipper-invalidation-markers/"
+
+          APPROVE_BODY = re.compile(r"/clipper approve-production\nrequest_sha256=([0-9a-f]{64})\n?")
+          REVOKE_BODY = re.compile(r"/clipper revoke-production approval_id=([1-9][0-9]{0,19})\n?")
+          COMMAND = re.compile(r"/clipper (?:approve-production|revoke-production)")
+          COMMIT = re.compile(r"[0-9a-f]{40}")
+          APPROVAL_ID = re.compile(r"[1-9][0-9]{0,19}")
+          EPOCH = r"([1-9][0-9]{0,11})"
+          BOOTSTRAP = re.compile(rf"refs/clipper-invalidation-gaps/bootstrap-{EPOCH}")
+          GAP = re.compile(rf"refs/clipper-invalidation-gaps/{EPOCH}-{EPOCH}")
+          MARKER = re.compile(rf"refs/clipper-invalidation-markers/{EPOCH}")
+
+
+          def request(path, method="GET", payload=None):
+              # C4-F09: GitHub addresses one ref without its refs/ prefix on read and
+              # delete, and answers 404 when the prefix is present. Creation payloads
+              # and the identity a response reports keep the full reference.
+              for marker in ("/git/ref/", "/git/refs/"):
+                  if marker in path:
+                      head, tail = path.split(marker, 1)
+                      if tail.startswith("refs/"):
+                          path = head + marker + tail[len("refs/") :]
+                      break
+              data = None if payload is None else json.dumps(payload).encode()
+              req = urllib.request.Request(
+                  API + path,
+                  data=data,
+                  method=method,
+                  headers={
+                      "Authorization": f"Bearer {TOKEN}",
+                      "Accept": "application/vnd.github+json",
+                      "Content-Type": "application/json",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as response:
+                      declared = response.headers.get("Content-Length")
+                      raw = response.read(MAX_BODY + 1)
+              except urllib.error.HTTPError as exc:
+                  if exc.code == 422 and method == "POST" and path.endswith("/git/refs"):
+                      # Only a ref-creation conflict is a possible existing publication.
+                      return {"already_exists": True}
+                  raise Refuse(f"{method} {path} failed with HTTP {exc.code}") from None
+              except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+                  raise Refuse(f"{method} {path} could not be verified: {exc}") from None
+              if len(raw) > MAX_BODY:
+                  raise Refuse(f"{method} {path} returned an oversized body")
+              if declared is not None and declared.isdigit() and int(declared) > len(raw):
+                  raise Refuse(f"{method} {path} was truncated in transit")
+              return json.loads(raw) if raw else {}
+
+
+          def paginate(path):
+              items = []
+              page = 1
+              while True:
+                  joiner = "&" if "?" in path else "?"
+                  chunk = request(f"{path}{joiner}per_page=100&page={page}")
+                  if not isinstance(chunk, list):
+                      raise Refuse(f"{path} did not return a list")
+                  items.extend(chunk)
+                  if len(chunk) < 100:
+                      return items
+                  page += 1
+                  if page > 200:
+                      raise Refuse(f"{path} did not end after 200 pages")
+
+
+          def stamp(value):
+              if not isinstance(value, str):
+                  raise Refuse("a timestamp is missing")
+              try:
+                  parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+              except ValueError:
+                  raise Refuse("a timestamp is not ISO 8601") from None
+              if parsed.tzinfo is None:
+                  raise Refuse("a timestamp carries no timezone")
+              return parsed
+
+
+          def author(comment):
+              user = comment.get("user")
+              if not isinstance(user, dict):
+                  raise Refuse("a comment carries no author metadata")
+              value = user.get("id")
+              if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                  raise Refuse("a comment author has no numeric account id")
+              return value
+
+
+          def unedited(comment):
+              if stamp(comment.get("updated_at")) != stamp(comment.get("created_at")):
+                  return False
+              # C4-F05: GitHub's commit-comment response carries neither
+              # user_content_edits nor last_edited_at, so requiring them refused
+              # every legitimate comment. When a response does carry them they are
+              # evidence of an edit; otherwise the second source establishes it.
+              edits = comment.get("user_content_edits")
+              if edits is not None:
+                  if not isinstance(edits, list):
+                      raise Refuse("a comment's edit history is malformed")
+                  if edits:
+                      return False
+              if comment.get("last_edited_at") is not None:
+                  return False
+              second = graphql_edit_evidence(f"CommitComment{comment.get('id')}")

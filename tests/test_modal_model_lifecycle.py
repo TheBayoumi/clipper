@@ -1,12 +1,22 @@
 from __future__ import annotations
 
 import ast
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import pytest
+
 from clipper.providers.base import ModelIdentity
 from clipper.providers.modal import ModalEditorialProvider, ModalVisionProvider
+
+_AUTHENTICATED_IDENTITY = {
+    "app": "clipper-open-editor",
+    "deployed_git_sha": "a" * 40,
+    "deployment_run_id": "1234",
+    "deployment_attempt": "1",
+}
 
 
 def _identity(model_id: str) -> ModelIdentity:
@@ -28,6 +38,7 @@ def test_modal_vision_provider_reuses_class_handle_and_surfaces_runtime(
             return_value={
                 "value": {"ready": True},
                 "model": {"model_id": "vision", "revision": "requested", "quantization": "none"},
+                "deployment_identity": _AUTHENTICATED_IDENTITY,
                 "runtime": {
                     "worker_lifecycle_id": "worker-a",
                     "model_load_count": 1,
@@ -38,6 +49,7 @@ def test_modal_vision_provider_reuses_class_handle_and_surfaces_runtime(
     response = {
         "value": {"observations": []},
         "model": {"model_id": "vision", "revision": "requested", "quantization": "none"},
+        "deployment_identity": _AUTHENTICATED_IDENTITY,
         "usage": {
             "duration_seconds": 1.0,
             "peak_vram_mb_by_device": {"0": 10.0, "1": 11.0},
@@ -80,7 +92,9 @@ def test_modal_vision_provider_reuses_class_handle_and_surfaces_runtime(
 
     assert runtime["worker_lifecycle_id"] == "worker-a"
     assert modal.Cls.from_name.call_count == 1
-    class_handle.assert_called_once_with()
+    class_handle.assert_called_once_with(
+        deployment_identity=json.dumps(_AUTHENTICATED_IDENTITY, sort_keys=True, separators=(",", ":"))
+    )
     assert inspect.spawn.call_count == 2
     first_call.get.assert_called_once_with(timeout=360.0)
     second_call.get.assert_called_once_with(timeout=360.0)
@@ -97,6 +111,7 @@ def test_modal_editorial_provider_can_use_persistent_class_method() -> None:
             return_value={
                 "value": {"ok": True},
                 "model": _identity("editor").to_dict(),
+                "deployment_identity": _AUTHENTICATED_IDENTITY,
                 "usage": {},
                 "runtime": {
                     "worker_lifecycle_id": "editor-a",
@@ -173,3 +188,52 @@ def test_modal_worker_vision_task_and_model_contracts_are_distinct() -> None:
     prompt_source = source[prompt_start:prompt_end]
     assert "_vision_task_contract(task)" in prompt_source
     assert "_vision_contract(task)" not in prompt_source
+
+
+def test_a_provider_without_an_authenticated_identity_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FP-07: a provider that cannot state its deployment does not construct one."""
+    monkeypatch.delenv("CLIPPER_MODEL_DEPLOYMENT_IDENTITY", raising=False)
+    class_handle = Mock()
+    modal = SimpleNamespace(Cls=SimpleNamespace(from_name=Mock(return_value=class_handle)))
+    provider = ModalEditorialProvider(
+        app_name="app",
+        class_name="EditorialModel",
+        method_name="complete",
+        identity=_identity("editor"),
+    )
+    with (
+        patch("clipper.providers.modal.importlib.import_module", return_value=modal),
+        pytest.raises(RuntimeError, match="no authenticated model deployment identity"),
+    ):
+        provider.complete_json(task="task", payload={})
+    assert class_handle.call_count == 0
+
+
+def test_a_caller_supplied_identity_parameter_cannot_replace_the_authenticated_one() -> None:
+    """FP-07: class parameters are assigned, so an override cannot survive."""
+    complete = SimpleNamespace(
+        remote=Mock(
+            return_value={
+                "value": {"ok": True},
+                "model": _identity("editor").to_dict(),
+                "deployment_identity": _AUTHENTICATED_IDENTITY,
+                "usage": {},
+                "runtime": {"worker_lifecycle_id": "editor-a", "model_load_count": 1},
+            }
+        )
+    )
+    class_handle = Mock(return_value=SimpleNamespace(complete=complete))
+    modal = SimpleNamespace(Cls=SimpleNamespace(from_name=Mock(return_value=class_handle)))
+    provider = ModalEditorialProvider(
+        app_name="app",
+        class_name="EditorialModel",
+        method_name="complete",
+        identity=_identity("editor"),
+        class_parameters={"deployment_identity": json.dumps({"app": "someone-else"})},
+    )
+    with patch("clipper.providers.modal.importlib.import_module", return_value=modal):
+        provider.complete_json(task="task", payload={})
+    supplied = class_handle.call_args.kwargs["deployment_identity"]
+    assert json.loads(supplied) == _AUTHENTICATED_IDENTITY

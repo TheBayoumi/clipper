@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
@@ -9,7 +10,12 @@ import pytest
 
 from clipper import visual_ai
 from clipper.providers.base import InferenceUsage, ModelIdentity, ProviderResult
+from clipper.providers.local import ProviderUnavailable
 from clipper.providers.modal import ModalRemoteError, ModalVisionProvider
+
+
+class _TerminalCancellation(RuntimeError):
+    """Stands in for an SDK terminal error: its type is what confirms termination."""
 
 
 def _identity() -> ModelIdentity:
@@ -39,12 +45,16 @@ def test_modal_vision_deadline_cancels_remote_call_and_surfaces_repartition(
         function_name="vision",
     )
     call = Mock()
-    call.get.side_effect = [TimeoutError(), RuntimeError("cancelled")]
+    # FP-33: only the SDK's own terminal error types confirm a cancellation, so the
+    # confirmation raises one rather than a bare RuntimeError.
+    call.get.side_effect = [TimeoutError(), _TerminalCancellation("cancelled")]
     function = Mock()
     function.spawn.return_value = call
+    fake_modal = SimpleNamespace(exception=SimpleNamespace(InputCancellation=_TerminalCancellation))
 
     with (
         patch.object(provider, "_function", return_value=function),
+        patch.object(provider, "_modal", return_value=fake_modal),
         pytest.raises(ModalRemoteError) as raised,
     ):
         provider.inspect(task="source_policy_visual_scout", frames=[frame], context={})
@@ -331,3 +341,92 @@ def test_modal_vision_deadline_fails_closed_on_confirmation_transport_error(
     assert not visual_ai._is_vision_capacity_error(raised.value)
     assert call.get.call_count == 2
     call.cancel.assert_called_once_with()
+
+def _vision_provider() -> ModalVisionProvider:
+    return ModalVisionProvider(app_name="app", identity=_identity(), function_name="vision")
+
+
+def test_modal_vision_local_error_at_confirmation_leaves_termination_unconfirmed(
+    tmp_path: Path,
+) -> None:
+    """FP-33 companion: a local exception proves nothing about the remote call.
+
+    The AttributeError is raised here, not by the SDK, so the cancellation has not
+    been confirmed and the caller must not be offered a repairable deadline error.
+    """
+    frame = tmp_path / "frame.jpg"
+    frame.write_bytes(b"frame")
+    provider = _vision_provider()
+    call = Mock()
+    call.get.side_effect = [TimeoutError(), AttributeError("no such attribute")]
+    function = Mock()
+    function.spawn.return_value = call
+    fake_modal = SimpleNamespace(exception=SimpleNamespace(InputCancellation=_TerminalCancellation))
+
+    with (
+        patch.object(provider, "_function", return_value=function),
+        patch.object(provider, "_modal", return_value=fake_modal),
+        pytest.raises(ModalRemoteError) as raised,
+    ):
+        provider.inspect(task="source_policy_visual_scout", frames=[frame], context={})
+
+    assert raised.value.error_type == "VisionCancellationUnconfirmedError"
+    assert raised.value.details["reason"] == "vision_cancellation_unconfirmed"
+    assert raised.value.details["confirmation_error_type"] == "AttributeError"
+    assert "recovery_action" not in raised.value.details
+    assert not visual_ai._is_vision_capacity_error(raised.value)
+    assert call.get.call_count == 2
+    call.cancel.assert_called_once_with()
+    # no replacement inference: the call was spawned once and never again
+    assert function.spawn.call_count == 1
+
+
+def test_modal_vision_without_an_sdk_exception_namespace_stays_unconfirmed(
+    tmp_path: Path,
+) -> None:
+    """FP-33 companion: a terminal type proves nothing when there is no SDK to read it from."""
+    frame = tmp_path / "frame.jpg"
+    frame.write_bytes(b"frame")
+    provider = _vision_provider()
+    call = Mock()
+    call.get.side_effect = [TimeoutError(), _TerminalCancellation("cancelled")]
+    function = Mock()
+    function.spawn.return_value = call
+
+    with (
+        patch.object(provider, "_function", return_value=function),
+        patch.object(provider, "_modal", return_value=SimpleNamespace()),
+        pytest.raises(ModalRemoteError) as raised,
+    ):
+        provider.inspect(task="source_policy_visual_scout", frames=[frame], context={})
+
+    assert raised.value.error_type == "VisionCancellationUnconfirmedError"
+    assert raised.value.details["reason"] == "vision_cancellation_unconfirmed"
+    assert raised.value.details["confirmation_error_type"] == "_TerminalCancellation"
+    assert "recovery_action" not in raised.value.details
+    assert not visual_ai._is_vision_capacity_error(raised.value)
+    assert function.spawn.call_count == 1
+
+
+def test_modal_vision_without_the_sdk_module_stays_unconfirmed(tmp_path: Path) -> None:
+    """FP-33 companion: an unimportable SDK is not evidence that the call terminated."""
+    frame = tmp_path / "frame.jpg"
+    frame.write_bytes(b"frame")
+    provider = _vision_provider()
+    call = Mock()
+    call.get.side_effect = [TimeoutError(), _TerminalCancellation("cancelled")]
+    function = Mock()
+    function.spawn.return_value = call
+
+    with (
+        patch.object(provider, "_function", return_value=function),
+        patch.object(provider, "_modal", side_effect=ProviderUnavailable("install clipper[modal]")),
+        pytest.raises(ModalRemoteError) as raised,
+    ):
+        provider.inspect(task="source_policy_visual_scout", frames=[frame], context={})
+
+    assert raised.value.error_type == "VisionCancellationUnconfirmedError"
+    assert raised.value.details["reason"] == "vision_cancellation_unconfirmed"
+    assert "recovery_action" not in raised.value.details
+    assert not visual_ai._is_vision_capacity_error(raised.value)
+    assert function.spawn.call_count == 1

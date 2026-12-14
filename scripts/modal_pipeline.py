@@ -19,6 +19,8 @@ import modal
 APP_NAME = os.getenv("CLIPPER_MODAL_PIPELINE_APP", "clipper-production-pipeline")
 MODEL_APP = os.getenv("CLIPPER_MODAL_APP", "clipper-open-editor")
 DEPLOYED_GIT_SHA = os.getenv("CLIPPER_DEPLOYED_GIT_SHA", "").strip().lower()
+DEPLOYMENT_RUN_ID = os.getenv("CLIPPER_DEPLOYMENT_RUN_ID", "").strip()
+DEPLOYMENT_ATTEMPT = os.getenv("CLIPPER_DEPLOYMENT_ATTEMPT", "").strip()
 MEDIA_ROOT = "/media"
 ARTIFACT_ROOT = "/artifacts"
 
@@ -308,6 +310,12 @@ def _existing_source(
 )
 def persist_source_index(evidence: dict[str, Any]) -> dict[str, Any]:
     """Serialize source-index and provenance sidecar writes across concurrent acquisitions."""
+    # FP-53: the handle resolves by name, so the callee checks the deployment
+    # rather than assuming the caller and this process are the same one. The
+    # identity is stripped before the index is written, which keeps the on-disk
+    # schema unchanged.
+    require_carried_identity(evidence)
+    evidence = {key: value for key, value in evidence.items() if key != "deployment_identity"}
     media_cache.reload()
     video_id = str(evidence.get("video_id") or "")
     channel_id = str(evidence.get("channel_id") or "")
@@ -349,6 +357,7 @@ def persist_source_index(evidence: dict[str, Any]) -> dict[str, Any]:
 def acquire_source(payload: dict[str, Any]) -> dict[str, Any]:
     """Acquire one exact authorized target into the content-addressed media volume."""
     _assert_expected_git_sha(payload)
+    require_carried_identity(payload)
     video_url = str(payload.get("video_url") or "").strip()
     video_id = str(payload.get("video_id") or "").strip()
     channel_id = str(payload.get("channel_id") or "").strip()
@@ -543,10 +552,15 @@ def acquire_source(payload: dict[str, Any]) -> dict[str, Any]:
 
         shutil.rmtree(staging, ignore_errors=True)
         media_cache.commit()
-        persisted = persist_source_index.remote(evidence)
+        persisted = persist_source_index.remote(
+            {**evidence, "deployment_identity": _deployment_identity_record()}
+        )
         if not isinstance(persisted, dict):
             raise RuntimeError("source index writer returned invalid evidence")
-        return {str(key): value for key, value in persisted.items()}
+        return {
+            **{str(key): value for key, value in persisted.items()},
+            "deployment_identity": _deployment_identity_record(),
+        }
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 
@@ -681,7 +695,14 @@ def _editorial_acceptance_probe(
     finally:
         brief_path.unlink(missing_ok=True)
 
-    worker = modal.Cls.from_name(MODEL_APP, "EditorialModel")()
+    # FP-07: the probe constructs the model container too, so it must name the
+    # deployment this run authenticated; the container refuses before loading.
+    probe_identity = os.getenv("CLIPPER_MODEL_DEPLOYMENT_IDENTITY", "").strip()
+    if not probe_identity:
+        raise RuntimeError("the editorial acceptance probe has no authenticated model deployment")
+    worker = modal.Cls.from_name(MODEL_APP, "EditorialModel")(
+        deployment_identity=json.loads(probe_identity)
+    )
     expected_sha = os.getenv("CLIPPER_ACCEPTANCE_SHA", "")
     execution_id = os.getenv("CLIPPER_EXECUTION_ID", "")
     deadline_probe_min_new_tokens = 65_536
@@ -1089,6 +1110,10 @@ def dag_execution_lease(payload: dict[str, Any]) -> dict[str, Any]:
     from clipper.stage_contracts import content_fingerprint
 
     _assert_expected_git_sha(payload)
+    # FP-07: the DAG authority is a descendant too, and a lease granted by a
+    # different deployment of this app is not authority for this run.
+    require_carried_identity(payload)
+    _identity_answer = {"deployment_identity": _deployment_identity_record()}
     action = str(payload.get("action") or "")
     stage_name = str(payload.get("stage_name") or "")
     cache_key = str(payload.get("cache_key") or "")
@@ -1105,7 +1130,7 @@ def dag_execution_lease(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("DAG lease ttl must be finite and within the production timeout")
     # Never use reload to query durability: Modal reload may persist dirty files.
     if action == "read":
-        return {"terminal": _dag_committed_terminal(stage_name, cache_key, dag_root)}
+        return {**_identity_answer, "terminal": _dag_committed_terminal(stage_name, cache_key, dag_root)}
 
     artifact_volume.reload()
     key = hashlib.sha256(f"{stage_name}\0{cache_key}".encode()).hexdigest()
@@ -1131,19 +1156,19 @@ def dag_execution_lease(payload: dict[str, Any]) -> dict[str, Any]:
 
     if action == "release":
         if current_owner != owner_id:
-            return {"released": False, "owner_id": current_owner}
+            return {**_identity_answer, "released": False, "owner_id": current_owner}
         state["owner_id"] = ""
         state["expires_at"] = 0.0
         _atomic_write_json(lease_path, state)
         artifact_volume.commit()
-        return {"released": True, "owner_id": owner_id}
+        return {**_identity_answer, "released": True, "owner_id": owner_id}
 
     if action == "claim":
         terminal = _dag_committed_terminal(stage_name, cache_key, dag_root)
         if terminal is not None and terminal["record"].get("status") == "PASS":
-            return {"acquired": False, "attempt_count": counter}
+            return {**_identity_answer, "acquired": False, "attempt_count": counter}
         if active and current_owner != owner_id:
-            return {"acquired": False, "attempt_count": counter}
+            return {**_identity_answer, "acquired": False, "attempt_count": counter}
         if current_owner != owner_id or not active:
             previous = terminal["record"].get("attempt_count", 0) if terminal else 0
             prior = previous if isinstance(previous, int) and not isinstance(previous, bool) else 0
@@ -1159,28 +1184,28 @@ def dag_execution_lease(payload: dict[str, Any]) -> dict[str, Any]:
         }
         _atomic_write_json(lease_path, state)
         artifact_volume.commit()
-        return {"acquired": True, **state}
+        return {**_identity_answer, "acquired": True, **state}
 
     if action == "renew":
         if not active or current_owner != owner_id:
-            return {"renewed": False, "owner_id": current_owner}
+            return {**_identity_answer, "renewed": False, "owner_id": current_owner}
         state["expires_at"] = now + ttl_seconds
         state["updated_at"] = now
         _atomic_write_json(lease_path, state)
         artifact_volume.commit()
-        return {"renewed": True, **state}
+        return {**_identity_answer, "renewed": True, **state}
 
     # The serialized owner authority is the ONLY new writer of terminal records.
     # A worker has no canonical PASS file to flush via background/shutdown commits.
     if not active or current_owner != owner_id:
-        return {"published": False, "owner_id": current_owner}
+        return {**_identity_answer, "published": False, "owner_id": current_owner}
     record = payload.get("record")
     if not isinstance(record, dict) or record.get("status") not in {"PASS", "FAILED"}:
         raise ValueError("DAG terminal publication record is invalid")
     if not _dag_canonical_identity_matches(record, stage_name, cache_key):
         raise ValueError("DAG terminal publication identity mismatch")
     if record.get("attempt_count") != counter:
-        return {"published": False, "owner_id": current_owner}
+        return {**_identity_answer, "published": False, "owner_id": current_owner}
     output: object = payload.get("output")
     if record["status"] == "PASS":
         if not DagStore._complete_pass_record(record) or (
@@ -1196,23 +1221,41 @@ def dag_execution_lease(payload: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("DAG terminal failure report is invalid")
     prior = _dag_committed_terminal(stage_name, cache_key, dag_root)
     if prior is not None and prior["record"].get("status") == "PASS":
-        return {"published": False, "owner_id": current_owner}
+        return {**_identity_answer, "published": False, "owner_id": current_owner}
     _atomic_write_json(
         Path(ARTIFACT_ROOT) / _dag_terminal_path(stage_name, cache_key),
         {"schema": _TERMINAL_SCHEMA, "record": record, "output": output},
     )
     artifact_volume.commit()
-    return {"published": True, "owner_id": owner_id}
+    return {**_identity_answer, "published": True, "owner_id": owner_id}
 
 
 PIPELINE_IDENTITY_IMAGE = modal.Image.debian_slim(python_version="3.12").env(
-    {"CLIPPER_DEPLOYED_GIT_SHA": DEPLOYED_GIT_SHA}
+    {
+        "CLIPPER_DEPLOYED_GIT_SHA": DEPLOYED_GIT_SHA,
+        "CLIPPER_DEPLOYMENT_RUN_ID": DEPLOYMENT_RUN_ID,
+        "CLIPPER_DEPLOYMENT_ATTEMPT": DEPLOYMENT_ATTEMPT,
+    }
 )
+
+
+def _deployment_identity_record() -> dict[str, Any]:
+    """This container's own identity, read locally rather than through a remote call.
+
+    FP-53: a check that asked another container what deployment this is could be
+    answered by the deployment it is trying to detect.
+    """
+    return {**_identity_answer, 
+        "app": APP_NAME,
+        "deployed_git_sha": DEPLOYED_GIT_SHA,
+        "deployment_run_id": DEPLOYMENT_RUN_ID,
+        "deployment_attempt": DEPLOYMENT_ATTEMPT,
+    }
 
 
 @app.function(image=PIPELINE_IDENTITY_IMAGE, timeout=60, scaledown_window=2)
 def deployment_identity() -> dict[str, Any]:
-    return {"app": APP_NAME, "deployed_git_sha": DEPLOYED_GIT_SHA}
+    return _deployment_identity_record()
 
 
 @app.function(
@@ -1222,6 +1265,51 @@ def deployment_identity() -> dict[str, Any]:
     memory=8192,
     scaledown_window=2,
 )
+def require_carried_identity(payload: dict[str, Any]) -> None:
+    """FP-03: the identity the caller verified, checked by the callee itself.
+
+    The identity travels with the request, so a redeployment between the caller's
+    check and this call cannot satisfy it: this process compares what it was told
+    to expect with what it actually is.
+    """
+    carried = payload.get("deployment_identity")
+    if not isinstance(carried, dict):
+        raise RuntimeError("the request carries no deployment identity")
+    live = _deployment_identity_record()
+    for field in ("app", "deployed_git_sha", "deployment_run_id", "deployment_attempt"):
+        expected = carried.get(field)
+        actual = live.get(field)
+        if not isinstance(expected, str) or not expected.strip():
+            raise RuntimeError(
+                f"the request carries no {field} for the deployment it was verified against"
+            )
+        if not isinstance(actual, str) or not actual.strip():
+            raise RuntimeError(f"this deployment does not know its own {field}")
+    if carried.get("deployed_git_sha") != live["deployed_git_sha"]:
+        raise RuntimeError(
+            "this deployment is not the one the request was verified against: "
+            f"carried={carried.get('deployed_git_sha')!r} live={live['deployed_git_sha']!r}"
+        )
+    if carried.get("app") != live["app"]:
+        raise RuntimeError("the request was verified against a different application")
+    if carried.get("deployment_run_id") != live["deployment_run_id"]:
+        # The same commit deployed again is a different deployment, and this
+        # request was verified against the first one.
+        raise RuntimeError(
+            "this deployment was produced by a different run than the one verified: "
+            f"carried={carried.get('deployment_run_id')!r} "
+            f"live={live['deployment_run_id']!r}"
+        )
+    if carried.get("deployment_attempt") != live["deployment_attempt"]:
+        # A rerun keeps the run id and increments the attempt, so the two are
+        # different deployments of the same run.
+        raise RuntimeError(
+            "this deployment is a different attempt of the run that was verified: "
+            f"carried={carried.get('deployment_attempt')!r} "
+            f"live={live['deployment_attempt']!r}"
+        )
+
+
 def run_full_cycle(payload: dict[str, Any]) -> dict[str, Any]:
     """Run one autonomous production DAG over all explicitly targeted source masters."""
     from clipper.brief import load_brief
@@ -1230,6 +1318,15 @@ def run_full_cycle(payload: dict[str, Any]) -> dict[str, Any]:
     from clipper.providers.factory import editorial_provider, speech_providers, vision_provider
     from clipper.resume import validate_resume_artifact
 
+    require_carried_identity(payload)
+    # FP-07: the model application's authenticated identity is propagated to every
+    # provider this run constructs, so a descendant call cannot reach a different
+    # deployment of the model than the one this run verified.
+    identities = payload.get("deployment_identities")
+    model_identity = identities.get("model") if isinstance(identities, dict) else None
+    if not isinstance(model_identity, dict):
+        raise RuntimeError("the request carries no model deployment identity")
+    os.environ["CLIPPER_MODEL_DEPLOYMENT_IDENTITY"] = json.dumps(model_identity, sort_keys=True)
     raw_sources = payload.get("sources")
     if (
         not isinstance(raw_sources, list)
@@ -1364,6 +1461,7 @@ def run_full_cycle(payload: dict[str, Any]) -> dict[str, Any]:
                 "owner_id": owner_id,
                 "ttl_seconds": ttl_seconds,
                 "expected_git_sha": requested_git_sha,
+                "deployment_identity": _deployment_identity_record(),
             }
             if record is not None:
                 request["record"] = record
@@ -1371,6 +1469,13 @@ def run_full_cycle(payload: dict[str, Any]) -> dict[str, Any]:
             response = lease_function.remote(request)
             if not isinstance(response, dict):
                 raise RuntimeError("distributed DAG authority returned invalid evidence")
+            # FP-07/T8: the authority answers with the deployment that served it, and
+            # a lease granted by another deployment is not authority for this run.
+            from clipper.deployment_identity import require_matching_identity
+
+            require_matching_identity(
+                response, _deployment_identity_record(), consumer="DAG authority"
+            )
             return response
 
         def claim(identity: Any, owner_id: str, ttl: float) -> StageClaim:
@@ -1549,6 +1654,8 @@ def run_full_cycle(payload: dict[str, Any]) -> dict[str, Any]:
         "execution_mode": execution_mode,
         "execution_id": execution_id.lower(),
         "deployed_git_sha": DEPLOYED_GIT_SHA,
+        "deployment_identity": _deployment_identity_record(),
+        "deployment_identity": _deployment_identity_record(),
         "run_volume": "clipper-production-artifacts",
         "run_path": run_relative,
         "sources": source_items,

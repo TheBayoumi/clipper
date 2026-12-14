@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import Mock, patch
@@ -57,6 +59,7 @@ def test_modal_editorial_recovers_when_remote_reports_more_output_capacity(
         {
             "value": {"cores": []},
             "model": provider.identity.to_dict(),
+            "deployment_identity": json.loads(os.environ["CLIPPER_MODEL_DEPLOYMENT_IDENTITY"]),
             "usage": {},
         },
     ]

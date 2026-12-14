@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -15,6 +16,7 @@ import yaml
 from modal_execution_spy import ModalExecutionSpy
 
 from clipper.modal_execution import (
+    UsageCeilingExceeded,
     ProductionCallNotTerminated,
     _acquire_remote_source,
     _spawn_recoverable_modal_call,
@@ -74,6 +76,29 @@ def _append_github_env(name: str, value: object) -> None:
         handle.write(f"{name}={value}" + chr(10))
 
 
+def _carried_deployment_identity() -> dict[str, Any]:
+    """FP-03: the pipeline application identity recorded when it was verified."""
+    record = _authenticated_deployment_identities()
+    pipeline = record.get("pipeline")
+    if not isinstance(pipeline, dict):
+        raise RuntimeError("the deployment identity record names no pipeline application")
+    return pipeline
+
+
+def _authenticated_deployment_identities() -> dict[str, Any]:
+    """FP-07: both identities the deployment was verified as, to be carried on."""
+    path = Path(os.environ["CLIPPER_DEPLOYMENT_IDENTITY_FILE"])
+    if not path.is_file():
+        raise RuntimeError("the deployment identity record is absent")
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(record, dict):
+        raise RuntimeError("the deployment identity record is not an object")
+    for name in ("pipeline", "model"):
+        if not isinstance(record.get(name), dict):
+            raise RuntimeError(f"the deployment identity record names no {name} application")
+    return record
+
+
 def _cached_source_evidence() -> dict[str, Any] | None:
     path = Path("open-evidence/source-master.json")
     if not path.is_file():
@@ -124,6 +149,7 @@ def _source_payload(
                 budget=budget,
                 attempt_evidence=attempts,
                 execution_id=execution_id,
+                deployment_identity=_carried_deployment_identity(),
             )
             _write_json(Path("open-evidence/source-master.json"), evidence)
         finally:
@@ -259,23 +285,22 @@ def _finite_positive_env(name: str, *, default: str | None = None) -> float:
 
 
 def _cancellation_confirmation_is_terminal(modal_module: Any, exc: BaseException) -> bool:
-    error_name = type(exc).__name__
+    """Whether this exception proves the remote call reached a terminal state.
+
+    FP-33: only the SDK's own terminal error types prove it. Anything else, a local
+    AttributeError included, proves nothing about the remote call, so the default is
+    unconfirmed and the caller escalates to a hard cancel rather than reporting a
+    clean stop.
+    """
     exception_namespace = getattr(modal_module, "exception", None)
     if exception_namespace is None:
-        return error_name not in _CANCEL_CONFIRM_UNCONFIRMED_MODAL_ERRORS
-
+        return False
     terminal_types = tuple(
         error_type
         for name in _CANCEL_CONFIRM_TERMINAL_MODAL_ERRORS
         if isinstance((error_type := getattr(exception_namespace, name, None)), type)
     )
-    if terminal_types and isinstance(exc, terminal_types):
-        return True
-
-    modal_error_type = getattr(exception_namespace, "Error", None)
-    if isinstance(modal_error_type, type) and isinstance(exc, modal_error_type):
-        return False
-    return error_name not in _CANCEL_CONFIRM_UNCONFIRMED_MODAL_ERRORS
+    return bool(terminal_types) and isinstance(exc, terminal_types)
 
 
 def run(*, render: bool) -> dict[str, Any]:
@@ -286,8 +311,15 @@ def run(*, render: bool) -> dict[str, Any]:
     execution_id = uuid.uuid4().hex
     os.environ["CLIPPER_EXECUTION_ID"] = execution_id
 
-    budget = _UsageLedger()
+    # FP-42: the watchdog's own polling loop enforces the same ceilings as the
+    # pipeline, from the same committed request, so both loops stop for one reason.
+    from clipper.modal_execution import _load_ceilings
+
+    budget = _UsageLedger(
+        _load_ceilings(Path("acceptance/production-run-request.json"))
+    )
     poll_seconds = _finite_positive_env("CLIPPER_MODAL_SPY_POLL_SECONDS", default="5")
+    max_poll_seconds = _finite_positive_env("CLIPPER_MODAL_SPY_MAX_POLL_SECONDS", default="21600")
     barrier_timeout_seconds = _finite_positive_env(
         "CLIPPER_MODAL_SPY_BARRIER_TIMEOUT_SECONDS",
         default="30",
@@ -324,6 +356,7 @@ def run(*, render: bool) -> dict[str, Any]:
     call_started = 0.0
     remote_completed = False
     root_budget_charged = False
+    charged_seconds = 0.0
     cancelled = threading.Event()
     cancellation_failure_reason: str | None = None
     root_cancel_terminal_confirmed = False
@@ -514,6 +547,10 @@ def run(*, render: bool) -> dict[str, Any]:
             "resume_provenance": resume_provenance,
             "git_sha": os.environ["CLIPPER_ACCEPTANCE_SHA"],
             "execution_id": execution_id,
+            # FP-03: the identity the deployment was verified as travels with the
+            # request, and the function it reaches checks it against itself.
+            "deployment_identity": _carried_deployment_identity(),
+            "deployment_identities": _authenticated_deployment_identities(),
         }
 
         function = modal.Function.from_name(
@@ -577,9 +614,32 @@ def run(*, render: bool) -> dict[str, Any]:
                     gpu_count=2.0,
                     estimated_usd_per_second=0.000444,
                 )
+                charged_seconds = elapsed
                 root_budget_charged = True
                 break
             except TimeoutError:
+                # FP-42: charge the interval that just elapsed, let that charge enforce
+                # the ceiling, and stop at the polling deadline. A ceiling refusal is a
+                # local decision about a call that is still running, so it goes through
+                # the same cancellation barrier as any other stop.
+                elapsed = max(0.0, time.monotonic() - call_started)
+                delta = max(0.0, elapsed - charged_seconds)
+                if delta > 0:
+                    try:
+                        budget.charge(delta, gpu_count=2.0, estimated_usd_per_second=0.000444)
+                    except UsageCeilingExceeded as exc:
+                        cancel_call(f"the committed request's ceiling was passed: {exc}")
+                        raise
+                    charged_seconds = elapsed
+                if elapsed > max_poll_seconds:
+                    cancel_call("the root call did not return within the polling deadline")
+                    raise ProductionCallNotTerminated(
+                        call_id,
+                        [
+                            "the root call did not return within "
+                            f"{max_poll_seconds:.0f}s of polling; its terminal state is unproven"
+                        ],
+                    ) from None
                 continue
 
         if not spy.wait_for_producer_barrier(timeout_seconds=barrier_timeout_seconds):
@@ -631,11 +691,12 @@ def run(*, render: bool) -> dict[str, Any]:
                     break
         finally:
             if call_started > 0 and not root_budget_charged:
-                budget.charge(
-                    max(0.0, time.monotonic() - call_started),
-                    gpu_count=2.0,
-                    estimated_usd_per_second=0.000444,
-                )
+                with contextlib.suppress(UsageCeilingExceeded):
+                    budget.charge(
+                        max(0.0, time.monotonic() - call_started),
+                        gpu_count=2.0,
+                        estimated_usd_per_second=0.000444,
+                    )
                 root_budget_charged = True
         if cleanup_failure_reason:
             if run_failure_reason:

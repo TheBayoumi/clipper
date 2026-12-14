@@ -161,7 +161,8 @@ def test_source_cache_and_staging_are_identity_bound_and_concurrency_safe() -> N
     assert "_youtube_video_id(canonical_url) != video_id" in existing
     assert 'Path(MEDIA_ROOT) / "staging" / video_id / uuid.uuid4().hex' in acquire
     assert "shutil.rmtree(staging, ignore_errors=True)" in acquire
-    assert "persist_source_index.remote(evidence)" in acquire
+    assert '"deployment_identity": _deployment_identity_record()' in acquire
+    assert "persist_source_index.remote(" in acquire
     assert "max_containers=1" in source.split("def persist_source_index(", 1)[0][-300:]
     assert "_atomic_write_json(index_path, evidence)" in writer
     assert '_atomic_write_json(target.with_suffix(".source.json"), evidence)' in writer

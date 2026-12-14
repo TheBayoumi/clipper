@@ -19,8 +19,12 @@ permissions:
   actions: read
 
 concurrency:
-  group: clipper-modal-workers-${{ github.ref }}
-  cancel-in-progress: true
+  # FP-03: the app names are the shared resource, not the ref. Two deployments
+  # from different refs into the same apps must not interleave, and a deployment
+  # must never be cancelled halfway, which would leave one app on one SHA and the
+  # other on another.
+  group: clipper-modal-workers-${{ github.workflow }}
+  cancel-in-progress: false
 
 env:
   MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
@@ -28,6 +32,11 @@ env:
   CLIPPER_MODAL_APP: clipper-open-editor
   CLIPPER_MODAL_PIPELINE_APP: clipper-production-pipeline
   CLIPPER_DEPLOYED_GIT_SHA: ${{ inputs.deployment_sha || github.event.pull_request.head.sha || github.sha }}
+  # FP-57: the identity carries the deployment run that produced it, so a
+  # same-name app deployed by a different run is distinguishable from this one.
+  CLIPPER_DEPLOYMENT_RUN_ID: ${{ github.run_id }}
+  # A rerun keeps the run id; the attempt is what distinguishes it.
+  CLIPPER_DEPLOYMENT_ATTEMPT: ${{ github.run_attempt }}
   CLIPPER_EDITORIAL_EXECUTION_TIMEOUT_SECONDS: 900
   CLIPPER_EDITORIAL_STARTUP_TIMEOUT_SECONDS: 1800
   CLIPPER_EDITORIAL_RUNTIME_SAFE_INPUT_TOKENS: 32768
@@ -384,9 +393,17 @@ jobs:
 
           import modal
 
+          # FP-07: the model container checks the deployment before it loads
+          # weights, so the smoke states which deployment it is verifying.
+          identity = {
+              "app": os.environ["CLIPPER_MODAL_APP"],
+              "deployed_git_sha": os.environ["CLIPPER_DEPLOYED_GIT_SHA"].strip().lower(),
+              "deployment_run_id": os.environ["CLIPPER_DEPLOYMENT_RUN_ID"].strip(),
+              "deployment_attempt": os.environ["CLIPPER_DEPLOYMENT_ATTEMPT"].strip(),
+          }
           worker = modal.Cls.from_name(
               os.environ["CLIPPER_MODAL_APP"], "EditorialModel"
-          )()
+          )(deployment_identity=json.dumps(identity, sort_keys=True))
           result = worker.ready.remote()
           if not isinstance(result, dict):
               raise RuntimeError(

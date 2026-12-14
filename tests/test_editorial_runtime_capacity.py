@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
@@ -142,6 +143,7 @@ def test_modal_provider_propagates_execution_and_expected_sha(
             return {
                 "value": {"segments": []},
                 "model": provider.identity.to_dict(),
+                "deployment_identity": json.loads(os.environ["CLIPPER_MODEL_DEPLOYMENT_IDENTITY"]),
                 "usage": {},
                 "runtime": {},
             }
@@ -178,6 +180,7 @@ def test_modal_editorial_emits_closed_pipeline_call_pair(
             return {
                 "value": {"segments": []},
                 "model": provider.identity.to_dict(),
+                "deployment_identity": json.loads(os.environ["CLIPPER_MODEL_DEPLOYMENT_IDENTITY"]),
                 "usage": {},
                 "runtime": {
                     "editorial_capacity": {

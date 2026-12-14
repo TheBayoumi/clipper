@@ -15,6 +15,7 @@ from clipper.modal_execution import (
     ProductionCallNotTerminated,
     ProductionCallSubmissionFailed,
     _acquire_remote_source,
+    _authenticated_deployment_identities,
     _cancel_confirmation_seconds,
     _cancel_remote_call,
     _cancellation_confirmation_is_terminal,
@@ -37,6 +38,31 @@ from clipper.modal_execution import (
     _spawn_recoverable_modal_call as _real_spawn_recoverable_modal_call,
 )
 from clipper.models import VideoCandidate
+
+
+AUTHENTICATED_IDENTITIES = {
+    "model": {
+        "app": "clipper-open-editor",
+        "deployed_git_sha": "a" * 40,
+        "deployment_run_id": "1234",
+        "deployment_attempt": "1",
+    },
+    "pipeline": {
+        "app": "clipper-production-pipeline",
+        "deployed_git_sha": "a" * 40,
+        "deployment_run_id": "1234",
+        "deployment_attempt": "1",
+    },
+}
+
+
+@pytest.fixture(autouse=True)
+def _stub_authenticated_identities(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FP-07: a run carries the identities it verified; the record reader has its own tests."""
+    monkeypatch.setattr(
+        "clipper.modal_execution._authenticated_deployment_identities",
+        lambda **_: AUTHENTICATED_IDENTITIES,
+    )
 
 
 class NotFoundError(RuntimeError):
@@ -639,6 +665,7 @@ def test_acquire_remote_source_uses_modal_egress_and_validates_quality() -> None
     call.get.return_value = {
         "video_id": "v1",
         "channel_id": "UC1",
+        "deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
         "quality_policy": "highest_available_no_transcode",
         "bytes": 123,
         "sha256": "abc",
@@ -718,6 +745,7 @@ def test_acquire_remote_source_skips_invalid_response_and_uses_default_budget() 
     success_call.get.return_value = {
         "video_id": "v1",
         "channel_id": "UC1",
+        "deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
         "quality_policy": "highest_available_no_transcode",
         "bytes": 123,
         "sha256": "a" * 64,
@@ -746,6 +774,7 @@ def test_acquire_remote_source_rejects_wrong_resolved_identity() -> None:
     call.get.return_value = {
         "video_id": "v1",
         "channel_id": "UC-other",
+        "deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
         "quality_policy": "highest_available_no_transcode",
     }
     function.with_options.return_value.spawn.return_value = call
@@ -775,7 +804,8 @@ def test_source_acquisition_cost_is_recorded_in_the_usage_ledger(
             return {
                 "video_id": "v1",
                 "channel_id": "UC1",
-                "quality_policy": "highest_available_no_transcode",
+                "deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
+        "quality_policy": "highest_available_no_transcode",
                 "bytes": 123,
                 "sha256": "a" * 64,
             }
@@ -854,6 +884,7 @@ def test_source_acquisition_evidences_configuration_and_semantic_failures() -> N
     identity_call.get.return_value = {
         "video_id": "v1",
         "channel_id": "wrong",
+        "deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
         "quality_policy": "highest_available_no_transcode",
     }
     quality_call = Mock()
@@ -866,6 +897,7 @@ def test_source_acquisition_evidences_configuration_and_semantic_failures() -> N
     success_call.get.return_value = {
         "video_id": "v1",
         "channel_id": "UC1",
+        "deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
         "quality_policy": "highest_available_no_transcode",
         "sha256": "a" * 64,
     }
@@ -925,6 +957,7 @@ def test_source_acquisition_records_failed_clouds_before_region_success() -> Non
     success_call.get.return_value = {
         "video_id": "v1",
         "channel_id": "UC1",
+        "deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
         "quality_policy": "highest_available_no_transcode",
         "bytes": 123,
         "sha256": "a" * 64,
@@ -1071,6 +1104,7 @@ def test_run_modal_pipeline_acquires_in_modal_runs_remote_and_materializes(tmp_p
     remote_result = {
         "execution_id": "e" * 32,
         "deployed_git_sha": "a" * 40,
+        "deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
         "run_path": "/campaign-run",
         "run_volume": "clipper-production-artifacts",
     }
@@ -1087,7 +1121,8 @@ def test_run_modal_pipeline_acquires_in_modal_runs_remote_and_materializes(tmp_p
         patch("clipper.modal_execution._function", side_effect=fake_function),
         patch(
             "clipper.modal_execution._acquire_remote_source",
-            return_value={"quality_policy": "highest_available_no_transcode", "sha256": "abc"},
+            return_value={"deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
+        "quality_policy": "highest_available_no_transcode", "sha256": "abc"},
         ) as acquire_remote,
         patch(
             "clipper.modal_execution._invoke_remote_tracked",
@@ -1114,6 +1149,7 @@ def test_run_modal_pipeline_acquires_in_modal_runs_remote_and_materializes(tmp_p
         expected_git_sha="a" * 40,
         budget=ANY,
         execution_id="e" * 32,
+        deployment_identity=AUTHENTICATED_IDENTITIES["pipeline"],
     )
     assert invoke.call_args.args[0] is runner
     payload = invoke.call_args.args[1]
@@ -1185,7 +1221,10 @@ def test_run_modal_pipeline_fails_closed_for_runtime_empty_targets_and_bad_runne
         ),
         patch(
             "clipper.modal_execution._acquire_remote_source",
-            return_value={"quality_policy": "highest_available_no_transcode"},
+            return_value={
+                "deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
+                "quality_policy": "highest_available_no_transcode",
+            },
         ),
         patch("clipper.modal_execution._invoke_remote_tracked", return_value="invalid"),
         pytest.raises(RuntimeError, match="invalid response"),
@@ -1201,6 +1240,7 @@ def test_run_modal_pipeline_fails_closed_for_runtime_empty_targets_and_bad_runne
     no_path_result = {
         "execution_id": "e" * 32,
         "deployed_git_sha": "a" * 40,
+        "deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
         "run_path": "",
     }
     with (
@@ -1214,7 +1254,10 @@ def test_run_modal_pipeline_fails_closed_for_runtime_empty_targets_and_bad_runne
         ),
         patch(
             "clipper.modal_execution._acquire_remote_source",
-            return_value={"quality_policy": "highest_available_no_transcode"},
+            return_value={
+                "deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
+                "quality_policy": "highest_available_no_transcode",
+            },
         ),
         patch("clipper.modal_execution._invoke_remote_tracked", return_value=no_path_result),
         pytest.raises(RuntimeError, match="no run path"),
@@ -1329,7 +1372,8 @@ def test_run_modal_pipeline_rejects_mismatched_execution_or_sha_before_download(
         patch("clipper.modal_execution._function", side_effect=fake_function),
         patch(
             "clipper.modal_execution._acquire_remote_source",
-            return_value={"quality_policy": "highest_available_no_transcode", "sha256": "abc"},
+            return_value={"deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
+        "quality_policy": "highest_available_no_transcode", "sha256": "abc"},
         ),
         patch(
             "clipper.modal_execution._invoke_remote_tracked",
@@ -1360,7 +1404,8 @@ def test_run_modal_pipeline_rejects_mismatched_execution_or_sha_before_download(
         patch("clipper.modal_execution._function", side_effect=fake_function),
         patch(
             "clipper.modal_execution._acquire_remote_source",
-            return_value={"quality_policy": "highest_available_no_transcode", "sha256": "abc"},
+            return_value={"deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
+        "quality_policy": "highest_available_no_transcode", "sha256": "abc"},
         ),
         patch(
             "clipper.modal_execution._invoke_remote_tracked",
@@ -1594,6 +1639,7 @@ def test_failed_runner_response_is_authenticated_and_materialized(
     failed_result = {
         "status": "FAIL",
         "execution_mode": "content-addressed-resume",
+        "deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
         "execution_id": "e" * 32,
         "deployed_git_sha": "a" * 40,
         "run_path": "/failed-run",
@@ -1611,7 +1657,8 @@ def test_failed_runner_response_is_authenticated_and_materialized(
         patch("clipper.modal_execution._function", side_effect=fake_function),
         patch(
             "clipper.modal_execution._acquire_remote_source",
-            return_value={"quality_policy": "highest_available_no_transcode", "sha256": "abc"},
+            return_value={"deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
+        "quality_policy": "highest_available_no_transcode", "sha256": "abc"},
         ),
         patch(
             "clipper.modal_execution._invoke_remote_tracked",
@@ -1694,6 +1741,7 @@ def test_run_modal_pipeline_forwards_reviewed_resume_provenance(tmp_path: Path) 
     remote_result = {
         "execution_id": "e" * 32,
         "deployed_git_sha": "a" * 40,
+        "deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
         "run_path": "/campaign-run",
         "run_volume": "clipper-production-artifacts",
     }
@@ -1711,7 +1759,8 @@ def test_run_modal_pipeline_forwards_reviewed_resume_provenance(tmp_path: Path) 
         patch(
             "clipper.modal_execution._acquire_remote_source",
             return_value={
-                "quality_policy": "highest_available_no_transcode",
+                "deployment_identity": AUTHENTICATED_IDENTITIES["pipeline"],
+        "quality_policy": "highest_available_no_transcode",
                 "sha256": "b" * 64,
             },
         ),
@@ -1929,3 +1978,255 @@ def test_reviewed_resume_provenance_rejects_identity_and_compatibility_drift(
 def test_cancellation_confirmation_unknown_error_is_not_terminal() -> None:
     assert _cancellation_confirmation_is_terminal(RuntimeError("unknown")) is False
 
+
+
+def test_the_identity_record_must_be_complete_before_it_is_carried() -> None:
+    """FP-07: a partial identity would compare equal to another partial one."""
+    complete = {
+        "app": "clipper-open-editor",
+        "deployed_git_sha": "a" * 40,
+        "deployment_run_id": "1234",
+    }
+
+    def function(app: str, name: str) -> Mock:
+        assert name == "deployment_identity"
+        handle = Mock()
+        handle.remote.return_value = complete if app == "model-app" else dict(complete, app="p")
+        return handle
+
+    with patch("clipper.modal_execution._function", side_effect=function):
+        identities = _authenticated_deployment_identities(
+            model_app="model-app", pipeline_app="pipeline-app"
+        )
+    assert identities["model"] == complete
+    assert identities["pipeline"]["app"] == "p"
+
+    for field in ("app", "deployed_git_sha", "deployment_run_id"):
+        partial = {k: v for k, v in complete.items() if k != field}
+
+        def function_partial(app: str, name: str, partial=partial) -> Mock:
+            handle = Mock()
+            handle.remote.return_value = dict(partial)
+            return handle
+
+        with (
+            patch("clipper.modal_execution._function", side_effect=function_partial),
+            pytest.raises(RuntimeError, match=f"carries no {field}"),
+        ):
+            _authenticated_deployment_identities(
+                model_app="model-app", pipeline_app="pipeline-app"
+            )
+
+
+def test_polling_retries_are_charged_and_capped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FP-42: the poll loop charges in-flight time and stops at a ceiling."""
+    from clipper import modal_execution
+
+    monkeypatch.setenv("CLIPPER_MODAL_SPY_MAX_POLL_SECONDS", "25")
+    monkeypatch.setenv("CLIPPER_MODAL_SPY_POLL_SECONDS", "5")
+    clock = {"now": 1000.0}
+
+    def monotonic() -> float:
+        clock["now"] += 10.0
+        return clock["now"]
+
+    call = Mock()
+    call.get.side_effect = TimeoutError
+    call.cancel = Mock()
+    budget = _UsageLedger()
+
+    with (
+        patch.object(modal_execution.time, "monotonic", side_effect=monotonic),
+        patch.object(
+            modal_execution,
+            "_spawn_recoverable_modal_call",
+            return_value=(call, clock["now"], None),
+        ),
+        patch.object(modal_execution, "_cancel_remote_call") as cancel_remote,
+        pytest.raises(modal_execution.ProductionCallNotTerminated, match="did not return"),
+    ):
+        modal_execution._invoke_remote_tracked(Mock(), {"execution_id": "e" * 32}, budget=budget)
+
+    assert call.get.call_count >= 2
+    # in-flight time is charged rather than being free
+    assert budget.gpu_seconds > 0
+    # the exact-call cancellation barrier still runs on the way out
+    cancel_remote.assert_called_once()
+    assert cancel_remote.call_args.args[0] is call
+    assert callable(cancel_remote.call_args.kwargs["charge"])
+
+
+def test_aggregate_usage_over_a_ceiling_fails_before_the_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FP-34: acquisition plus execution usage over one ceiling fails closed."""
+    from clipper import modal_execution
+
+    request = tmp_path / "production-run-request.json"
+    request.write_text(
+        json.dumps({"max_gpu_seconds": 100.0, "max_estimated_usd": 1.0}), encoding="utf-8"
+    )
+    budget = _UsageLedger()
+    # each side is under its own ceiling, the aggregate is not
+    budget.gpu_seconds = 80.0
+    budget.estimated_usd = 0.6
+    modal_execution._enforce_aggregate_ceilings(budget, request)
+    budget.estimated_usd = 1.4
+    with pytest.raises(RuntimeError, match="max_estimated_usd"):
+        modal_execution._enforce_aggregate_ceilings(budget, request)
+
+
+def test_absent_accounting_fails_closed(tmp_path: Path) -> None:
+    from clipper import modal_execution
+
+    with pytest.raises(RuntimeError, match="ceilings cannot be enforced"):
+        modal_execution._enforce_aggregate_ceilings(_UsageLedger(), tmp_path / "absent.json")
+    partial = tmp_path / "partial.json"
+    partial.write_text(json.dumps({"max_gpu_seconds": 10.0}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="declares no max_estimated_usd"):
+        modal_execution._enforce_aggregate_ceilings(_UsageLedger(), partial)
+
+
+def test_a_ceiling_passed_mid_execution_stops_the_call_through_the_barrier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FP-42: crossing a ceiling during a call cancels it and confirms termination."""
+    from clipper import modal_execution
+    from clipper.budgets import Ceilings
+
+    monkeypatch.setenv("CLIPPER_MODAL_SPY_POLL_SECONDS", "1")
+    budget = _UsageLedger(Ceilings(max_gpu_seconds=1.0, max_estimated_usd=100.0))
+    clock = {"now": 1000.0}
+
+    def monotonic() -> float:
+        clock["now"] += 5.0
+        return clock["now"]
+
+    call = Mock()
+    call.get.side_effect = TimeoutError
+    call.cancel = Mock()
+
+    with (
+        patch.object(modal_execution.time, "monotonic", side_effect=monotonic),
+        patch.object(
+            modal_execution,
+            "_spawn_recoverable_modal_call",
+            return_value=(call, clock["now"], None),
+        ),
+        patch.object(modal_execution, "_cancel_remote_call") as cancel_remote,
+        pytest.raises(modal_execution.UsageCeilingExceeded, match="max_gpu_seconds"),
+    ):
+        modal_execution._invoke_remote_tracked(
+            Mock(),
+            {"execution_id": "e" * 32},
+            budget=budget,
+            gpu_count=1.0,
+            estimated_usd_per_second=0.0,
+        )
+
+    # the refusal is not a clean stop: the exact-call cancellation barrier ran
+    cancel_remote.assert_called_once()
+    assert cancel_remote.call_args.args[0] is call
+    assert callable(cancel_remote.call_args.kwargs["charge"])
+
+
+def test_an_unconfirmed_cancel_after_a_ceiling_wins_over_the_ceiling_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FP-33 and FP-42 together: unproven termination is reported as unproven."""
+    from clipper import modal_execution
+    from clipper.budgets import Ceilings
+
+    monkeypatch.setenv("CLIPPER_MODAL_SPY_POLL_SECONDS", "1")
+    budget = _UsageLedger(Ceilings(max_gpu_seconds=1.0, max_estimated_usd=100.0))
+    clock = {"now": 1000.0}
+
+    def monotonic() -> float:
+        clock["now"] += 5.0
+        return clock["now"]
+
+    call = Mock()
+    call.get.side_effect = TimeoutError
+
+    with (
+        patch.object(modal_execution.time, "monotonic", side_effect=monotonic),
+        patch.object(
+            modal_execution,
+            "_spawn_recoverable_modal_call",
+            return_value=(call, clock["now"], None),
+        ),
+        patch.object(
+            modal_execution,
+            "_cancel_remote_call",
+            side_effect=modal_execution.ProductionCallNotTerminated("", ["cancel failed"]),
+        ),
+        pytest.raises(modal_execution.ProductionCallNotTerminated),
+    ):
+        modal_execution._invoke_remote_tracked(
+            Mock(),
+            {"execution_id": "e" * 32},
+            budget=budget,
+            gpu_count=1.0,
+            estimated_usd_per_second=0.0,
+        )
+
+
+def test_the_aggregate_covers_both_dimensions_and_both_accounting_sources(
+    tmp_path: Path,
+) -> None:
+    """FP-34: acquisition and execution land in one ledger, in both dimensions."""
+    from clipper import modal_execution
+    from clipper.budgets import Ceilings
+
+    request = tmp_path / "production-run-request.json"
+    request.write_text(
+        json.dumps({"max_gpu_seconds": 10.0, "max_estimated_usd": 1.0}), encoding="utf-8"
+    )
+    budget = _UsageLedger(modal_execution._load_ceilings(request))
+    # acquisition
+    budget.charge(2.0, gpu_count=1.0, estimated_usd_per_second=0.1)
+    # execution
+    budget.charge(4.0, gpu_count=1.0, estimated_usd_per_second=0.1)
+    totals = budget.to_dict()
+    assert set(totals) == {"gpu_seconds", "estimated_usd"}
+    assert totals["gpu_seconds"] == pytest.approx(6.0)
+    assert totals["estimated_usd"] == pytest.approx(0.6)
+    # both dimensions are checked, and the money ceiling binds on its own
+    assert Ceilings(10.0, 1.0).exceeded_by(totals["gpu_seconds"], totals["estimated_usd"]) == ()
+    budget.charge(5.0, gpu_count=1.0, estimated_usd_per_second=0.1)
+    with pytest.raises(modal_execution.UsageCeilingExceeded, match="max_estimated_usd"):
+        budget.charge(0.1, gpu_count=1.0, estimated_usd_per_second=0.1)
+
+
+def test_a_budget_refusal_is_not_retried_on_the_next_egress() -> None:
+    """FP-34: an exhausted budget must not be spent again by the next variant."""
+    from clipper import modal_execution
+    from clipper.budgets import Ceilings
+
+    budget = _UsageLedger(Ceilings(max_gpu_seconds=1.0, max_estimated_usd=1.0))
+    candidate = VideoCandidate("v1", "Title", "UC1", "Channel", "https://youtu.be/v1")
+    function = Mock()
+    function.with_options.return_value = function
+    attempts: list[dict[str, object]] = []
+
+    with (
+        patch.object(
+            modal_execution,
+            "_invoke_remote_tracked",
+            side_effect=modal_execution.UsageCeilingExceeded("over the ceiling"),
+        ) as invoke,
+        pytest.raises(modal_execution.UsageCeilingExceeded),
+    ):
+        modal_execution._acquire_remote_source(
+            function,
+            candidate,
+            expected_git_sha="a" * 40,
+            budget=budget,
+            attempt_evidence=attempts,
+            execution_id="e" * 32,
+        )
+
+    # one attempt, not one per egress variant
+    assert invoke.call_count == 1

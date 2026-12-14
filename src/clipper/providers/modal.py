@@ -11,6 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar
 
+from ..deployment_identity import require_matching_identity
 from .base import EditorialCapacityError, InferenceUsage, ModelIdentity, ProviderResult
 from .local import ProviderUnavailable
 
@@ -337,6 +338,23 @@ class ModalJSONProvider:
         self.function_name = function_name or f"{class_name}.{method_name}"
         self.identity = identity
         self._instance_handle: Any | None = None
+        # FP-07: the deployment this provider was built for, read once. A later
+        # change to the process environment cannot re-point this provider at
+        # another execution's deployment.
+        self._deployment_identity: dict[str, Any] | None = None
+
+    def _authenticated_deployment_identity(self) -> dict[str, Any]:
+        if self._deployment_identity is None:
+            model_identity = os.getenv("CLIPPER_MODEL_DEPLOYMENT_IDENTITY", "").strip()
+            if not model_identity:
+                raise RuntimeError(
+                    "the provider has no authenticated model deployment identity to construct"
+                )
+            record = json.loads(model_identity)
+            if not isinstance(record, dict):
+                raise RuntimeError("the authenticated model deployment identity is not a record")
+            self._deployment_identity = record
+        return self._deployment_identity
 
     def _resolved_identity(self, response: dict[str, Any]) -> ModelIdentity:
         raw = response.get("model")
@@ -365,7 +383,15 @@ class ModalJSONProvider:
             raise RuntimeError("function-backed provider has no class instance")
         if self._instance_handle is None:
             cls = self._modal().Cls.from_name(self.app_name, self.class_name)
-            self._instance_handle = cls(**self.class_parameters)
+            parameters = dict(self.class_parameters)
+            # FP-07: the container checks this before it loads weights, so the
+            # identity has to arrive at construction, not with the first call.
+            # Assigned, not defaulted: a caller-supplied class parameter must not
+            # be able to substitute a different identity for this one.
+            parameters["deployment_identity"] = json.dumps(
+                self._authenticated_deployment_identity(), sort_keys=True, separators=(",", ":")
+            )
+            self._instance_handle = cls(**parameters)
         return self._instance_handle
 
     def _function(self) -> Any:
@@ -383,6 +409,9 @@ class ModalJSONProvider:
         if not isinstance(response, dict):
             raise ValueError("Modal class warmup returned an invalid response")
         self._raise_remote_error(response)
+        require_matching_identity(
+            response, self._authenticated_deployment_identity(), consumer="warmup"
+        )
         self.identity = self._response_identity(response)
         raw_runtime = response.get("runtime")
         return dict(raw_runtime) if isinstance(raw_runtime, dict) else {}
@@ -412,6 +441,10 @@ class ModalJSONProvider:
             request.setdefault("execution_id", execution_id)
         if expected_git_sha:
             request.setdefault("expected_git_sha", expected_git_sha.lower())
+        # FP-07: the model deployment this run authenticated travels with the call,
+        # and it is the one this provider was built for rather than whatever the
+        # process environment says now.
+        request.setdefault("deployment_identity", self._authenticated_deployment_identity())
         return request
 
     def _result_from_response(self, response: object) -> ProviderResult[dict[str, Any]]:
@@ -420,6 +453,11 @@ class ModalJSONProvider:
         self._raise_remote_error(response)
         if not isinstance(response.get("value"), dict):
             raise ValueError("Modal provider returned an invalid response")
+        # FP-07/T8: the answer has to come from the deployment this provider was
+        # built for, not merely from a worker that accepted the request.
+        require_matching_identity(
+            response, self._authenticated_deployment_identity(), consumer="model"
+        )
         raw_usage = response.get("usage")
         usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
         raw_runtime = response.get("runtime")
@@ -677,25 +715,6 @@ class ModalVisionProvider(ModalJSONProvider):
             "RemoteError",
         }
     )
-    _CANCEL_CONFIRM_UNCONFIRMED_MODAL_ERRORS: ClassVar[frozenset[str]] = frozenset(
-        {
-            "AuthError",
-            "ClientClosed",
-            "ConflictError",
-            "ConnectionError",
-            "DataLossError",
-            "InternalError",
-            "InvalidError",
-            "NotFoundError",
-            "PermissionDeniedError",
-            "RequestSizeError",
-            "ResourceExhaustedError",
-            "ServiceError",
-            "UnimplementedError",
-            "VersionError",
-        }
-    )
-
     @staticmethod
     def _cancel_confirmation_seconds() -> float:
         timeout = float(os.getenv("CLIPPER_VISION_CANCEL_CONFIRM_SECONDS", "30"))
@@ -704,28 +723,27 @@ class ModalVisionProvider(ModalJSONProvider):
         return timeout
 
     def _cancellation_confirmation_is_terminal(self, exc: BaseException) -> bool:
-        error_name = type(exc).__name__
+        """Whether this exception proves the remote call reached a terminal state.
+
+        FP-33: only the SDK's own terminal error types prove it. A local exception,
+        an unavailable SDK or an unknown error type proves nothing, so the default is
+        unconfirmed and the caller escalates instead of reporting a clean stop.
+        """
         try:
             modal_module = self._modal()
         except ProviderUnavailable:
-            return error_name not in self._CANCEL_CONFIRM_UNCONFIRMED_MODAL_ERRORS
+            return False
 
         exception_namespace = getattr(modal_module, "exception", None)
         if exception_namespace is None:
-            return error_name not in self._CANCEL_CONFIRM_UNCONFIRMED_MODAL_ERRORS
+            return False
 
         terminal_types = tuple(
             error_type
             for name in self._CANCEL_CONFIRM_TERMINAL_MODAL_ERRORS
             if isinstance((error_type := getattr(exception_namespace, name, None)), type)
         )
-        if terminal_types and isinstance(exc, terminal_types):
-            return True
-
-        modal_error_type = getattr(exception_namespace, "Error", None)
-        if isinstance(modal_error_type, type) and isinstance(exc, modal_error_type):
-            return False
-        return error_name not in self._CANCEL_CONFIRM_UNCONFIRMED_MODAL_ERRORS
+        return bool(terminal_types) and isinstance(exc, terminal_types)
 
     def inspect(
         self, *, task: str, frames: list[Path], context: dict[str, Any]

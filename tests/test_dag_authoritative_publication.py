@@ -280,7 +280,7 @@ class FakeVolume:
         yield self.durable[path]
 
 
-def _load_endpoint(root: Path, *, implicit: bool):
+def _load_endpoint(root: Path, *, implicit: bool, real_identity: bool = False):
     """Compile only actual script functions, without importing or calling Modal."""
     source = (Path(__file__).resolve().parents[1] / "scripts/modal_pipeline.py").read_text()
     module = ast.parse(source)
@@ -293,6 +293,8 @@ def _load_endpoint(root: Path, *, implicit: bool):
         "_dag_committed_terminal",
         "dag_execution_lease",
     }
+    if real_identity:
+        names |= {"_deployment_identity_record", "deployment_identity", "require_carried_identity"}
     functions = []
     for node in module.body:
         if isinstance(node, ast.FunctionDef) and node.name in names:
@@ -325,11 +327,43 @@ def _load_endpoint(root: Path, *, implicit: bool):
         "artifact_volume": volume,
         "_TERMINAL_SCHEMA": "clipper-dag-authoritative-terminal-v1",
         "_assert_expected_git_sha": lambda payload: None,
+        "APP_NAME": "clipper-production-pipeline",
+        "DEPLOYED_GIT_SHA": "a" * 40,
+        "DEPLOYMENT_RUN_ID": "1234",
+        "DEPLOYMENT_ATTEMPT": "1",
     }
+    namespace["_deployment_identity_record"] = lambda: {
+        "app": "clipper-production-pipeline",
+        "deployed_git_sha": "a" * 40,
+        "deployment_run_id": "1234",
+        "deployment_attempt": "1",
+    }
+    namespace["_deployment_identity_record"] = lambda: {
+        "app": "clipper-production-pipeline",
+        "deployed_git_sha": "a" * 40,
+        "deployment_run_id": "1234",
+        "deployment_attempt": "1",
+    }
+    if not real_identity:
+        namespace["require_carried_identity"] = lambda payload: None
     exec(  # noqa: S102 - only static, selected repo AST functions; no user-supplied code
         compile(tree, "scripts/modal_pipeline.py", "exec"), namespace
     )
-    return namespace["dag_execution_lease"], volume
+    endpoint = namespace["dag_execution_lease"]
+
+    def call(payload: dict[str, object]) -> dict[str, object]:
+        """Every answer names the deployment that served it; the tests compare the rest."""
+        answer = endpoint(payload)
+        identity = answer.pop("deployment_identity")
+        assert identity == {
+            "app": "clipper-production-pipeline",
+            "deployed_git_sha": "a" * 40,
+            "deployment_run_id": "1234",
+            "deployment_attempt": "1",
+        }, identity
+        return answer
+
+    return call, volume
 
 
 def _request(identity, action: str, owner: str = "", **extras):
@@ -358,7 +392,7 @@ def test_endpoint_committed_read_does_not_flush_dirty_mount(tmp_path: Path, impl
     )
     dirty.parent.mkdir()
     dirty.write_text('{"schema":"clipper-dag-authoritative-terminal-v1","record":{},"output":5}')
-    assert call(_request(identity, "read")) == {"terminal": None}
+    assert call(_request(identity, "read")) == {"terminal": None, "deployment_identity": ANY}
     assert volume.commit_calls == 0
     assert volume.reload_calls == 0
     # Reload is *not* a passive read on an implicit-persistence backend.
@@ -757,7 +791,7 @@ def test_legacy_committed_type_alteration_does_not_block_recovery(
     changed_bytes = json.dumps(changed, sort_keys=True).encode("utf-8")
     volume.durable[relative_record] = changed_bytes
     record_path.write_bytes(changed_bytes)
-    assert call(_request(identity, "read")) == {"terminal": None}
+    assert call(_request(identity, "read")) == {"terminal": None, "deployment_identity": ANY}
     # A type-altered legacy PASS must not falsely prevent the owner from claiming.
     acquired = call(_request(identity, "claim", "a" * 32))
     assert acquired["acquired"] is True
@@ -844,7 +878,7 @@ def test_endpoint_rejects_unbound_canonical_identity_before_terminal_publication
 
     with pytest.raises(ValueError, match="DAG terminal publication identity mismatch"):
         call(_request(identity, "publish", owner, record=mutated, output=output))
-    assert call(_request(identity, "read")) == {"terminal": None}
+    assert call(_request(identity, "read")) == {"terminal": None, "deployment_identity": ANY}
     assert not list((tmp_path / "_dag-authority").glob("*.json"))
     assert not any(key.startswith("_dag-authority/") for key in volume.durable)
 
@@ -858,3 +892,45 @@ def test_endpoint_rejects_unbound_canonical_identity_before_terminal_publication
         assert call(_request(identity, "claim", "b" * 32))["acquired"] is False
     else:
         assert call(_request(identity, "claim", "b" * 32))["acquired"] is True
+
+
+def test_a_foreign_deployment_is_refused_before_any_state_is_written(tmp_path: Path) -> None:
+    """FP-03/FP-07: the authority checks the deployment before it touches the DAG."""
+    call, volume = _load_endpoint(tmp_path, implicit=False, real_identity=True)
+    identity = _identity()
+    request = _request(
+        identity,
+        "claim",
+        "owner",
+        deployment_identity={
+            "app": "clipper-production-pipeline",
+            "deployed_git_sha": "a" * 40,
+            "deployment_run_id": "9999",
+            "deployment_attempt": "1",
+        },
+    )
+    with pytest.raises(RuntimeError, match="different run"):
+        call(request)
+    assert volume.commit_calls == 0
+    assert volume.durable == {}
+    assert list(tmp_path.rglob("*.json")) == []
+
+
+def test_the_matching_deployment_may_claim(tmp_path: Path) -> None:
+    """The positive control: the same request proceeds when the deployment matches."""
+    call, volume = _load_endpoint(tmp_path, implicit=False, real_identity=True)
+    identity = _identity()
+    request = _request(
+        identity,
+        "claim",
+        "o" * 32,
+        deployment_identity={
+            "app": "clipper-production-pipeline",
+            "deployed_git_sha": "a" * 40,
+            "deployment_run_id": "1234",
+            "deployment_attempt": "1",
+        },
+    )
+    response = call(request)
+    assert isinstance(response, dict)
+    assert volume.commit_calls >= 1

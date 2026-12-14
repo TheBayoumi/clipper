@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .brief import load_brief, load_explicit_targets
+from .deployment_identity import require_matching_identity
 from .models import VideoCandidate
 from .rights import assert_campaign_authorized, assert_video_allowed
 
@@ -231,6 +232,28 @@ def _verify_deployed_runtime_sha(*, model_app: str, pipeline_app: str) -> str:
     return expected
 
 
+def _authenticated_deployment_identities(
+    *, model_app: str, pipeline_app: str
+) -> dict[str, dict[str, str]]:
+    """The identity records the live applications answer with, checked for completeness.
+
+    FP-07: these are what execution carries. A record missing a field is refused
+    here rather than travelling as a partial identity that compares equal to
+    another partial one.
+    """
+    identities: dict[str, dict[str, str]] = {}
+    for label, app_name in (("model", model_app), ("pipeline", pipeline_app)):
+        record = _function(app_name, "deployment_identity").remote()
+        if not isinstance(record, dict):
+            raise RuntimeError(f"{label} deployment identity is not an object: {record!r}")
+        for field in ("app", "deployed_git_sha", "deployment_run_id"):
+            value = record.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise RuntimeError(f"{label} deployment identity carries no {field}")
+        identities[label] = {str(k): str(v) for k, v in record.items()}
+    return identities
+
+
 class ProductionCallNotTerminated(RuntimeError):
     """Cancellation could not be confirmed for an exact spawned Modal call."""
 
@@ -257,12 +280,23 @@ class ProductionCallSubmissionFailed(RuntimeError):
         )
 
 
-@dataclass(slots=True)
+class UsageCeilingExceeded(RuntimeError):
+    """A run spent past one of the ceilings the committed request declares."""
+
+
 class _UsageLedger:
-    """Accounting only: records GPU seconds and estimated cost. It never limits a run."""
+    """Records GPU seconds and estimated cost, and stops a run that passes its ceilings.
+
+    FP-42: a ceiling checked only at the verdict lets an active run keep spending
+    until it finishes. With ceilings attached, every charge is checked, so the run
+    stops as it crosses one rather than afterwards.
+    """
 
     gpu_seconds: float = 0.0
     estimated_usd: float = 0.0
+
+    def __init__(self, ceilings: Any | None = None) -> None:
+        self.ceilings = ceilings
 
     @staticmethod
     def _rate(value: float, *, name: str) -> float:
@@ -279,13 +313,27 @@ class _UsageLedger:
         self.estimated_usd += elapsed * self._rate(
             estimated_usd_per_second, name="estimated_usd_per_second"
         )
+        ceilings = getattr(self, "ceilings", None)
+        if ceilings is not None:
+            broken = ceilings.exceeded_by(self.gpu_seconds, self.estimated_usd)
+            if broken:
+                raise UsageCeilingExceeded(
+                    "the run passed the committed request's "
+                    f"{', '.join(broken)} during execution: "
+                    f"gpu_seconds={self.gpu_seconds:.3f} estimated_usd={self.estimated_usd:.2f}"
+                )
 
     def to_dict(self) -> dict[str, float]:
         return {"gpu_seconds": self.gpu_seconds, "estimated_usd": self.estimated_usd}
 
 
-def _cancel_remote_call(call: Any) -> None:
-    """Cancel one exact Modal call and return only after terminal state is confirmed."""
+def _cancel_remote_call(call: Any, *, charge: Any | None = None) -> None:
+    """Cancel one exact Modal call and return only after terminal state is confirmed.
+
+    FP-34: the producer can still be running while cancellation is confirmed, so that
+    period is charged too. A ceiling crossing there must not replace the termination
+    outcome, so the charge is suppressed and the cancellation result stands.
+    """
     call_id = str(getattr(call, "object_id", "") or getattr(call, "id", "") or "")
     errors: list[str] = []
     requested = False
@@ -304,6 +352,7 @@ def _cancel_remote_call(call: Any) -> None:
         raise ProductionCallNotTerminated(call_id, errors)
 
     confirmation_seconds = _cancel_confirmation_seconds()
+    confirmation_started = time.monotonic()
     try:
         call.get(timeout=confirmation_seconds)
     except TimeoutError as exc:
@@ -315,6 +364,11 @@ def _cancel_remote_call(call: Any) -> None:
         if not _cancellation_confirmation_is_terminal(exc):
             errors.append(f"confirmation {type(exc).__name__}: {exc}")
             raise ProductionCallNotTerminated(call_id, errors) from exc
+    finally:
+        if charge is not None:
+            # the producer may have been alive for the whole confirmation window
+            with contextlib.suppress(UsageCeilingExceeded):
+                charge(max(0.0, time.monotonic() - confirmation_started))
 
 
 def _spawn_recoverable_modal_call(
@@ -451,6 +505,13 @@ def _invoke_remote_tracked(
     poll_seconds = float(os.getenv("CLIPPER_MODAL_SPY_POLL_SECONDS", "5"))
     if not math.isfinite(poll_seconds) or poll_seconds <= 0:
         raise ValueError("CLIPPER_MODAL_SPY_POLL_SECONDS must be finite and positive")
+    # FP-42: the poll loop retried timeouts for ever, and it charged nothing while
+    # waiting. Both are bounded here: in-flight time is charged on every timeout,
+    # and the retries stop at a ceiling instead of running until the wall clock
+    # ends the job.
+    max_poll_seconds = float(os.getenv("CLIPPER_MODAL_SPY_MAX_POLL_SECONDS", "21600"))
+    if not math.isfinite(max_poll_seconds) or max_poll_seconds <= 0:
+        raise ValueError("CLIPPER_MODAL_SPY_MAX_POLL_SECONDS must be finite and positive")
     budget._rate(gpu_count, name="gpu_count")
     budget._rate(estimated_usd_per_second, name="estimated_usd_per_second")
     call, started, submission_error = _spawn_recoverable_modal_call(
@@ -462,6 +523,15 @@ def _invoke_remote_tracked(
     )
     terminal_result = False
     charged_elapsed_seconds = 0.0
+
+    def charge_cancel_period(seconds: float) -> None:
+        """Charge the time the producer spent alive while cancellation was confirmed."""
+        nonlocal charged_elapsed_seconds
+        delta = max(0.0, seconds)
+        if delta <= 0:
+            return
+        budget.charge(delta, gpu_count=gpu_count, estimated_usd_per_second=estimated_usd_per_second)
+        charged_elapsed_seconds += delta
 
     def charge_elapsed() -> None:
         nonlocal charged_elapsed_seconds
@@ -484,6 +554,15 @@ def _invoke_remote_tracked(
             try:
                 result = call.get(timeout=poll_seconds)
             except TimeoutError:
+                charge_elapsed()
+                if time.monotonic() - started > max_poll_seconds:
+                    raise ProductionCallNotTerminated(
+                        "",
+                        [
+                            "the remote call did not return within "
+                            f"{max_poll_seconds:.0f}s of polling; its terminal state is unproven"
+                        ],
+                    ) from None
                 continue
             terminal_result = True
             charge_elapsed()
@@ -491,9 +570,15 @@ def _invoke_remote_tracked(
     finally:
         if not terminal_result:
             try:
-                _cancel_remote_call(call)
+                _cancel_remote_call(call, charge=charge_cancel_period)
             finally:
-                charge_elapsed()
+                # FP-42 with FP-33: once the run is already stopping, a further
+                # ceiling charge must not replace the termination outcome. If the
+                # cancel could not be confirmed, that is what the caller must see.
+                try:
+                    charge_elapsed()
+                except UsageCeilingExceeded:
+                    pass
 
 
 def _deploy(script: Path) -> None:
@@ -660,6 +745,7 @@ def _acquire_remote_source(
     budget: _UsageLedger | None = None,
     attempt_evidence: list[dict[str, object]] | None = None,
     execution_id: str | None = None,
+    deployment_identity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if len(expected_git_sha) != 40 or any(
         character not in "0123456789abcdef" for character in expected_git_sha.lower()
@@ -675,6 +761,10 @@ def _acquire_remote_source(
     }
     if execution_id:
         payload["execution_id"] = execution_id
+    if deployment_identity is not None:
+        # FP-03, FP-53: the identity the deployment was verified as travels with
+        # the request, so the callee can refuse to answer as a different one.
+        payload["deployment_identity"] = deployment_identity
     variants = (
         ("cloud:gcp", "cloud", "gcp"),
         ("cloud:aws", "cloud", "aws"),
@@ -760,6 +850,10 @@ def _acquire_remote_source(
                     }
                 )
             raise
+        except UsageCeilingExceeded:
+            # FP-34: a budget refusal is not a failed egress. Trying the next variant
+            # would spend again against a budget that is already exhausted.
+            raise
         except ProductionCallSubmissionFailed as exc:
             record_failure(
                 label=label,
@@ -771,6 +865,9 @@ def _acquire_remote_source(
             )
             continue
         except Exception as exc:
+            # FP-33: an unexpected local exception says nothing about the remote
+            # call. Moving on to the next egress would treat it as proof that this
+            # one is over, so it is escalated as unproven termination instead.
             record_failure(
                 label=label,
                 error_type=type(exc).__name__,
@@ -779,7 +876,7 @@ def _acquire_remote_source(
                 before_gpu=before_gpu,
                 before_cost=before_cost,
             )
-            continue
+            raise ProductionCallNotTerminated("", [f"{type(exc).__name__}: {exc}"]) from exc
 
         if not isinstance(result, dict):
             record_failure(
@@ -807,6 +904,12 @@ def _acquire_remote_source(
                 before_cost=before_cost,
             )
             continue
+        if deployment_identity is not None:
+            # FP-07/T8: the source the acquisition returned has to come from the
+            # deployment this run verified, not merely from one that accepted it.
+            require_matching_identity(
+                result, deployment_identity, consumer="source acquisition"
+            )
         if str(result.get("quality_policy")) != "highest_available_no_transcode":
             record_failure(
                 label=label,
@@ -966,6 +1069,43 @@ def _load_reviewed_resume_provenance(
     return record
 
 
+def _load_ceilings(ceilings_path: Path) -> Any:
+    """The validated ceilings the committed request declares. Absent means refuse."""
+    from .budgets import Ceilings
+
+    if not ceilings_path.is_file():
+        raise RuntimeError("the committed request is absent, so its ceilings cannot be enforced")
+    payload = json.loads(ceilings_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise RuntimeError("the committed request is not an object")
+    missing = [name for name in ("max_gpu_seconds", "max_estimated_usd") if name not in payload]
+    if missing:
+        raise RuntimeError(
+            "the committed request declares no " + ", ".join(missing) + ", so nothing is enforced"
+        )
+    return Ceilings(
+        max_gpu_seconds=float(payload["max_gpu_seconds"]),
+        max_estimated_usd=float(payload["max_estimated_usd"]),
+    )
+
+
+def _enforce_aggregate_ceilings(budget: _UsageLedger, ceilings_path: Path) -> None:
+    """FP-34: acquisition and execution usage together must fit the declared ceilings.
+
+    The two share one ledger, so the aggregate is what the run actually spent. A run
+    whose total is over either ceiling must fail here, before its verdict is returned,
+    and a run that cannot say what its ceilings are must fail rather than pass.
+    """
+    ceilings = _load_ceilings(ceilings_path)
+    broken = ceilings.exceeded_by(budget.gpu_seconds, budget.estimated_usd)
+    if broken:
+        raise RuntimeError(
+            "aggregate usage exceeds the committed request's "
+            f"{', '.join(broken)}: gpu_seconds={budget.gpu_seconds:.3f} "
+            f"estimated_usd={budget.estimated_usd:.2f}"
+        )
+
+
 def run_modal_pipeline(
     brief_path: Path,
     *,
@@ -973,6 +1113,7 @@ def run_modal_pipeline(
     resume_from_run_id: str | None,
     render: bool,
     fresh_inference: bool,
+    ceilings_path: Path = Path("acceptance/production-run-request.json"),
 ) -> Path:
     """Execute every explicit campaign target inside one content-addressed Modal run."""
     brief = load_brief(brief_path)
@@ -996,8 +1137,13 @@ def run_modal_pipeline(
         model_app=model_app,
         pipeline_app=pipeline_app,
     )
+    identities = _authenticated_deployment_identities(
+        model_app=model_app, pipeline_app=pipeline_app
+    )
     execution_id = uuid.uuid4().hex
-    budget = _UsageLedger()
+    # FP-42: the ceilings travel with the ledger, so the run stops as it crosses one
+    # rather than only being refused a verdict afterwards.
+    budget = _UsageLedger(_load_ceilings(ceilings_path))
     acquire = _function(pipeline_app, "acquire_source")
     runner = _function(pipeline_app, "run_full_cycle")
 
@@ -1008,6 +1154,7 @@ def run_modal_pipeline(
             expected_git_sha=verified_git_sha,
             budget=budget,
             execution_id=execution_id,
+            deployment_identity=identities["pipeline"],
         )
         for candidate in candidates
     ]
@@ -1042,6 +1189,10 @@ def run_modal_pipeline(
         "resume_provenance": resume_provenance,
         "git_sha": verified_git_sha,
         "execution_id": execution_id,
+        # FP-07: the pipeline checks the identity it is called with, and passes the
+        # model identity on to every inference this run makes.
+        "deployment_identity": identities["pipeline"],
+        "deployment_identities": identities,
     }
     response = _invoke_remote_tracked(
         runner,
@@ -1060,10 +1211,17 @@ def run_modal_pipeline(
             "Modal production runner returned a mismatched deployed SHA: "
             f"{response.get('deployed_git_sha')!r}"
         )
+    # FP-07/T8: the SHA alone does not say which deployment answered, because a
+    # rerun of the same commit keeps it. The answer names the deployment that
+    # produced it, and it must be the one this run verified.
+    require_matching_identity(response, identities["pipeline"], consumer="production runner")
     remote_run_path = str(response.get("run_path") or "")
     volume_name = str(response.get("run_volume") or DEFAULT_ARTIFACT_VOLUME)
     if not remote_run_path:
         raise RuntimeError(f"Modal production runner returned no run path: {response}")
+    # FP-34: the aggregate ceiling is checked before the run is materialized, so an
+    # over-budget run produces no artifact and no verdict.
+    _enforce_aggregate_ceilings(budget, ceilings_path)
     return _materialize_remote_run(
         artifact_root=artifact_root,
         volume_name=volume_name,

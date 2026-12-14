@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -688,6 +689,7 @@ def test_modal_transcription_alignment_and_diarization_contracts(tmp_path: Path)
     transcription = _modal_provider(ModalTranscriptionProvider, bridge, "transcribe")
     function = Mock()
     function.remote.return_value = {
+        "deployment_identity": json.loads(os.environ["CLIPPER_MODEL_DEPLOYMENT_IDENTITY"]),
         "words": [
             {
                 "text": "hello",
@@ -706,6 +708,7 @@ def test_modal_transcription_alignment_and_diarization_contracts(tmp_path: Path)
         result = transcription.transcribe(source, video_id="video", source_hash="source")
     assert result.value.words[0].text == "hello"
     function.remote.return_value = {
+        "deployment_identity": json.loads(os.environ["CLIPPER_MODEL_DEPLOYMENT_IDENTITY"]),
         "words": [
             {
                 "text": "hello",
@@ -735,6 +738,7 @@ def test_modal_transcription_alignment_and_diarization_contracts(tmp_path: Path)
 
     alignment = _modal_provider(ModalAlignmentProvider, bridge, "align")
     function.remote.return_value = {
+        "deployment_identity": json.loads(os.environ["CLIPPER_MODEL_DEPLOYMENT_IDENTITY"]),
         "segments": [
             {
                 "words": [
@@ -753,6 +757,7 @@ def test_modal_transcription_alignment_and_diarization_contracts(tmp_path: Path)
         assert alignment.align(source, timeline).value.words[0].timing_mode == "aligned"
 
     function.remote.return_value = {
+        "deployment_identity": json.loads(os.environ["CLIPPER_MODEL_DEPLOYMENT_IDENTITY"]),
         "segments": [
             {
                 "words": [
@@ -782,6 +787,7 @@ def test_modal_transcription_alignment_and_diarization_contracts(tmp_path: Path)
 
     diarization = _modal_provider(ModalDiarizationProvider, bridge, "diarize")
     function.remote.return_value = {
+        "deployment_identity": json.loads(os.environ["CLIPPER_MODEL_DEPLOYMENT_IDENTITY"]),
         "turns": [[0, 2, "S1"]],
         "model": {
             "model_id": "diarize",
@@ -793,6 +799,7 @@ def test_modal_transcription_alignment_and_diarization_contracts(tmp_path: Path)
         assert diarization.diarize(source, timeline).value.words[0].speaker_id == "S1"
 
     function.remote.return_value = {
+        "deployment_identity": json.loads(os.environ["CLIPPER_MODEL_DEPLOYMENT_IDENTITY"]),
         "turns": [[0, 2, "S1"]],
         "model": {
             "model_id": "wrong-diarize",
@@ -811,7 +818,10 @@ def test_modal_transcription_alignment_and_diarization_contracts(tmp_path: Path)
         pytest.raises(RuntimeError, match="Boom: bad"),
     ):
         diarization.diarize(source, timeline)
-    function.remote.return_value = {"turns": [[0, 1]]}
+    function.remote.return_value = {
+        "deployment_identity": json.loads(os.environ["CLIPPER_MODEL_DEPLOYMENT_IDENTITY"]),
+        "turns": [[0, 1]],
+    }
     with (
         patch.object(diarization, "_function", return_value=function),
         pytest.raises(ValueError, match="turn is invalid"),

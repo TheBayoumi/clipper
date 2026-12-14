@@ -185,14 +185,27 @@ class ModalExecutionSpy:
         line: str,
         payload: dict[str, Any],
     ) -> bool:
-        if self.root_function_call_id is None and self.execution_id is None:
-            return True
-        payload_execution_id = str(payload.get("execution_id") or "")
-        if self.execution_id is not None and payload_execution_id == self.execution_id:
-            return True
-        if app == self.pipeline_app and self.root_function_call_id is not None:
-            return self._function_call_id(line) == self.root_function_call_id
-        return False
+        # FP-28: a line that carries neither a root call id nor an execution id
+        # cannot be shown to belong to this run, so it is refused rather than
+        # attributed. On the pipeline app the root call id is what confers
+        # authority: a matching execution id on a different call is another call in
+        # the same run, not the root call, so it is refused too.
+        if app == self.pipeline_app:
+            line_call_id = self._function_call_id(line)
+            if self.root_function_call_id is not None:
+                return line_call_id == self.root_function_call_id
+            # FP-28: before the root call id is known, a pipeline line is attributed
+            # only when it names no call at all and carries this run's execution id.
+            # A line that names another call is refused in every state, because a
+            # matching execution id says which run it belongs to, not which call.
+            if line_call_id is not None:
+                return False
+            return self.execution_id is not None and (
+                str(payload.get("execution_id") or "") == self.execution_id
+            )
+        if self.execution_id is None:
+            return False
+        return str(payload.get("execution_id") or "") == self.execution_id
 
     @staticmethod
     def _parse_json(line: str) -> dict[str, Any] | None:
@@ -702,7 +715,15 @@ class ModalExecutionSpy:
                 compact["invocation_id"] = function_call_id
         with self.lock:
             observed_at = time.monotonic()
-            authoritative = app == self.pipeline_app
+            # FP-28: execution membership is not root-call authority. A pipeline
+            # line is authoritative only when it names the root call; before the
+            # root call id is known, or on any other call, it is a diagnostic that
+            # cannot set producer state, terminal state or satisfy the barrier.
+            authoritative = (
+                app == self.pipeline_app
+                and self.root_function_call_id is not None
+                and self._function_call_id(line) == self.root_function_call_id
+            )
             task = str(compact.get("task") or "")
             violation: str | None = None
 
@@ -1028,9 +1049,20 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--app", action="append", required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--root-function-call-id", default=None)
+    parser.add_argument("--execution-id", default=None)
     args = parser.parse_args()
+    if not args.root_function_call_id and not args.execution_id:
+        # FP-28: a standalone spy with no identity cannot attribute anything, so it
+        # refuses to start instead of attributing every line it sees.
+        parser.error("the spy needs --root-function-call-id or --execution-id")
 
-    spy = ModalExecutionSpy(tuple(dict.fromkeys(args.app)), args.output)
+    spy = ModalExecutionSpy(
+        tuple(dict.fromkeys(args.app)),
+        args.output,
+        root_function_call_id=args.root_function_call_id,
+        execution_id=args.execution_id,
+    )
     signal.signal(signal.SIGTERM, spy.request_stop)
     signal.signal(signal.SIGINT, spy.request_stop)
     return spy.run()

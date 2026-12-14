@@ -60,6 +60,10 @@ EDITORIAL_OUTLINES_VERSION = "1.3.0"
 EDITORIAL_TRANSFORMERS_VERSION = "4.57.3"
 EDITORIAL_DEADLINE_PROBE_MIN_NEW_TOKENS = 65_536
 DEPLOYED_GIT_SHA = os.getenv("CLIPPER_DEPLOYED_GIT_SHA", "").strip().lower()
+DEPLOYMENT_RUN_ID = os.getenv("CLIPPER_DEPLOYMENT_RUN_ID", "").strip()
+# A rerun of the same workflow run keeps its run id, so the attempt is part of
+# the identity: two attempts of one run are two deployments.
+DEPLOYMENT_ATTEMPT = os.getenv("CLIPPER_DEPLOYMENT_ATTEMPT", "").strip()
 EDITORIAL_EXECUTION_TIMEOUT_SECONDS = int(
     os.getenv("CLIPPER_EDITORIAL_EXECUTION_TIMEOUT_SECONDS", "900")
 )
@@ -109,6 +113,8 @@ base_image = (
             "HF_HUB_CACHE": HF_CACHE,
             "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
             "CLIPPER_DEPLOYED_GIT_SHA": DEPLOYED_GIT_SHA,
+            "CLIPPER_DEPLOYMENT_RUN_ID": DEPLOYMENT_RUN_ID,
+            "CLIPPER_DEPLOYMENT_ATTEMPT": DEPLOYMENT_ATTEMPT,
         }
     )
 )
@@ -153,6 +159,8 @@ speech_base_image = (
             "HF_HUB_CACHE": HF_CACHE,
             "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
             "CLIPPER_DEPLOYED_GIT_SHA": DEPLOYED_GIT_SHA,
+            "CLIPPER_DEPLOYMENT_RUN_ID": DEPLOYMENT_RUN_ID,
+            "CLIPPER_DEPLOYMENT_ATTEMPT": DEPLOYMENT_ATTEMPT,
         }
     )
 )
@@ -721,8 +729,13 @@ def _persist_editorial_capacity_state(state: dict[str, Any]) -> None:
             {
                 "state_file": path.name,
                 "state": state,
+                "deployment_identity": _deployment_identity_record(),
             }
         )
+    except DeploymentIdentityError:
+        # An identity refusal is not a transient state-file problem: never turn it
+        # into a successful no-op update.
+        raise
     except Exception as exc:
         print(
             json.dumps(
@@ -1217,6 +1230,7 @@ def _diarization_audio_source(source_path: str) -> tuple[Path, bool]:
     scaledown_window=2,
 )
 def acquire_source(payload: dict[str, Any]) -> dict[str, Any]:
+    require_carried_identity(payload)
     video_url = str(payload.get("video_url") or "").strip()
     video_id = str(payload.get("video_id") or "").strip()
     if not video_url.startswith("https://"):
@@ -1794,6 +1808,7 @@ def _editorial_infer(
     return {
         "value": value,
         "model": _editorial_model_evidence(),
+        "deployment_identity": _deployment_identity_record(),
         "structured_generation": {
             "engine": "outlines-transformers",
             "schema_version": "editorial-json-v2",
@@ -2033,6 +2048,7 @@ def _editorial_capacity_probe(
     return {
         "value": value,
         "model": _editorial_model_evidence(),
+        "deployment_identity": _deployment_identity_record(),
         "usage": _usage(started, "L4:2", input_units=input_units, output_units=0),
         "runtime": runtime,
     }
@@ -2046,6 +2062,7 @@ def _editorial_capacity_probe(
 )
 def editorial_capacity_state_writer(payload: dict[str, Any]) -> dict[str, Any]:
     """Serialize learned editorial-capacity updates across GPU containers."""
+    require_carried_identity(payload)
 
     from clipper.editorial_capacity_state import (
         load_editorial_capacity_state,
@@ -2083,8 +2100,14 @@ def editorial_capacity_state_writer(payload: dict[str, Any]) -> dict[str, Any]:
     memory=32768,
 )
 class EditorialModel:
+    def __init__(self, deployment_identity: dict[str, Any] | str | None = None) -> None:
+        self.deployment_identity = deployment_identity
+
     @modal.enter()
     def load_model(self) -> None:
+        # FP-07: before any weight is loaded, this container must be the deployment
+        # the caller authenticated. A check after inference starts is too late.
+        require_carried_identity({"deployment_identity": self.deployment_identity})
         import importlib.metadata
 
         self.lifecycle_id = uuid.uuid4().hex
@@ -2495,6 +2518,7 @@ def _vision_worker_ready(worker: Any, model_id: str) -> dict[str, Any]:
             **_model_evidence(model_id, revision=revision),
             "quantization": quantization,
         },
+        "deployment_identity": _deployment_identity_record(),
         "runtime": _worker_runtime(worker.lifecycle_id, model_load_count=1),
     }
 
@@ -2552,8 +2576,12 @@ def _vision_worker_inspect(
     memory=32768,
 )
 class VisionModel:
+    def __init__(self, deployment_identity: dict[str, Any] | str | None = None) -> None:
+        self.deployment_identity = deployment_identity
+
     @modal.enter()
     def load_model(self) -> None:
+        require_carried_identity({"deployment_identity": self.deployment_identity})
         _load_vision_worker(self, VISION_MODEL_ID)
 
     @modal.method()
@@ -2573,8 +2601,12 @@ class VisionModel:
     memory=32768,
 )
 class VisionModelLarge:
+    def __init__(self, deployment_identity: dict[str, Any] | str | None = None) -> None:
+        self.deployment_identity = deployment_identity
+
     @modal.enter()
     def load_model(self) -> None:
+        require_carried_identity({"deployment_identity": self.deployment_identity})
         _load_vision_worker(self, VISION_LARGE_MODEL_ID)
 
     @modal.method()
@@ -2599,6 +2631,7 @@ class VisionModelLarge:
     memory=24576,
 )
 def transcribe(payload: dict[str, Any]) -> dict[str, Any]:
+    require_carried_identity(payload)
     global _whisper_model
     _assert_expected_git_sha(payload)
     from faster_whisper import WhisperModel
@@ -2642,6 +2675,7 @@ def transcribe(payload: dict[str, Any]) -> dict[str, Any]:
             **_model_evidence(ASR_MODEL_ID, revision=ASR_MODEL_REVISION),
             "quantization": ASR_COMPUTE_TYPE,
         },
+        "deployment_identity": _deployment_identity_record(),
         "usage": _usage(started, "L4", output_units=len(words)),
     }
 
@@ -2656,6 +2690,7 @@ def transcribe(payload: dict[str, Any]) -> dict[str, Any]:
     scaledown_window=2,
 )
 def align(payload: dict[str, Any]) -> dict[str, Any]:
+    require_carried_identity(payload)
     _assert_expected_git_sha(payload)
     import whisperx
 
@@ -2713,6 +2748,7 @@ def align(payload: dict[str, Any]) -> dict[str, Any]:
             **_model_evidence(ALIGNMENT_MODEL_ID, revision=ALIGNMENT_MODEL_REVISION),
             "quantization": ALIGNMENT_QUANTIZATION,
         },
+        "deployment_identity": _deployment_identity_record(),
         "usage": _usage(started, "L4", output_units=len(raw_segments)),
     }
 
@@ -2727,6 +2763,7 @@ def align(payload: dict[str, Any]) -> dict[str, Any]:
     scaledown_window=2,
 )
 def diarize(payload: dict[str, Any]) -> dict[str, Any]:
+    require_carried_identity(payload)
     global _diarization_pipeline
     _assert_expected_git_sha(payload)
     cleanup_source: Path | None = None
@@ -2772,6 +2809,7 @@ def diarize(payload: dict[str, Any]) -> dict[str, Any]:
                 **_model_evidence(DIARIZATION_MODEL_ID, revision=DIARIZATION_MODEL_REVISION),
                 "quantization": DIARIZATION_QUANTIZATION,
             },
+            "deployment_identity": _deployment_identity_record(),
             "usage": _usage(started, "L4", output_units=len(turns)),
         }
     except Exception as exc:
@@ -2786,8 +2824,57 @@ def diarize(payload: dict[str, Any]) -> dict[str, Any]:
     timeout=60,
     scaledown_window=2,
 )
+def _deployment_identity_record() -> dict[str, Any]:
+    """This container's own identity, read locally.
+
+    FP-53: the identity a check compares against must come from the process that
+    is answering, not from another remote invocation. This is a plain function so
+    the comparison cannot itself be routed to a different deployment.
+    """
+    return {
+        "app": APP_NAME,
+        "deployed_git_sha": DEPLOYED_GIT_SHA,
+        "deployment_run_id": DEPLOYMENT_RUN_ID,
+        "deployment_attempt": DEPLOYMENT_ATTEMPT,
+    }
+
+
+@app.function(image=state_image, timeout=60, scaledown_window=2)
 def deployment_identity() -> dict[str, Any]:
-    return {"app": APP_NAME, "deployed_git_sha": DEPLOYED_GIT_SHA}
+    return _deployment_identity_record()
+
+
+class DeploymentIdentityError(RuntimeError):
+    """A request is not bound to the deployment that received it."""
+
+
+def require_carried_identity(payload: dict[str, Any]) -> None:
+    """FP-07: the model deployment the caller authenticated, checked here.
+
+    A request names the deployment it was verified against; this worker compares
+    that with the deployment it actually is, so a call cannot be answered by a
+    different deployment of the same application.
+    """
+    carried = payload.get("deployment_identity")
+    if isinstance(carried, str):
+        carried = json.loads(carried) if carried.strip() else None
+    if not isinstance(carried, dict):
+        raise RuntimeError("the request carries no model deployment identity")
+    live = _deployment_identity_record()
+    for field in ("app", "deployed_git_sha", "deployment_run_id", "deployment_attempt"):
+        expected = carried.get(field)
+        actual = live.get(field)
+        if not isinstance(expected, str) or not expected.strip():
+            raise DeploymentIdentityError(
+                f"the request carries no {field} for the model deployment it was verified against"
+            )
+        if not isinstance(actual, str) or not actual.strip():
+            raise DeploymentIdentityError(f"this model deployment does not know its own {field}")
+        if expected != actual:
+            raise DeploymentIdentityError(
+                "this model deployment is not the one the request was verified "
+                f"against at {field}: carried={expected!r} live={actual!r}"
+            )
 
 
 @app.function(image=state_image, timeout=120, scaledown_window=2)

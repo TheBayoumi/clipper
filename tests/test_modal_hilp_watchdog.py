@@ -14,6 +14,28 @@ import yaml
 from clipper.modal_execution import ProductionCallSubmissionFailed
 
 
+@pytest.fixture(autouse=True)
+def _deployment_identity_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """FP-07: the watchdog carries the identities the deployment was verified as."""
+    record = {
+        "pipeline": {
+            "app": "clipper-production-pipeline",
+            "deployed_git_sha": "a" * 40,
+            "deployment_run_id": "1234",
+            "deployment_attempt": "1",
+        },
+        "model": {
+            "app": "clipper-open-editor",
+            "deployed_git_sha": "a" * 40,
+            "deployment_run_id": "1234",
+            "deployment_attempt": "1",
+        },
+    }
+    path = tmp_path / "identities.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    monkeypatch.setenv("CLIPPER_DEPLOYMENT_IDENTITY_FILE", str(path))
+
+
 def _module():
     scripts = str(Path("scripts").resolve())
     if scripts not in sys.path:
@@ -34,6 +56,14 @@ def _module():
 
 
 def _environment(tmp_path: Path, monkeypatch) -> None:
+    # FP-42: the watchdog enforces the committed request's ceilings, so the fixture
+    # supplies one with room to run.
+    request = tmp_path / "acceptance" / "production-run-request.json"
+    request.parent.mkdir(parents=True, exist_ok=True)
+    request.write_text(
+        json.dumps({"max_gpu_seconds": 21600, "max_estimated_usd": 1000}) + "\n",
+        encoding="utf-8",
+    )
     evidence = tmp_path / "source-master.json"
     evidence.write_text(
         json.dumps(
@@ -204,7 +234,15 @@ def _modal(call: _Call):
             assert function in {"run_full_cycle", "acquire_source"}
             return SimpleNamespace(_test_call=call)
 
-    return SimpleNamespace(Function=_Function)
+    # The real SDK exposes its exception types on modal.exception; the watchdog
+    # accepts a terminal confirmation only from those, so the fake needs them.
+    exception_namespace = SimpleNamespace(
+        InputCancellation=InputCancellation,
+        ExecutionError=type("ExecutionError", (RuntimeError,), {}),
+        FunctionTimeoutError=type("FunctionTimeoutError", (RuntimeError,), {}),
+        Error=type("Error", (Exception,), {}),
+    )
+    return SimpleNamespace(Function=_Function, exception=exception_namespace)
 
 
 def test_source_payload_persists_failed_attempt_and_budget_evidence(
@@ -497,7 +535,9 @@ def test_watchdog_escalates_unconfirmed_root_cancellation_to_exact_hard_stop(
     assert summary["root_call_hard_termination_succeeded"] is True
     assert summary["root_call_stopped"] is True
     assert summary["root_call_cancellation_failure"] is None
-    assert summary["budget"]["gpu_seconds"] == pytest.approx(5.0)
+    # FP-42: the poll interval that timed out is charged too, not only the call's
+    # completion, so the ledger covers the whole time the call was active.
+    assert summary["budget"]["gpu_seconds"] >= 5.0
 
 
 def test_watchdog_uses_hard_cancel_ack_when_terminal_confirmation_transport_fails(
@@ -709,3 +749,64 @@ def test_watchdog_cancels_exact_call_if_spy_thread_dies(
         module.run(render=False)
 
     assert call.cancel_args == [False]
+
+
+def test_a_local_exception_does_not_confirm_termination(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """FP-33: an unexpected local exception proves nothing about the remote call."""
+    module = _module()
+    _environment(tmp_path, monkeypatch)
+    monkeypatch.setattr(module, "ModalExecutionSpy", _Spy)
+    monkeypatch.setattr(module.uuid, "uuid4", lambda: SimpleNamespace(hex="e" * 32))
+
+    call = _Call({}, abort_spy=True)
+    # the poll aborts the spy, and the confirmation then raises a local AttributeError
+    polls = {"count": 0}
+
+    def get(*, timeout: float):
+        polls["count"] += 1
+        if polls["count"] == 1:
+            _Spy.instance.abort_reason = "synthetic bad telemetry"
+            raise TimeoutError
+        raise AttributeError("local bug")
+
+    call.get = get
+    monkeypatch.setitem(sys.modules, "modal", _modal(call))
+
+    with pytest.raises(RuntimeError):
+        module.run(render=False)
+
+    # an unconfirmed stop escalates to a hard cancel instead of being reported clean
+    assert call.cancel_args == [False, True]
+    summary = json.loads(
+        (tmp_path / "open-evidence" / "modal-spy-summary.json").read_text(encoding="utf-8")
+    )
+    assert summary["root_call_terminal_confirmed"] is False
+
+
+def test_the_polling_loop_charges_and_stops_at_a_ceiling(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """FP-42: the watchdog's own loop charges each interval and refuses at a ceiling."""
+    module = _module()
+    _environment(tmp_path, monkeypatch)
+    # a ceiling that one poll interval crosses
+    request = tmp_path / "acceptance" / "production-run-request.json"
+    request.write_text(
+        json.dumps({"max_gpu_seconds": 0.5, "max_estimated_usd": 1000}) + "\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(module, "ModalExecutionSpy", _Spy)
+    monkeypatch.setattr(module.uuid, "uuid4", lambda: SimpleNamespace(hex="e" * 32))
+
+    call = _Call({})
+    call.get = lambda *, timeout: (_ for _ in ()).throw(TimeoutError)
+    monkeypatch.setitem(sys.modules, "modal", _modal(call))
+
+    with pytest.raises(module.UsageCeilingExceeded):
+        module.run(render=False)
+
+    # the refusal went through the cancellation barrier, not a clean stop
+    assert call.cancel_args, "the call was not cancelled"
