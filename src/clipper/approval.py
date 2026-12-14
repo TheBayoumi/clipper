@@ -51,6 +51,16 @@ class ApprovalError(ValueError):
     """No current owner approval for this commit."""
 
 
+class UnverifiableEvidence(ApprovalError):
+    """The provider's evidence about a comment cannot be established at all.
+
+    Distinct from a comment that is definitely an edited approval or definitely
+    not a command: those are known facts. This is the case where the record is
+    missing the metadata needed to decide, and a reader that treats it as
+    ordinary would turn unreadable evidence into a silent absence.
+    """
+
+
 @dataclass(frozen=True)
 class Approval:
     approval_id: str
@@ -91,10 +101,10 @@ def _author_id(comment: Mapping[str, object]) -> int:
     """The comment's author, or an error when the author cannot be established."""
     user = comment.get("user")
     if not isinstance(user, Mapping):
-        raise ApprovalError("a comment carries no author metadata")
+        raise UnverifiableEvidence("a comment carries no author metadata")
     value = user.get("id")
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ApprovalError("a comment's author has no numeric account id")
+        raise UnverifiableEvidence("a comment's author has no numeric account id")
     return value
 
 
@@ -137,7 +147,7 @@ def _unedited(comment: Mapping[str, object]) -> bool:
     if "user_content_edits" in comment:
         edits = comment["user_content_edits"]
         if not isinstance(edits, list):
-            raise ApprovalError("the comment's edit history is malformed")
+            raise UnverifiableEvidence("the comment's edit history is malformed")
         if edits:
             return False
         verified = True
@@ -146,7 +156,7 @@ def _unedited(comment: Mapping[str, object]) -> bool:
             return False
         verified = True
     if not verified:
-        raise ApprovalError("the comment's edit history cannot be established")
+        raise UnverifiableEvidence("the comment's edit history cannot be established")
     return True
 
 
@@ -197,10 +207,10 @@ def _scoped(
     on_commit: list[Mapping[str, object]] = []
     for comment in comments:
         if not isinstance(comment, Mapping):
-            raise ApprovalError("a comment record is structurally malformed")
+            raise UnverifiableEvidence("a comment record is structurally malformed")
         commit = comment.get("commit_id")
         if not isinstance(commit, str) or _COMMIT.fullmatch(commit) is None:
-            raise ApprovalError("a comment carries no usable commit identity")
+            raise UnverifiableEvidence("a comment carries no usable commit identity")
         if commit == approved_sha:
             on_commit.append(comment)
     # A comment whose author cannot be established is not the owner's, and it is
@@ -223,9 +233,23 @@ def _groups(owned: list[Mapping[str, object]]) -> list[list[Mapping[str, object]
     return groups
 
 
-def walk(
-    owned: list[Mapping[str, object]], *, owner_id: int, approved_sha: str
-) -> tuple[Approval | None, frozenset[str], bool]:
+@dataclass(frozen=True)
+class WalkResult:
+    """The state the walk leaves, and how much of it rests on readable evidence.
+
+    `blocked` is the authorisation state: a later valid approval clears it.
+    `unverifiable_history` is evidence integrity: once the walk meets a record
+    whose status cannot be established, nothing later makes that record readable,
+    so the flag stays set for the whole evaluation.
+    """
+
+    current: Approval | None
+    invalidations: frozenset[str]
+    blocked: bool
+    unverifiable_history: bool
+
+
+def walk(owned: list[Mapping[str, object]], *, owner_id: int, approved_sha: str) -> WalkResult:
     """Walk the owner's ordered comments.
 
     Returns the live approval, every approval id the walk saw superseded,
@@ -235,6 +259,7 @@ def walk(
     chosen: Approval | None = None
     newly: set[str] = set()
     blocked = False
+    unverifiable = False
     for group in _groups(owned):
         candidates = [c for c in group if _is_command_candidate(_body(c))]
         if len(candidates) > 1:
@@ -256,6 +281,12 @@ def walk(
         if _APPROVE_BODY.fullmatch(body) is not None:
             try:
                 approval = parse_approval(comment, owner_id=owner_id, approved_sha=approved_sha)
+            except UnverifiableEvidence:
+                unverifiable = True
+                if chosen is not None:
+                    newly.add(chosen.approval_id)
+                chosen = None
+                blocked = True
             except ApprovalError:
                 if chosen is not None:
                     newly.add(chosen.approval_id)
@@ -278,7 +309,12 @@ def walk(
             newly.add(chosen.approval_id)
         chosen = None
         blocked = True
-    return chosen, frozenset(newly), blocked
+    return WalkResult(
+        current=chosen,
+        invalidations=frozenset(newly),
+        blocked=blocked,
+        unverifiable_history=unverifiable,
+    )
 
 
 def observed_invalidations(
@@ -292,7 +328,8 @@ def observed_invalidations(
     if not _COMMIT.fullmatch(approved_sha):
         raise ApprovalError("the approved commit is not a full SHA")
     owned = _scoped(comments, owner_id=owner_id, approved_sha=approved_sha)
-    chosen, newly, blocked = walk(owned, owner_id=owner_id, approved_sha=approved_sha)
+    result = walk(owned, owner_id=owner_id, approved_sha=approved_sha)
+    chosen, newly, blocked = result.current, result.invalidations, result.blocked
     if blocked:
         return ApprovalEvaluation(
             None, frozenset(newly), "a newer owner command is malformed or its order is unknown"
@@ -315,9 +352,23 @@ def observed_invalidations(
     return ApprovalEvaluation(chosen, frozenset(newly), None)
 
 
-def walk(
-    owned: list[Mapping[str, object]], *, owner_id: int, approved_sha: str
-) -> tuple[Approval | None, frozenset[str], bool]:
+@dataclass(frozen=True)
+class WalkResult:
+    """The state the walk leaves, and how much of it rests on readable evidence.
+
+    `blocked` is the authorisation state: a later valid approval clears it.
+    `unverifiable_history` is evidence integrity: once the walk meets a record
+    whose status cannot be established, nothing later makes that record readable,
+    so the flag stays set for the whole evaluation.
+    """
+
+    current: Approval | None
+    invalidations: frozenset[str]
+    blocked: bool
+    unverifiable_history: bool
+
+
+def walk(owned: list[Mapping[str, object]], *, owner_id: int, approved_sha: str) -> WalkResult:
     """Walk the owner's ordered comments.
 
     Returns the live approval, every approval id the walk saw superseded,
@@ -327,6 +378,7 @@ def walk(
     chosen: Approval | None = None
     newly: set[str] = set()
     blocked = False
+    unverifiable = False
     for group in _groups(owned):
         candidates = [c for c in group if _is_command_candidate(_body(c))]
         if len(candidates) > 1:
@@ -348,6 +400,12 @@ def walk(
         if _APPROVE_BODY.fullmatch(body) is not None:
             try:
                 approval = parse_approval(comment, owner_id=owner_id, approved_sha=approved_sha)
+            except UnverifiableEvidence:
+                unverifiable = True
+                if chosen is not None:
+                    newly.add(chosen.approval_id)
+                chosen = None
+                blocked = True
             except ApprovalError:
                 if chosen is not None:
                     newly.add(chosen.approval_id)
@@ -370,7 +428,12 @@ def walk(
             newly.add(chosen.approval_id)
         chosen = None
         blocked = True
-    return chosen, frozenset(newly), blocked
+    return WalkResult(
+        current=chosen,
+        invalidations=frozenset(newly),
+        blocked=blocked,
+        unverifiable_history=unverifiable,
+    )
 
 
 def observed_invalidations(
@@ -388,9 +451,23 @@ def observed_invalidations(
     return newly
 
 
-def walk(
-    owned: list[Mapping[str, object]], *, owner_id: int, approved_sha: str
-) -> tuple[Approval | None, frozenset[str], bool]:
+@dataclass(frozen=True)
+class WalkResult:
+    """The state the walk leaves, and how much of it rests on readable evidence.
+
+    `blocked` is the authorisation state: a later valid approval clears it.
+    `unverifiable_history` is evidence integrity: once the walk meets a record
+    whose status cannot be established, nothing later makes that record readable,
+    so the flag stays set for the whole evaluation.
+    """
+
+    current: Approval | None
+    invalidations: frozenset[str]
+    blocked: bool
+    unverifiable_history: bool
+
+
+def walk(owned: list[Mapping[str, object]], *, owner_id: int, approved_sha: str) -> WalkResult:
     """Walk the owner's ordered comments.
 
     Returns the live approval, every approval id the walk saw superseded,
@@ -400,6 +477,7 @@ def walk(
     chosen: Approval | None = None
     newly: set[str] = set()
     blocked = False
+    unverifiable = False
     for group in _groups(owned):
         candidates = [c for c in group if _is_command_candidate(_body(c))]
         if len(candidates) > 1:
@@ -417,6 +495,12 @@ def walk(
         if _APPROVE_BODY.fullmatch(body) is not None:
             try:
                 approval = parse_approval(comment, owner_id=owner_id, approved_sha=approved_sha)
+            except UnverifiableEvidence:
+                unverifiable = True
+                if chosen is not None:
+                    newly.add(chosen.approval_id)
+                chosen = None
+                blocked = True
             except ApprovalError:
                 if chosen is not None:
                     newly.add(chosen.approval_id)
@@ -439,7 +523,12 @@ def walk(
             newly.add(chosen.approval_id)
         chosen = None
         blocked = True
-    return chosen, frozenset(newly), blocked
+    return WalkResult(
+        current=chosen,
+        invalidations=frozenset(newly),
+        blocked=blocked,
+        unverifiable_history=unverifiable,
+    )
 
 
 def observed_invalidations(
@@ -487,6 +576,7 @@ def evaluate_approval(
     chosen: Approval | None = None
     newly: set[str] = set()
     blocked = False
+    unverifiable = False
     for group in _groups(owned):
         candidates = [c for c in group if _is_command_candidate(_body(c))]
         if len(candidates) > 1:
@@ -507,6 +597,12 @@ def evaluate_approval(
         if _APPROVE_BODY.fullmatch(body) is not None:
             try:
                 approval = parse_approval(comment, owner_id=owner_id, approved_sha=approved_sha)
+            except UnverifiableEvidence:
+                unverifiable = True
+                if chosen is not None:
+                    newly.add(chosen.approval_id)
+                chosen = None
+                blocked = True
             except ApprovalError:
                 if chosen is not None:
                     newly.add(chosen.approval_id)

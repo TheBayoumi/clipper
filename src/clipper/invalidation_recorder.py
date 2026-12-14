@@ -73,6 +73,8 @@ class Snapshot:
 
     discovered_commits: frozenset[str]
     discovered_commits: frozenset[str]
+    discovered_commits: frozenset[str]
+    discovered_commits: frozenset[str]
     listings: tuple[Listing, ...]
     discovery_complete: bool
 
@@ -87,6 +89,16 @@ def plan(snapshot: Snapshot, *, owner_id: int) -> tuple[str, ...]:
         raise RecorderError(
             "the repository-wide comment discovery is incomplete; "
             "an uninspected commit is not evidence that it carries no revoke"
+        )
+    inspected = [listing.commit_sha for listing in snapshot.listings]
+    if len(inspected) != len(set(inspected)):
+        raise RecorderError("a commit was listed twice in one snapshot")
+    if frozenset(inspected) != snapshot.discovered_commits:
+        missing = sorted(snapshot.discovered_commits - frozenset(inspected))
+        extra = sorted(frozenset(inspected) - snapshot.discovered_commits)
+        raise RecorderError(
+            "the inspected commits do not match the discovered commits; "
+            f"missing {missing}, unexpected {extra}"
         )
     inspected = [listing.commit_sha for listing in snapshot.listings]
     if len(inspected) != len(set(inspected)):

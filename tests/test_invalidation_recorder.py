@@ -57,8 +57,12 @@ def snapshot(*listings: recorder.Listing, discovery_complete: bool = True) -> re
     )
 
 
-def snapshot(*listings: object, discovery_complete: bool = True) -> recorder.Snapshot:
-    return recorder.Snapshot(listings=tuple(listings), discovery_complete=discovery_complete)  # type: ignore[arg-type]
+def snapshot(*listings: recorder.Listing, discovery_complete: bool = True) -> recorder.Snapshot:
+    return recorder.Snapshot(
+        discovered_commits=frozenset(item.commit_sha for item in listings),
+        listings=tuple(listings),
+        discovery_complete=discovery_complete,
+    )
 
 
 def comment(
