@@ -315,9 +315,7 @@ def run(*, render: bool) -> dict[str, Any]:
     # pipeline, from the same committed request, so both loops stop for one reason.
     from clipper.modal_execution import _load_ceilings
 
-    budget = _UsageLedger(
-        _load_ceilings(Path("acceptance/production-run-request.json"))
-    )
+    budget = _UsageLedger(_load_ceilings(Path("acceptance/production-run-request.json")))
     poll_seconds = _finite_positive_env("CLIPPER_MODAL_SPY_POLL_SECONDS", default="5")
     max_poll_seconds = _finite_positive_env("CLIPPER_MODAL_SPY_MAX_POLL_SECONDS", default="21600")
     barrier_timeout_seconds = _finite_positive_env(

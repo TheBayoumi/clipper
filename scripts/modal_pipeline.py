@@ -1130,7 +1130,10 @@ def dag_execution_lease(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("DAG lease ttl must be finite and within the production timeout")
     # Never use reload to query durability: Modal reload may persist dirty files.
     if action == "read":
-        return {**_identity_answer, "terminal": _dag_committed_terminal(stage_name, cache_key, dag_root)}
+        return {
+            **_identity_answer,
+            "terminal": _dag_committed_terminal(stage_name, cache_key, dag_root),
+        }
 
     artifact_volume.reload()
     key = hashlib.sha256(f"{stage_name}\0{cache_key}".encode()).hexdigest()
