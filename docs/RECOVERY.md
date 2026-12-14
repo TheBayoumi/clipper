@@ -91,3 +91,17 @@ how completeness was judged.
   `tests/test_approval.py` (36), `tests/test_inline_recorder.py` (26),
   `tests/test_modal_execution_spy.py` (16), `tests/test_github_identity_refs.py`
   (11). These are the files still at an older version than the final tree.
+- `tests/test_dag_authoritative_publication.py`: 136 failures to 0. Two causes,
+  both splice damage rather than a behaviour disagreement. Its import line had
+  lost `ANY`, and three assertions still expected `deployment_identity` in a
+  result whose own helper pops it and asserts it separately, so the file was two
+  versions mixed. Source side: `_deployment_identity_record` referenced a local
+  of another function, and the pipeline result carried the identity key twice.
+  Both repaired in `8fa578b5`.
+- `tests/test_approval.py`: the helper called `current_approval` without the
+  `invalidated` ledger that the reviewed source requires, so the helper now takes
+  it with an empty default. 36 failures to 5.
+- Not the answer, recorded so it is not tried again: replaying a larger set of
+  state-building commands (382 instead of 152, ruff calls stripped) produced a
+  worse tree (107 mypy files, 36 errors, 27 collection errors) than the one it
+  replaced. Resetting back to the best commit is what kept that experiment free.
