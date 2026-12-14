@@ -5,7 +5,8 @@ requalified against the reconstructed tree at a812ba56. Stage 4 has five items;
 two of them, FP-28 and FP-43, are closed.
 
 The order below is the reviewed fix order of December 12, recovered from the
-transcript, not the finding numbers. FP-44 follows FP-43 numerically and is not
+transcript, not the finding numbers. Each row carries the test the plan says
+proves it, written before the fix. FP-44 follows FP-43 numerically and is not
 in it.
 
 | Stage | Item | State |
@@ -13,9 +14,9 @@ in it.
 | 1-3 | Contracts as reviewed | Requalified at a812ba56 (0 P1, 0 P2) |
 | 4.1 | FP-28 authority attribution | Closed: pre-root lines refused; authority requires the root call id |
 | 4.2 | FP-43 vision cancellation, repartition, decision evidence | Closed at 16fe76b8, accepted by the review |
-| 4.3 | FP-30 | Open |
-| 4.4 | FP-27 | Open |
-| 4.5 | FP-26 | Open |
+| 4.3 | FP-27 | Open: a failed publication is an explicit degraded state the watchdog records |
+| 4.4 | FP-30 | Open: a terminal seen before its start does not let the barrier pass (needs 4.1, 4.2, both closed) |
+| 4.5 | FP-26 | Open: a remote response cannot overwrite locally established identity |
 | 5 | FP-54 -> FP-22; FP-36 (editorial lifecycle terminality) | Not started, 3 items |
 | 6 | FP-16, FP-25, FP-18, FP-37, FP-21, FP-44, FP-19, FP-51, FP-38, FP-39, FP-40+41, FP-20 (artifact and media binding) | Not started, 12 items |
 | 7 | FP-14 -> FP-13 -> FP-12 -> FP-09 (review gate and push path) | Not started, 4 items |
@@ -24,8 +25,9 @@ in it.
 **Stage 4 is not clear.** Two of its five items are closed. The review's message
 of 14 December said FP-43 was the final Stage 4 entry; that recovery was
 incomplete, and the recovered fix order in the transcript contradicts it:
-Stage 4 is FP-28 -> FP-43 -> FP-30, then FP-27, then FP-26. FP-30, FP-27 and
-FP-26 are open, and Stage 5 starts only after them.
+Stage 4 is FP-28 -> FP-43 -> FP-27 -> FP-30 -> FP-26. FP-27, FP-30 and FP-26 are
+open, and Stage 5 starts only after them. FP-30 needs 4.1 and 4.2 first; both are
+closed, so the order is free to run as written.
 
 A CLEAR that covers two of five items is not evidence that the stage is done.
 Anyone quoting the FP-43 verdict later should read it as: FP-43 closed, Stage 4
