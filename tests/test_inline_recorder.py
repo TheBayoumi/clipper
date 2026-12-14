@@ -38,6 +38,8 @@ class FakeGitHub:
         self.refs = list(refs)
         self.created: list[dict[str, object]] = []
         self.fail_on: set[str] = set()
+        self.fail_post: set[str] = set()
+        self.fail_post: set[str] = set()
 
     def handler(self) -> type[BaseHTTPRequestHandler]:
         fake = self
@@ -79,6 +81,9 @@ class FakeGitHub:
                 length = int(self.headers.get("Content-Length", "0"))
                 payload = json.loads(self.rfile.read(length) or b"{}")
                 ref = payload.get("ref", "")
+                if any(bad in ref for bad in fake.fail_post):
+                    self._send(500, {"message": "boom"})
+                    return
                 if ref in fake.refs:
                     self._send(422, {"message": "already exists"})
                     return
@@ -179,7 +184,9 @@ def test_a_clean_approval_records_no_invalidation(serve: Callable[[FakeGitHub], 
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert [item["ref"] for item in fake.created] == [
-        ref for ref in [item["ref"] for item in fake.created] if ref.startswith("refs/clipper-invalidation-markers/")
+        ref
+        for ref in [item["ref"] for item in fake.created]
+        if ref.startswith("refs/clipper-invalidation-markers/")
     ]
 
 
@@ -236,3 +243,27 @@ def test_an_already_recorded_invalidation_is_not_duplicated(
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "refs/clipper-invalidations/3011223344" not in [item["ref"] for item in fake.created]
+
+
+def test_a_failed_gap_publication_never_refreshes_the_marker(
+    serve: Callable[[FakeGitHub], str], tmp_path: Path
+) -> None:
+    fake = FakeGitHub([comment()], ["refs/clipper-invalidation-markers/1000000000"])
+    fake.fail_post = {"refs/clipper-invalidation-gaps/"}
+
+    result = run_inline(serve(fake), tmp_path)
+
+    assert result.returncode == 1
+    assert [item["ref"] for item in fake.created] == []
+
+
+def test_a_failed_gap_publication_never_refreshes_the_marker(
+    serve: Callable[[FakeGitHub], str], tmp_path: Path
+) -> None:
+    fake = FakeGitHub([comment()], ["refs/clipper-invalidation-markers/1000000000"])
+    fake.fail_post = {"refs/clipper-invalidation-gaps/"}
+
+    result = run_inline(serve(fake), tmp_path)
+
+    assert result.returncode == 1
+    assert [item["ref"] for item in fake.created] == []
