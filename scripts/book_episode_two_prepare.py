@@ -115,8 +115,25 @@ def build_contract(
     return selection, request, plan
 
 
+BRIEF_DIGEST_FIELD = "brief_sha256"
+
+
+def brief_identity(brief: dict[str, Any]) -> str:
+    """The identity of the approved shot briefs, from their own content (FP-18).
+
+    The brief is the artifact a human approved. The render matrix and the cache
+    key are derived from it, so the digest is taken here, at contract time, over
+    every field the render reads, and the seal refuses a brief that no longer
+    matches it.
+    """
+    return timeline.digest(
+        {key: value for key, value in brief.items() if key != BRIEF_DIGEST_FIELD}
+    )
+
+
 def contract(brief: Path, catalog: Path, target: Path) -> None:
     root = load(brief)
+    root[BRIEF_DIGEST_FIELD] = brief_identity(root)
     selection, request, plan = build_contract(root, load(catalog))
     write(target / "selection.json", selection)
     write(target / "director-request.json", request)
@@ -284,7 +301,13 @@ def seal(target: Path) -> None:
         load(target / "voice.json"),
         load(target / "alignment.json"),
     )
-    briefs = load(target / "brief.json")["shot_briefs"]
+    brief = load(target / "brief.json")
+    recorded_brief = brief.get(BRIEF_DIGEST_FIELD)
+    if not isinstance(recorded_brief, str) or not recorded_brief:
+        raise EpisodeTwoError("approved director briefs carry no contract-time identity")
+    if brief_identity(brief) != recorded_brief:
+        raise EpisodeTwoError("approved director briefs changed after the contract was sealed")
+    briefs = brief["shot_briefs"]
     if len(briefs) != len(edl["shots"]):
         raise EpisodeTwoError("sealed shot count differs from approved director briefs")
     for shot, spec in zip(edl["shots"], briefs, strict=True):
@@ -335,7 +358,14 @@ def seal(target: Path) -> None:
                 "duration_seconds": round((end - start) / timeline.RATE, 6),
             }
         )
-    write(target / "render-jobs.json", {"jobs": render_jobs, "edl_fingerprint": edl["fingerprint"]})
+    write(
+        target / "render-jobs.json",
+        {
+            "jobs": render_jobs,
+            "edl_fingerprint": edl["fingerprint"],
+            "brief_sha256": recorded_brief,
+        },
+    )
     print(
         json.dumps(
             {

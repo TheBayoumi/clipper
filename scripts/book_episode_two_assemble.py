@@ -20,6 +20,14 @@ def build_assets(root: Path) -> dict[str, Any]:
         raise editor.AssemblyError("episode-two video requests belong to a different EDL")
     if len(edl["shots"]) != len(renders["jobs"]):
         raise editor.AssemblyError("partial video render cannot be assembled")
+    # FP-18: the render jobs were built from an approved brief. Refuse a job list
+    # whose brief identity is missing, or no longer the one the brief carries.
+    brief = json.loads((source / "brief.json").read_text(encoding="utf-8"))
+    recorded = brief.get("brief_sha256")
+    if not isinstance(recorded, str) or not recorded:
+        raise editor.AssemblyError("approved director briefs carry no contract-time identity")
+    if renders.get("brief_sha256") != recorded:
+        raise editor.AssemblyError("video requests were built from a different brief")
     results: list[dict[str, Any]] = []
     for shot, job in zip(edl["shots"], renders["jobs"], strict=True):
         if shot["id"] != job["id"]:
