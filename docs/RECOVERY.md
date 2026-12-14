@@ -444,3 +444,31 @@ One related path is deliberately unchanged and should be reviewed separately:
 `run()` rather than being recorded. That is resolution, not publication, and it
 fails loudly rather than quietly, so it is outside FP-27's scope.
 
+## FP-30: a terminal seen before its start cannot satisfy the barrier
+
+`production_cycle_terminal` was recorded the moment it arrived and the barrier
+passed on it, with no requirement that the cycle it terminates had been observed
+starting. A terminal that arrives before any other line of its execution is a
+cycle that never started.
+
+The spy now marks the execution started on any line that belongs to it and is not
+the terminal itself, and a terminal that arrives first is a violation: it is not
+recorded as the terminal, the barrier cannot pass, and the run aborts with
+"production terminal seen before its start". `summary()` carries
+`pipeline_cycle_started`.
+
+One existing test changed with the rule, and this is the shape the review has
+accepted before: `test_spy_refuses_a_pipeline_line_from_another_call_of_the_same_execution`
+(FP-28) fed a bare root-call terminal as the only line of its execution, which
+FP-30 now makes a violation. It keeps testing attribution and now gives the
+execution one authoritative line first.
+
+The mutations and the tests they kill:
+- dropping the ordering rule: fails
+  test_a_terminal_seen_before_its_start_does_not_let_the_barrier_pass.
+- keeping the violation but recording the terminal anyway: fails the same test and
+  the barrier assertion in it.
+
+test_a_terminal_after_its_start_still_satisfies_the_barrier is the positive
+control, so the rule cannot pass by refusing every terminal.
+

@@ -88,6 +88,10 @@ class ModalExecutionSpy:
         self._active_vision_generations: dict[str, tuple[str, int | None, int | None, float]] = {}
         self._diagnostic_event_counts: dict[str, int] = {}
         self._terminal_event: dict[str, Any] | None = None
+        # FP-30: a terminal only means something once the cycle it terminates has
+        # started. This is set by the first authoritative pipeline event that is
+        # not the terminal itself.
+        self._pipeline_cycle_started = False
         self._terminal_seen_at: float | None = None
         self._last_scoped_event_at: float | None = None
         self.generation_stall_seconds = (
@@ -745,6 +749,10 @@ class ModalExecutionSpy:
             )
             task = str(compact.get("task") or "")
             violation: str | None = None
+            if name != "production_cycle_terminal":
+                # FP-30: any evidence of this execution that is not the terminal
+                # itself is what makes the terminal's own start observable.
+                self._pipeline_cycle_started = True
 
             if authoritative:
                 self._last_scoped_event_at = observed_at
@@ -789,7 +797,12 @@ class ModalExecutionSpy:
                         self._active_editorial_calls.pop(invocation_id, None)
                         self._recoverable_editorial_results.pop(invocation_id, None)
                 elif name == "production_cycle_terminal":
-                    if self._active_editorial_calls:
+                    if not self._pipeline_cycle_started:
+                        # FP-30: a terminal that arrives before any other
+                        # authoritative line of this execution is a cycle that
+                        # never started, so it cannot satisfy the barrier.
+                        violation = f"production terminal seen before its start: {compact}"
+                    elif self._active_editorial_calls:
                         violation = (
                             "production terminal arrived with active editorial calls: "
                             f"{sorted(self._active_editorial_calls)}"
@@ -1017,6 +1030,7 @@ class ModalExecutionSpy:
             "reconciled_editorial_calls": list(self._reconciled_editorial_calls),
             "active_vision_generations": active_vision,
             "diagnostic_event_counts": self._diagnostic_event_counts,
+            "pipeline_cycle_started": self._pipeline_cycle_started,
             "terminal_seen": self._terminal_event is not None,
             "terminal_event": self._terminal_event,
             "terminal_seen_at_monotonic": self._terminal_seen_at,

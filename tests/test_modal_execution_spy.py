@@ -868,9 +868,17 @@ def test_spy_refuses_a_pipeline_line_from_another_call_of_the_same_execution(
     assert spy.event_counts == {}
     assert spy._terminal_event is None
 
+    # FP-30 makes a bare terminal a cycle that never started, so this test gives
+    # the execution one authoritative line first and keeps testing attribution.
     spy._record(
         "clipper-production-pipeline",
         "2026-08-28T12:00:01Z fc-ROOT "
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_model_ready",'
+        '"placement_policy":"local"}',
+    )
+    spy._record(
+        "clipper-production-pipeline",
+        "2026-08-28T12:00:02Z fc-ROOT "
         'fc-ROOT {"execution_id":"exec-123","event":"production_cycle_terminal","status":"PASS"}',
     )
 
@@ -1040,3 +1048,51 @@ def test_a_publication_that_succeeded_is_not_degraded(
     assert spy.publication_errors == []
     assert spy.summary()["degraded"] is False
     assert "DEGRADED" not in spy._comment_body()
+
+
+def test_a_terminal_seen_before_its_start_does_not_let_the_barrier_pass(tmp_path: Path) -> None:
+    """FP-30: a cycle that never started cannot be reported as one that finished."""
+    module = _module()
+    spy = module.ModalExecutionSpy(
+        ("clipper-open-editor", "clipper-production-pipeline"),
+        tmp_path / "terminal-before-start.ndjson",
+        execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
+    )
+
+    spy._record(
+        "clipper-production-pipeline",
+        'fc-ROOT {"execution_id":"exec-123","event":"production_cycle_terminal","execution_id":"exec-123",'
+        '"status":"PASS","pipeline_status":"SUCCESS"}',
+    )
+
+    assert spy.abort_reason is not None
+    assert "before its start" in spy.abort_reason
+    assert spy.summary()["terminal_seen"] is False
+    assert spy.wait_for_producer_barrier(timeout_seconds=0.1) is False
+
+
+def test_a_terminal_after_its_start_still_satisfies_the_barrier(tmp_path: Path) -> None:
+    """The positive control: the ordering rule does not block a normal cycle."""
+    module = _module()
+    spy = module.ModalExecutionSpy(
+        ("clipper-open-editor", "clipper-production-pipeline"),
+        tmp_path / "terminal-after-start.ndjson",
+        execution_id="exec-123",
+        root_function_call_id="fc-ROOT",
+    )
+
+    spy._record(
+        "clipper-production-pipeline",
+        'fc-ROOT {"execution_id":"exec-123","event":"editorial_model_ready","execution_id":"exec-123",'
+        '"placement_policy":"local"}',
+    )
+    spy._record(
+        "clipper-production-pipeline",
+        'fc-ROOT {"execution_id":"exec-123","event":"production_cycle_terminal","execution_id":"exec-123",'
+        '"status":"PASS","pipeline_status":"SUCCESS"}',
+    )
+
+    assert spy.abort_reason is None
+    assert spy.summary()["terminal_seen"] is True
+    assert spy.wait_for_producer_barrier(timeout_seconds=0.1) is True
