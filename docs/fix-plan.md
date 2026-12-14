@@ -97,6 +97,29 @@ fails on a scope that binds one name twice, and
 missing or a path appears that the manifest does not name. Both run inside the
 suite.
 
+## Redundant invariants: a category, and how to handle one
+
+A redundant invariant is a check whose unsafe state is already refused by another
+check that reaches it first. It is not the same thing as the duplication that
+produced five defects in this repository, where one rule was written in two places
+and one copy was unreachable in the sense of never running. Here both checks run
+and both protect a reachable unsafe state; one of them simply cannot be the check
+that fires.
+
+How to handle one:
+- keep it, because the two invariants protect the state for different reasons and a
+  future change to one should not silently remove the protection;
+- document the overlap where the invariant lives, and name it in the review batch
+  with the mutation that survives and why;
+- do not manufacture an internal-state corruption test whose only purpose is to
+  kill that mutation. A test that reaches into private state to prove a redundant
+  check fires is a test that will break for reasons unrelated to the invariant.
+
+Three cases so far, all ruled the same way by the review: FP-30's terminal-set
+equality, FP-22's endpoint terminal requirement, and FP-22's branch check, which
+is unreachable because producer lifecycles are unique per start so the pairwise
+identity check always fires first.
+
 ## The rules a proving test has to meet
 
 Read these before writing the proof for the next finding. They came from two of
