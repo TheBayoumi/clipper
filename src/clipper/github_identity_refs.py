@@ -10,7 +10,6 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from clipper.identity_store import IdentityError
 
-
 _MAX_BODY_BYTES = 65_536
 
 

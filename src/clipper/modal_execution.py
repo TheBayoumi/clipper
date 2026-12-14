@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-
 import hashlib
 import importlib
 import json
@@ -16,7 +15,6 @@ from pathlib import Path
 from typing import Any
 
 from .brief import load_brief, load_explicit_targets
-from .deployment_identity import require_matching_identity
 from .deployment_identity import require_matching_identity
 from .models import VideoCandidate
 from .rights import assert_campaign_authorized, assert_video_allowed
@@ -891,6 +889,10 @@ def _acquire_remote_source(
                         "gpu_seconds": budget.gpu_seconds - before_gpu,
                     }
                 )
+            raise
+        except UsageCeilingExceeded:
+            # FP-34: a budget refusal is not a failed egress. Trying the next variant
+            # would spend again against a budget that is already exhausted.
             raise
         except UsageCeilingExceeded:
             # FP-34: a budget refusal is not a failed egress. Trying the next variant

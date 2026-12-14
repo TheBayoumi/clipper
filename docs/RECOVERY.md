@@ -137,3 +137,11 @@ how completeness was judged.
   `src/clipper/approval.py`, which is the spliced file still carrying duplicate
   definitions; they are not new defects, they are the same file counted after the
   spy's own errors cleared from the total.
+
+## Third failure mode: a splice that drops an import
+
+`contextlib.suppress` was present in `modal_execution.py` while `import contextlib`
+had been spliced out, so the cancellation barrier died with NameError and the
+failure read as a logic fault in the ceiling check. When a traceback names a
+module or symbol that "should" be imported, check the import block before reading
+the logic.
