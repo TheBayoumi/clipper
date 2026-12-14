@@ -2194,9 +2194,13 @@ def test_the_aggregate_covers_both_dimensions_and_both_accounting_sources(
     assert totals["estimated_usd"] == pytest.approx(0.6)
     # both dimensions are checked, and the money ceiling binds on its own
     assert Ceilings(10.0, 1.0).exceeded_by(totals["gpu_seconds"], totals["estimated_usd"]) == ()
-    budget.charge(5.0, gpu_count=1.0, estimated_usd_per_second=0.1)
-    with pytest.raises(modal_execution.UsageCeilingExceeded, match="max_estimated_usd"):
-        budget.charge(0.1, gpu_count=1.0, estimated_usd_per_second=0.1)
+    # FP-42: the ledger refuses at the charge that crosses a ceiling, naming both
+    # dimensions, rather than deferring the refusal to the next egress.
+    with pytest.raises(modal_execution.UsageCeilingExceeded) as raised:
+        budget.charge(5.0, gpu_count=1.0, estimated_usd_per_second=0.1)
+    assert "max_gpu_seconds" in str(raised.value)
+    assert "max_estimated_usd" in str(raised.value)
+    assert "11.000" in str(raised.value)
 
 
 def test_a_budget_refusal_is_not_retried_on_the_next_egress() -> None:

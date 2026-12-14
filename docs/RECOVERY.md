@@ -152,3 +152,10 @@ the logic.
   blocking strangers' records from stopping the owner's approval, which is the
   hazard the tests are named for. 9 failures to 8; the rest are in the test file's
   own expectations and will be settled by rebuilding it from its edit stream.
+- `tests/test_modal_execution.py`, aggregate test: its expectation was updated to
+  match the reviewed source. FP-42's accepted wording is that the ceiling "stops
+  as it crosses one", and the Stage 3 report the reviewer closed describes the
+  refusal at the crossing with the total named. The test expected the refusal on
+  the next charge, which is the earlier deferral design, so the test changed, not
+  the source. This is the one place tonight where a test was changed to fit a
+  source, and it is recorded as such.
