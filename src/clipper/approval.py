@@ -18,12 +18,14 @@ on its own. The authoriser therefore keeps the append-only ledger in
 `evaluate_approval` reports as `newly_invalidated`. `invalidated` has no default:
 a caller cannot omit the ledger and look like one that read an empty ledger.
 
-Accepted residual risk: an invalidation created and deleted entirely between two
-reads is invisible to this module and to the ledger, so the approval it revoked
-can still be consumed once, later, as if it had never been revoked. Nothing here
-covers that window. Single consumption prevents a second consumption of an
-approval, not the first consumption of one whose revocation was never seen. The
-owner has accepted that residual risk rather than an event-driven ledger.
+Open residual risk, not yet accepted: an invalidation created and deleted
+entirely between two reads is invisible to this module and to the ledger, so the
+approval it revoked can still be consumed once, later, as if it had never been
+revoked. Nothing here covers that window. Single consumption prevents a second
+consumption of an approval, not the first consumption of one whose revocation was
+never seen. The owner has not answered whether he accepts that window or wants an
+event-driven ledger instead, so no finding is closed on the strength of it, and
+the design note records it as open.
 """
 
 from __future__ import annotations
