@@ -386,3 +386,69 @@ def test_the_same_tip_repeated_keeps_the_generation_and_its_timestamp(tmp_path):
     second = observe(store, "dest", BRANCH, "a" * 40)
     assert first["ordinal"] == second["ordinal"] == 1
     assert first["observed_at"] == second["observed_at"]
+
+
+# ---------------------------------------------------------------- review findings I01-I05
+
+
+def test_git_diagnostics_are_never_forwarded(tmp_path):
+    """I01, P5: a refusal names the range, never git's own stderr."""
+    repo, base = _repo(tmp_path)
+    (repo / "README.md").write_text("one\n")
+    head = _commit(repo, "one")
+    store = tmp_path / "v.json"
+    # A remote tip that is not an object here makes rev-list fail.
+    missing_tip = "c" * 40
+    _clear(store, [head])
+    result = _hook(repo, f"HEAD {head} {BRANCH} {missing_tip}\n", store)
+    assert result.returncode == 1
+    assert "fatal" not in result.stderr
+    assert "cannot enumerate" in result.stderr
+
+
+def test_a_frozen_ref_still_records_what_git_reported(tmp_path):
+    """I02: the observation is written whatever the decision is."""
+    repo, base = _repo(tmp_path)
+    (repo / "README.md").write_text("one\n")
+    head = _commit(repo, "one")
+    store = tmp_path / "v.json"
+    identity = destination_identifier("https://example.invalid/r.git", str(repo))
+    from scripts.review_verdicts import open_freeze
+
+    open_freeze(store, "overall review", BRANCH)
+    result = _hook(repo, f"HEAD {head} {BRANCH} {base}\n", store)
+    assert result.returncode == 1
+    assert "frozen" in result.stderr
+    data = load(store)
+    generations = [g for g in data["observations"]["generations"] if g["ref"] == BRANCH]
+    assert generations and generations[-1]["tip"] == base
+    assert receipt_time(data, identity, BRANCH, base) is not None
+
+
+def test_a_whitespace_only_record_is_malformed_not_skipped(tmp_path):
+    """I03: only an entirely empty stream is a legitimate no-op push."""
+    repo, _ = _repo(tmp_path)
+    result = _hook(repo, "   \n", tmp_path / "v.json")
+    assert result.returncode == 1
+    assert "4 non-empty fields" in result.stderr
+
+
+def test_an_invalid_destination_ref_is_refused(tmp_path):
+    """I04: a refs/ prefix is not proof that git accepts the ref."""
+    repo, _base = _repo(tmp_path)
+    (repo / "README.md").write_text("one\n")
+    head = _commit(repo, "one")
+    result = _hook(repo, f"HEAD {head} refs/heads/bad..ref {'b' * 40}\n", tmp_path / "v.json")
+    assert result.returncode == 1
+    assert "not a valid ref" in result.stderr
+
+
+def test_creating_a_ref_subtracts_the_other_reported_tips(tmp_path):
+    """I05: a created ref introduces what the destination's other tips cannot reach."""
+    from scripts.push_gate import introduced_commits
+
+    repo, base = _repo(tmp_path)
+    (repo / "README.md").write_text("one\n")
+    head = _commit(repo, "one")
+    assert introduced_commits(None, head, str(repo), other_tips=[base]) == [head]
+    assert set(introduced_commits(None, head, str(repo), other_tips=[])) == {base, head}

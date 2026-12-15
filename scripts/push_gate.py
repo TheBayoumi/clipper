@@ -88,8 +88,10 @@ def parse_records(text: str) -> list[Record]:
     records: list[Record] = []
     seen: set[str] = set()
     for line in text.split("\n"):
-        if not line.strip():
+        if line == "":
             continue
+        if not line.strip():
+            raise Refusal(f"malformed pre-push record, expected 4 non-empty fields: {line!r}")
         parts = line.split(" ")
         if len(parts) != 4 or any(not field for field in parts):
             raise Refusal(f"malformed pre-push record, expected 4 non-empty fields: {line!r}")
@@ -200,7 +202,12 @@ def is_merge(sha: str, repo: str | None) -> bool:
     return len(result.stdout.split()) > 2
 
 
-def introduced_commits(remote_sha: str | None, local_sha: str, repo: str | None) -> list[str]:
+def introduced_commits(
+    remote_sha: str | None,
+    local_sha: str,
+    repo: str | None,
+    other_tips: list[str] | None = None,
+) -> list[str]:
     """Every commit this push introduces, plus the tip itself.
 
     A successful `rev-list` is not evidence of complete ancestry - a shallow clone
@@ -217,12 +224,17 @@ def introduced_commits(remote_sha: str | None, local_sha: str, repo: str | None)
     if remote_sha is not None:
         result = _git(repo, "rev-list", f"{remote_sha}..{local_sha}")
         if result.returncode != 0:
-            raise Refusal(
-                f"push refused: cannot enumerate {remote_sha}..{local_sha}: {result.stderr.strip()}"
-            )
+            raise Refusal(f"push refused: cannot enumerate the range {remote_sha}..{local_sha}")
         commits = [line.strip() for line in result.stdout.split("\n") if line.strip()]
     else:
-        result = _git(repo, "rev-list", local_sha)
+        # A created ref introduces everything it can reach that the destination's
+        # other reported tips cannot: git's hook input does not enumerate every ref
+        # the destination holds, so this is conservative, not exhaustive.
+        subtract = [tip for tip in (other_tips or []) if tip and tip != local_sha]
+        argv = ["rev-list", local_sha]
+        if subtract:
+            argv += ["--not", *subtract]
+        result = _git(repo, *argv)
         if result.returncode != 0:
             raise Refusal(f"push refused: cannot enumerate the history of {local_sha}")
         commits = [line.strip() for line in result.stdout.split("\n") if line.strip()]
@@ -252,8 +264,9 @@ def changed_paths(base: str, sha: str, repo: str | None) -> list[str]:
         cwd=repo,
     )
     if result.returncode != 0:
-        stderr = result.stderr.decode("utf-8", "replace").strip()
-        raise Refusal(f"push refused: cannot read {base}..{sha}: {stderr}")
+        # P5: git's own diagnostics are never forwarded. They can carry a URL, and
+        # a URL can carry a token; the refusal names the range and nothing else.
+        raise Refusal(f"push refused: cannot read the tree difference {base}..{sha}")
     return [part.decode("utf-8", "replace") for part in result.stdout.split(b"\0") if part]
 
 
@@ -351,22 +364,23 @@ def decide(
     refusals: list[str] = []
     checks: list[str] = []
     for record in records:
-        # P3 first, at the decision instant, before anything is written.
-        try:
-            require_not_frozen(data, record.remote_ref)
-            checks.append(f"P3 {record.remote_ref}")
-        except Refusal as refusal:
-            refusals.append(str(refusal))
-            continue
-
-        # The observation is written whatever the decision is: it records what was
-        # seen, not what was allowed.
+        # The observation is written first and whatever the decision is: it records
+        # what git reported, not what was allowed. Writing it after the freeze check
+        # would lose a tip transition whenever a ref was frozen.
         observe_generation(
             data,
             destination,
             record.remote_ref,
             None if record.remote_sha == ZERO_SHA else record.remote_sha,
         )
+
+        # P3 is still decided at the decision instant.
+        try:
+            require_not_frozen(data, record.remote_ref)
+            checks.append(f"P3 {record.remote_ref}")
+        except Refusal as refusal:
+            refusals.append(str(refusal))
+            continue
 
         if record.local_sha == ZERO_SHA:
             if record.remote_ref == "refs/heads/main":
@@ -401,7 +415,7 @@ def decide(
 def hook(store: Path, remote_label: str, destination: str, stdin_text: str) -> int:
     """The one enforcement path. Returns the process exit code."""
     del remote_label  # a label only; never identity, never printed
-    if not stdin_text.strip():
+    if stdin_text == "":
         # git supplies an empty stream for a no-op push. Nothing moves, so nothing
         # is checked, and that is a success rather than a malformed record.
         print("nothing to check: this push moves no ref")
@@ -412,6 +426,14 @@ def hook(store: Path, remote_label: str, destination: str, stdin_text: str) -> i
         print(str(refusal), file=sys.stderr)
         return 1
     repo = _git(None, "rev-parse", "--show-toplevel").stdout.strip() or None
+    for record in records:
+        check = _git(repo, "check-ref-format", record.remote_ref)
+        if check.returncode != 0:
+            print(
+                f"malformed pre-push record: {record.remote_ref!r} is not a valid ref",
+                file=sys.stderr,
+            )
+            return 1
     identity = destination_identifier(destination, repo)
     try:
         with transaction(store) as data:
