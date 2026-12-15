@@ -883,17 +883,161 @@ reviewer key allowed to appear for the parent, and the parent's entry required t
 the parent, all seven cases behave as designed. Both clarifications are now in the rule
 above rather than only in the probe.
 
+### C. The store can record the reviewers he named, and a verdict says where it came from
+
+This one is not an exploit. It is a gap between the rule and the build: he wrote that
+nothing pushes without three named verdicts, and the store cannot record two of them.
+
+**What the code does now.** The gate requires a CLEAR from each name in
+`REQUIRED_REVIEWERS`, a hardcoded tuple that today holds one name, `chatgpt_web`. It
+never counts distinct reviewer keys. The keys a row may carry are the two in
+`REVIEWERS`: `chatgpt_web` and `open_code_review`. Any other key is refused twice
+over - the CLI's `--reviewer` accepts only those, and the store's schema validates
+every reviewer key against the same list - so a Codex verdict cannot be written, and
+would not decode if it were.
+
+The history is worth recording because it settles what kind of defect this is. The
+first build of this store, after the container reset, carried all three keys -
+`chatgpt_web`, `codex`, `open_code_review` - and required all three by iterating the
+dict. `7d3dd30`, the commit that made the reviewer set two at his instruction, deleted
+the `codex` key while keeping the other two. `403b11b` later made the required set one
+name and did not restore it. So every verdict recorded since the set was cut is a
+`chatgpt_web` verdict by construction, and nothing noticed, because with one reviewer
+required the absence was invisible.
+
+**Provenance is not a record either.** The `model` field is optional and holds
+whatever the caller passed. In the store as it stands: 23 rows carry `"High"` in the
+model field with effort `"high"`, 15 rows carry no model, one carries `"GPT-6.2"`. An
+effort typed into a model field is not evidence of who reviewed anything. And the
+thread cannot supply it either: on 2026-12-15 the page carried no per-message model,
+the conversation endpoint returned 404, and the composer's mode had been switched
+between reading and sending. We could not say which model answered.
+
+**The principle, stated before the schema because the schema follows from it.** A
+verdict records what can be proved and marks the rest unknown. What we can prove: the
+thread, the message, the reply and its digest, the mode and model label captured at
+the moment of sending, and the time. What we cannot prove: which model inside that
+thread produced the text, when the label and the message disagree or the capture is
+missing. A field that must be filled gets guessed; a field that can say `unknown` gets
+the truth. So `unknown` is a legal value in every provenance field, and choosing it is
+part of recording a verdict rather than a failure to.
+
+**Schema delta.** Two, both additive:
+- `REVIEWERS` regains `"codex": "Codex"`, so the third name can be stored.
+- Each verdict row gains a required `provenance` object with seven fields, each a
+  string that is either a value of the right shape or the word `unknown`:
+  `mode` (`codex`, `chatgpt` or `unknown`), `model`, `effort`, `thread`,
+  `reply_digest` (`sha256:` and 64 hex, or `unknown`), `captured_at`, and `capture`
+  (the saved screenshot's path or digest, or `unknown`).
+
+**What stays policy, and must.** `REQUIRED_REVIEWERS` is untouched. Restoring a key is
+schema; what a push must be cleared by is his decision record, and today it is one
+name. A change that made the required set every known key would refuse a store that
+satisfies his rule today, and with the other two reviewers out of quota nothing could
+be pushed at all. That is the mutation below.
+
+**Refusals.**
+- "push refused: the verdict at <sha>/<reviewer> records no provenance; a verdict that
+  cannot say where it came from is not a clearance"
+- "push refused: the provenance at <sha>/<reviewer> does not say <field>; every field is
+  a value or the word unknown, chosen rather than omitted"
+- "push refused: the provenance at <sha>/<reviewer> gives the mode as <value>, which is
+  not one of codex, chatgpt, unknown"
+- "push refused: the verdict at <sha>/<reviewer> records <value> in the model field, and
+  that is an effort, not a model; record it as the effort and mark the model unknown"
+- "push refused: the gate requires a verdict from <name> and knows no such reviewer, so
+  no push could ever be cleared; add the key before the requirement"
+
+The last one replaces an accident. Today the required set being a subset of the known
+keys is held by a test on two constants; a name added to the requirement without a key
+would `KeyError` on the label lookup inside the refusal builder rather than refuse.
+
+**Existing tests, and what happens to them.**
+- `test_the_required_set_is_one_reviewer_by_the_owners_instruction`: survives, and
+  gains the assertion that the known set is the three names.
+- `test_a_reviewer_the_policy_does_not_require_cannot_clear_the_gate`: survives, and
+  becomes the pin for the schema-policy boundary - a codex CLEAR is now storable and
+  still does not clear a push.
+- `test_a_row_with_no_source_or_no_phase_is_refused`,
+  `test_a_field_the_schema_does_not_declare_is_refused`,
+  `test_a_declared_field_with_the_wrong_shape_is_refused`: survive; `provenance` is a
+  declared field now, so it joins the shape cases.
+- Every test that builds a row through `record()`: unchanged in intent, and unchanged
+  in body only because `record()` gains a required `provenance` argument that the
+  `_clear()` helper supplies once. A required argument rather than a default is the
+  point - a default would let a caller record a verdict without ever deciding what it
+  can prove.
+
+**New tests.** Thirteen, in a stub outside the repository, all run.
+1. A `codex` verdict can be recorded. (The rule becomes expressible.)
+2. Restoring the keys does not change what a push needs: a store with codex and
+   open-code-review clearances and no ChatGPT one is still refused, naming ChatGPT.
+3. The required set is still one name, and the known set is three.
+4. A required name with no key is refused with a message, not crashed on.
+5. A row with no provenance is refused.
+6. An effort in the model field is refused.
+7. `unknown` is legal in every field and still clears - so honesty is not a refusal.
+8. A provenance missing one field is refused.
+9. A mode outside the three is refused.
+10. A verdict still needs its verdict and its phase: C adds requirements and relaxes
+    nothing.
+11. Mutation: remove the effort check and test 6 fails.
+12. Mutation: remove the provenance requirement and tests 5, 6, 8 and 9 fail.
+13. Mutation: require every known key and a store that satisfies his rule today is
+    refused.
+
+**The mutation results, quoted.**
+```
+clean:                        13 passed
+no effort check:              FAILED test_an_effort_in_the_model_field_is_refused
+                              1 failed, 12 passed
+no provenance requirement:    FAILED test_a_row_with_no_provenance_is_refused
+                              FAILED test_an_effort_in_the_model_field_is_refused
+                              FAILED test_a_provenance_that_omits_a_field_is_refused
+                              FAILED test_a_mode_that_is_not_one_of_the_three_is_refused
+                              4 failed, 9 passed
+require every known key:      FAILED test_the_requirement_after_the_keys_is_still_one_name
+                              FAILED test_unknown_is_a_legal_provenance_and_still_clears
+                              2 failed, 11 passed
+```
+The provenance mutation takes four tests rather than one, and that is honest rather
+than sloppy: removing the requirement removes every check that reads the object. The
+effort check is the surgical one.
+
+**The evidence standard, which needs no approval and starts now.** Every submission to
+a reviewer is captured at send time - the composer's mode and model label visible in
+the screenshot - and saved beside the reply, with the reply's digest. That is evidence
+gathering, not a gate change, and it is the only part of C that does not wait for his
+word. It also closes the specific hole this section opened: on 2026-12-15 we could not
+say which model produced a verdict, and a capture taken before sending would have
+answered it.
+
+**Is it stricter?** Yes, or identical, at every point. Two more keys means two more
+names a row may carry and no fewer checks; a required provenance object with seven
+required fields is strictly more than an optional model and effort; `unknown` widens
+what an honest row may say without widening what counts as proof; and the requirement
+itself is untouched. Nothing here makes a verdict easier to record than it is today.
+
+**What it costs.** One more argument at every call site that records a verdict, and a
+screenshot per submission. In exchange the gate can express the rule it was built to
+enforce, and a later reader can tell a recorded verdict from a claimed one.
+
 ### Are they separable?
 
-Yes, and the order is A then B. They share the store file but not a code path: A
-changes what P2 reads and adds `tips`; B changes what `classify_commit()` accepts and
-adds a comparison between two decoded stores. Neither needs the other's field, and
-either can be reviewed, mutated and tested on its own. A goes first because it is the
-one that closes a demonstrated exploit; B closes a hole that needs a store-only commit
-and is a fail-closed hardening rather than an exploit anyone has walked through.
+Yes, and the order is A, then B, then C. A changes what P2 reads and adds `tips`; B
+changes what `classify_commit()` accepts and adds a comparison between two decoded
+stores; C changes the reviewer key set and what a verdict row must carry. None needs
+another's field, and each can be reviewed, mutated and tested on its own. A goes first
+because it closes a demonstrated exploit; B closes a hole that needs a store-only
+commit and is fail-closed hardening rather than an exploit anyone has walked through;
+C is not a hole in the same sense at all - it is the store being unable to record the
+rule he wrote - and it is the one that has to land before stage 7 can honestly be
+called done, because until it does the gate cannot express three verdicts.
 
-Neither is written as code here, and neither has been put to the owner. A patch waits
-for his word on H01 and H05, and for the reviewer to write it.
+None of the three is written as code here, and none has been put to the owner. A patch
+waits for his word on H01 and H05, and for the reviewer to write it. C's evidence
+standard - the capture at send time - is the one part in force already, because it
+gathers evidence rather than changing the gate.
 
 ## The partial revert, as the reviewer would build it
 
