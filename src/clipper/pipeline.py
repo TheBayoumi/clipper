@@ -1191,6 +1191,8 @@ def run_pipeline(
             policy["multimodal_policy_review_decision"] = review.decision
             boundary["render_sha256"] = file_sha256(rendered)
             policy["render_sha256"] = file_sha256(rendered)
+            boundary["concept_id"] = plan.concept_id
+            policy["concept_id"] = plan.concept_id
             review_payload["render_sha256"] = file_sha256(rendered)
             manifest.boundary_qc.append(boundary)
             manifest.campaign_policy_qc.append(policy)

@@ -123,6 +123,7 @@ def validate_live_run(
     # FP-38: an accepted clip is the bytes its plan recorded, and every report
     # about it names those same bytes. Counting files is not binding them.
     rendered_digests: dict[str, str] = {}
+    concepts_by_plan: dict[str, str] = {}
     for item in rendered:
         plan_id = str(item.get("plan_id"))
         digest = item.get("render_sha256")
@@ -139,6 +140,7 @@ def validate_live_run(
         if hashlib.sha256(clip.read_bytes()).hexdigest() != digest:
             raise ValueError(f"accepted MP4 does not match the digest its plan recorded: {plan_id}")
         rendered_digests[plan_id] = digest
+        concepts_by_plan[plan_id] = str(item.get("concept_id"))
     if len(rendered_concepts) != rendered_count:
         raise ValueError(
             "dynamic yield must contain at most one accepted output per quality concept"
@@ -243,6 +245,7 @@ def validate_live_run(
             or any(item.get(decision_field) != "PASS" for item in matching)
             or any(
                 str(item.get("render_sha256") or "") != rendered_digests[str(item.get("plan_id"))]
+                or str(item.get("concept_id") or "") != concepts_by_plan[str(item.get("plan_id"))]
                 for item in matching
             )
         ):

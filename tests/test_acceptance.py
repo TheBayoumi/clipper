@@ -60,6 +60,7 @@ def _write_live_run(
         qc.append(
             {
                 "plan_id": plan_id,
+                "concept_id": concept_id,
                 "render_sha256": digest,
                 "status": "PASS",
                 "captions": {
@@ -74,6 +75,7 @@ def _write_live_run(
         boundary_qc.append(
             {
                 "plan_id": plan_id,
+                "concept_id": concept_id,
                 "render_sha256": digest,
                 "decision": "PASS",
                 "multimodal_editorial_review_decision": "PASS",
@@ -82,12 +84,20 @@ def _write_live_run(
         campaign_policy_qc.append(
             {
                 "plan_id": plan_id,
+                "concept_id": concept_id,
                 "render_sha256": digest,
                 "decision": "PASS",
                 "multimodal_policy_review_decision": "PASS",
             }
         )
-        editorial_qc.append({"plan_id": plan_id, "render_sha256": digest, "decision": "PASS"})
+        editorial_qc.append(
+            {
+                "plan_id": plan_id,
+                "concept_id": concept_id,
+                "render_sha256": digest,
+                "decision": "PASS",
+            }
+        )
 
     if status is None:
         status = "SUCCESS" if accepted == eligible else "DEGRADED"
@@ -451,4 +461,15 @@ def test_a_substituted_clip_is_refused(tmp_path: Path) -> None:
     clip.write_bytes(b"an unrelated mp4")
 
     with pytest.raises(ValueError, match="does not match the digest its plan recorded"):
+        validate_live_run(tmp_path)
+
+
+def test_a_report_for_the_right_plan_but_the_wrong_concept_is_refused(tmp_path: Path) -> None:
+    """FP-38: the accepted plan and concept pair must match, not only the media digest."""
+    _write_live_run(tmp_path, eligible=2)
+    manifest = _manifest(tmp_path)
+    manifest["boundary_qc"][0]["concept_id"] = manifest["boundary_qc"][1]["concept_id"]
+    _save_manifest(tmp_path, manifest)
+
+    with pytest.raises(ValueError, match="exactly one PASS boundary-QC"):
         validate_live_run(tmp_path)
