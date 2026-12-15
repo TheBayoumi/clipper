@@ -225,3 +225,24 @@ Authentication used the saved vault item "GitHub token instinct_harness 7d"
 through a credential helper that read the vault's private file inside the push
 command. The token was never printed, echoed or written to a message, and the
 vault file was deleted immediately after the push and its absence confirmed.
+
+CI on the pushed checkpoints, read from the GitHub API against the exact SHA.
+
+`212c405b`: run 49433497285, conclusion **failure**, both matrix legs (`quality
+(3.11)` and `quality (3.12)`) failing at the `Run ruff check .` step. The failure
+was real and was mine: seven lint findings, four of them in files this work
+touched and three that had been in the tree unreported because the local loop
+never ran `ruff check` over the whole repository, only `ruff format`. `mypy` was
+also red on one finding in `verified_review_bytes`, where `review_obj` was typed
+`object` and `.get` was called on it after the isinstance guard had been split.
+
+Fixed forward rather than rewritten: `7434b258` fixes the lint and type findings
+and touches no behaviour, with the affected tests re-run green afterwards
+(`test_inline_recorder`, `test_modal_execution`, `test_ocr_opener_benchmark`,
+`test_character_rig_contract`, `test_wan_keyframe_contract`,
+`test_book_review_identity`, `test_books_chapter_host`). The pushed tip `212c405b`
+was left in place, because the reviewer's rule attaches a verdict to an exact SHA
+and a rewritten tip invalidates it.
+
+`7434b258`: run 49433902890 was still in progress when this was written. Its
+result belongs here as soon as it lands, against that SHA and no other.
