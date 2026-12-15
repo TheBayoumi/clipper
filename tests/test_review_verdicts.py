@@ -212,8 +212,8 @@ def test_a_timestamp_with_no_offset_is_refused(tmp_path):
 def test_timestamps_compare_as_instants_not_as_strings(tmp_path):
     """10:00+02:00 is 08:00 UTC, so it is not after an observation at 09:00 UTC.
 
-    Compared as strings, "2026-12-15T10:00:00+02:00" sorts after
-    "2026-12-15T09:00:00+00:00" and would clear a verdict an hour too early.
+    Compared as strings, "2026-12-14T10:00:00+02:00" sorts after
+    "2026-12-14T09:00:00+00:00" and would clear a verdict an hour too early.
     """
     from scripts.review_verdicts import require_clear_after
 
@@ -222,8 +222,54 @@ def test_timestamps_compare_as_instants_not_as_strings(tmp_path):
         record(store, SHA, reviewer, "CLEAR", source="review thread", phase="post_push")
     data = json.loads(store.read_text())
     for reviewer in REVIEWERS:
-        data[SHA]["verdicts"][reviewer][0]["recorded_at"] = "2026-12-15T10:00:00+02:00"
+        data[SHA]["verdicts"][reviewer][0]["recorded_at"] = "2026-12-14T10:00:00+02:00"
     store.write_text(json.dumps(data))
     with pytest.raises(Refusal):
-        require_clear_after(store, SHA, "post_push", "2026-12-15T09:00:00+00:00")
-    require_clear_after(store, SHA, "post_push", "2026-12-15T07:00:00+00:00")
+        require_clear_after(store, SHA, "post_push", "2026-12-14T09:00:00+00:00")
+    require_clear_after(store, SHA, "post_push", "2026-12-14T07:00:00+00:00")
+
+
+def test_an_out_of_order_history_is_read_by_instant_not_by_position(tmp_path):
+    """A later NOT CLEAR must not be outranked by an earlier CLEAR.
+
+    The history is a JSON array anyone can reorder, so position is not order. A
+    10:00 NOT CLEAR followed by a 09:00 CLEAR used to pass on the strength of the
+    last element alone.
+    """
+    store = tmp_path / "verdicts.json"
+    for reviewer in REVIEWERS:
+        record(store, SHA, reviewer, "CLEAR", source="review thread")
+    data = json.loads(store.read_text())
+    for reviewer in REVIEWERS:
+        data[SHA]["verdicts"][reviewer] = [
+            {
+                "phase": "pre_push",
+                "verdict": "NOT CLEAR",
+                "source": "review thread",
+                "recorded_at": "2026-12-15T10:00:00+00:00",
+            },
+            {
+                "phase": "pre_push",
+                "verdict": "CLEAR",
+                "source": "review thread",
+                "recorded_at": "2026-12-15T09:00:00+00:00",
+            },
+        ]
+    store.write_text(json.dumps(data))
+    with pytest.raises(Refusal):
+        require_clear(store, SHA)
+
+
+def test_a_verdict_stamped_in_the_future_does_not_count(tmp_path):
+    """A fast clock must not approve a push before the review was given."""
+    from scripts.review_verdicts import require_clear_after
+
+    store = tmp_path / "verdicts.json"
+    for reviewer in REVIEWERS:
+        record(store, SHA, reviewer, "CLEAR", source="review thread", phase="post_push")
+    data = json.loads(store.read_text())
+    for reviewer in REVIEWERS:
+        data[SHA]["verdicts"][reviewer][0]["recorded_at"] = "2099-01-01T00:00:00+00:00"
+    store.write_text(json.dumps(data))
+    with pytest.raises(Refusal):
+        require_clear_after(store, SHA, "post_push", "2026-12-15T06:00:00+00:00")

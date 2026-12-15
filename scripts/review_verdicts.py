@@ -193,7 +193,16 @@ def missing(store: Path, sha: str, phase: str = "pre_push") -> list[str]:
         history = [
             row for row in (verdicts.get(reviewer) or []) if row.get("phase", "pre_push") == phase
         ]
-        latest = history[-1]["verdict"] if history else None
+        # The latest verdict is the latest by its own instant, not by its position
+        # in the list: a history is a JSON array anyone can reorder, and reading it
+        # by position lets an earlier CLEAR outrank a later NOT CLEAR.
+        latest = (
+            max(history, key=lambda row: instant(row.get("recorded_at"), where=f"{reviewer} row"))[
+                "verdict"
+            ]
+            if history
+            else None
+        )
         if latest != "CLEAR":
             out.append(reviewer)
     return out
@@ -222,6 +231,7 @@ def require_clear_after(store: Path, sha: str, phase: str, not_before: str) -> N
     data = load(store)
     entry = data.get(sha, {})
     verdicts = entry.get("verdicts", {}) if isinstance(entry, dict) else {}
+    now = datetime.now(UTC)
     absent: list[str] = []
     for reviewer in REVIEWERS:
         rows = [
@@ -230,7 +240,21 @@ def require_clear_after(store: Path, sha: str, phase: str, not_before: str) -> N
             if row["phase"] == phase
             and instant(row.get("recorded_at"), where=f"{store}: {sha}/{reviewer} row") > threshold
         ]
-        if not rows or rows[-1]["verdict"] != "CLEAR":
+        # A verdict stamped after this instant is not evidence that the review
+        # happened before it: it is a clock that disagrees with this one, and a
+        # fast clock would otherwise let a review approve a push before the review
+        # was given. It does not count.
+        rows = [
+            row
+            for row in rows
+            if instant(row.get("recorded_at"), where=f"{store}: {sha}/{reviewer} row") <= now
+        ]
+        latest = (
+            max(rows, key=lambda row: instant(row.get("recorded_at"), where=f"{reviewer} row"))
+            if rows
+            else None
+        )
+        if latest is None or latest["verdict"] != "CLEAR":
             absent.append(reviewer)
     if not absent:
         return
