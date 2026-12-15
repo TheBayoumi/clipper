@@ -515,3 +515,38 @@ def test_a_range_git_cannot_enumerate_does_not_quote_git(tmp_path):
     assert "cannot enumerate" in str(refused.value)
     assert "fatal" not in str(refused.value)
     assert str(tmp_path) not in str(refused.value)
+
+
+def test_a_store_with_an_undeclared_top_level_key_is_refused(tmp_path):
+    """`freze` for `freeze` was accepted and read as unfrozen, then saved back."""
+    store = tmp_path / "v.json"
+    data = _minimal()
+    data["freze"] = {"state": "open", "scope": "*"}
+    _write(store, data)
+    with pytest.raises(Refusal, match="does not declare"):
+        load(store)
+
+
+def test_an_existing_store_missing_a_section_is_refused(tmp_path):
+    """Filling in a missing section would report a healthy empty history over a reset."""
+    store = tmp_path / "v.json"
+    data = _minimal()
+    del data["verdicts"]
+    _write(store, data)
+    with pytest.raises(Refusal, match="missing"):
+        load(store)
+
+
+def test_a_diagnostic_never_prints_the_value_it_rejected(tmp_path):
+    """An undeclared key can be a destination URL, which can carry a token."""
+    store = tmp_path / "v.json"
+    data = _minimal()
+    data["observations"]["generations"] = [
+        {
+            "https://user:sekrit-token@example.invalid/r.git": {"anything": 1},
+        }
+    ]
+    _write(store, data)
+    with pytest.raises(Refusal) as refused:
+        load(store)
+    assert "sekrit-token" not in str(refused.value)

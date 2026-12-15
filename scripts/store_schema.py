@@ -85,17 +85,19 @@ def check(value: Any, spec: Any, where: str) -> None:
         return
     if kind == "literal":
         if value != spec["value"]:
-            raise SchemaRefusal(f"{where}: expected {spec['value']!r}, found {value!r}")
+            raise SchemaRefusal(f"{where}: expected {spec['value']!r}, found {_fingerprint(value)}")
         return
     if kind == "object":
         if not isinstance(value, dict):
             raise SchemaRefusal(f"{where}: expected an object, found {type(value).__name__}")
         declared = set(spec["required"]) | set(spec["optional"])
-        unexpected = set(value) - declared
+        unexpected = sorted(set(value) - declared)
         if unexpected:
-            raise SchemaRefusal(
-                f"{where}: carries {sorted(unexpected)}, which this schema does not declare"
-            )
+            # A key can be data rather than a name - a destination URL used as a map
+            # key can carry a token - so the diagnostic carries its fingerprint and
+            # never the key itself.
+            shown = ", ".join(_fingerprint(key) for key in unexpected)
+            raise SchemaRefusal(f"{where}: carries {shown}, which this schema does not declare")
         missing = set(spec["required"]) - set(value)
         if missing:
             raise SchemaRefusal(f"{where}: missing {sorted(missing)}")

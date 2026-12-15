@@ -246,6 +246,7 @@ def validate(store: Path, data: dict[str, Any]) -> None:
     """The complete schema check, for a store that is about to be written."""
     if data.get("schema") != SCHEMA:
         raise Refusal(f"{store}: refusing to write schema {data.get('schema')!r}")
+    _schema(store, data, STORE_SPEC, "store")
     verdicts = data.get("verdicts")
     if not isinstance(verdicts, dict):
         raise Refusal(f"{store}: verdicts is not an object")
@@ -294,11 +295,14 @@ def load(store: Path) -> dict[str, Any]:
             f"{store} has schema {schema!r}; this gate reads schema {SCHEMA}. "
             "Run the migration; the gate does not migrate on its own"
         )
-    verdicts = data.setdefault("verdicts", {})
-    if not isinstance(verdicts, dict):
-        raise Refusal(f"{store}: verdicts is not an object")
+    # The root is checked like any other section: a store with `freze` for `freeze`
+    # used to be accepted and read as unfrozen, and saved back with the typo intact.
+    # A section that is missing from an existing file is a refusal, not something to
+    # fill in: filling it would report a healthy empty history over a reset.
+    _schema(store, data, STORE_SPEC, "store")
+    verdicts = data["verdicts"]
     _validate_verdicts(store, verdicts)
-    observations = data.setdefault("observations", {"generations": []})
+    observations = data["observations"]
     _validate_observations(store, observations)
     _validate_freeze(store, data.get("freeze"))
     return data
