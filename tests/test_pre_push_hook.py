@@ -109,10 +109,16 @@ def test_a_workflow_only_main_push_passes_the_real_base(tmp_path):
     head = _commit(repo, "workflow")
     store = tmp_path / "verdicts.json"
     _clear(store, head)
+    from scripts.post_push_check import confirmation
+
+    confirmation(store, base, base)
+    import time
+
+    time.sleep(0.01)
     _clear(store, base, phase="post_push")
     result = _hook(repo, f"refs/heads/main {head} refs/heads/main {base}\n", store)
     assert result.returncode == 0, result.stderr
-    assert "carries only" in result.stdout
+    assert "1 ref(s) checked" in result.stdout
 
 
 def test_a_permitted_main_push_still_refuses_an_uncleared_checkpoint(tmp_path):
@@ -177,3 +183,40 @@ def test_a_second_ref_cannot_lend_its_sha_to_the_checkpoint_check(tmp_path):
     assert result.returncode == 1
     assert base in result.stderr
     assert "post_push" in result.stderr
+
+
+def test_the_hook_refuses_a_checkpoint_cleared_only_before_observation(tmp_path):
+    """The regression the review asked for: a phase label is not a fact.
+
+    Both reviewers can record post-push CLEARs for the preceding checkpoint while
+    it is still local. The hook must refuse until the checkpoint has actually been
+    observed on the remote and the verdicts postdate that observation.
+    """
+    import time
+
+    from scripts.post_push_check import confirmation
+    from scripts.review_verdicts import record
+
+    repo, base = _repo(tmp_path)
+    wf = repo / WORKFLOW
+    wf.parent.mkdir(parents=True, exist_ok=True)
+    wf.write_text("name: authorisation\n")
+    head = _commit(repo, "workflow")
+    store = tmp_path / "verdicts.json"
+    _clear(store, head)
+    for reviewer in ("chatgpt_web", "open_code_review"):
+        record(store, base, reviewer, "CLEAR", "recorded before any push", phase="post_push")
+
+    refused = _hook(repo, f"refs/heads/main {head} refs/heads/main {base}\n", store)
+    assert refused.returncode == 1
+    assert "observed" in refused.stderr or "post_push" in refused.stderr
+
+    # Now the checkpoint is observed on the remote, and both reviewers record
+    # again after that moment.
+    confirmation(store, base, base)
+    time.sleep(0.01)
+    for reviewer in ("chatgpt_web", "open_code_review"):
+        record(store, base, reviewer, "CLEAR", "recorded after the push", phase="post_push")
+
+    allowed = _hook(repo, f"refs/heads/main {head} refs/heads/main {base}\n", store)
+    assert allowed.returncode == 0, allowed.stderr

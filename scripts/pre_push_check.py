@@ -21,13 +21,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from scripts.post_push_check import require_post_push_clearance
+from scripts.push_scope_check import DEFAULT_ALLOWED
+from scripts.push_scope_check import Refusal as ScopeRefusal
+from scripts.push_scope_check import check as scope_check
 from scripts.review_freeze import FREEZE_DEFAULT, require_not_frozen
 from scripts.review_freeze import Refusal as FreezeRefusal
 from scripts.review_verdicts import (
     REVIEWERS,
     STORE_DEFAULT,
     Refusal,
-    missing,
     require_clear,
 )
 
@@ -114,15 +117,13 @@ def check(
     # destination's own value: looking the remote up by name can read a different
     # repository when a remote has a separate push URL.
     if prior_sha and prior_sha != ZERO_SHA and prior_sha not in shas:
-        absent = missing(store, prior_sha, phase="post_push")
-        if absent:
-            refusals.append(
-                f"push refused: the checkpoint before this one ({prior_sha}) has no CLEAR "
-                "post_push verdict from "
-                + str(len(absent))
-                + " reviewer(s): "
-                + ", ".join(REVIEWERS[r] for r in absent)
-            )
+        # The same observation-aware test the standalone post-push checker uses.
+        # A phase-only lookup here would let the hook advance past a checkpoint
+        # that the checker itself refuses.
+        try:
+            require_post_push_clearance(store, prior_sha, prior_sha)
+        except Refusal as refusal:
+            refusals.append(f"push refused: the checkpoint before this one. {refusal}")
 
     for sha in shas:
         if not is_commit(sha):
@@ -132,6 +133,48 @@ def check(
             require_clear(store, sha)
         except Refusal as refusal:
             refusals.append(str(refusal))
+    return refusals
+
+
+def hook_mode_refusals(
+    args: argparse.Namespace, records: list[tuple[str, str, str, str]]
+) -> list[str]:
+    """Every refusal for the refs git is about to push, from the raw records.
+
+    The records here are the ones git wrote: nothing was split, rebuilt or
+    normalised in shell, so a malformed line is a refusal rather than a silent
+    skip, and a repeated space cannot turn three fields into four.
+    """
+    refusals: list[str] = []
+    for _local_ref, local_sha, remote_ref, remote_sha in records:
+        branch = (
+            remote_ref[len("refs/heads/") :] if remote_ref.startswith("refs/heads/") else remote_ref
+        )
+        try:
+            require_not_frozen(args.freeze, branch)
+        except FreezeRefusal as refusal:
+            refusals.append(str(refusal))
+            continue
+        if local_sha == ZERO_SHA:
+            if remote_ref == "refs/heads/main":
+                refusals.append(f"push refused: {remote_ref} may not be deleted")
+            continue
+        if remote_ref == "refs/heads/main":
+            base = None if remote_sha == ZERO_SHA else remote_sha
+            try:
+                scope_check(local_sha, "main", base, DEFAULT_ALLOWED)
+            except ScopeRefusal as refusal:
+                refusals.append(str(refusal))
+        refusals.extend(
+            check(
+                args.store,
+                [local_sha],
+                None,
+                branch,
+                [],
+                None if remote_sha == ZERO_SHA else remote_sha,
+            )
+        )
     return refusals
 
 
@@ -146,9 +189,33 @@ def main(argv: list[str] | None = None, stdin_lines: list[str] | None = None) ->
         default=None,
         help="the SHA this ref is replacing, which must have cleared its post-push review",
     )
+    parser.add_argument(
+        "--hook-mode",
+        action="store_true",
+        help="read raw pre-push stdin and check every ref in it, as git supplied it",
+    )
     args = parser.parse_args(argv)
 
     deletions: list[str] = []
+    if args.hook_mode:
+        raw = "".join(stdin_lines) if stdin_lines is not None else sys.stdin.read()
+        try:
+            records = parse_hook_stdin(raw)
+        except Refusal as refusal:
+            print(str(refusal), file=sys.stderr)
+            return 1
+        refusals = hook_mode_refusals(args, records)
+        if refusals:
+            for refusal in refusals:
+                print(refusal, file=sys.stderr)
+            print(
+                "\nthe push is refused. record the verdicts for the exact commit, then push again.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"{len(records)} ref(s) checked: verdicts, freeze, destination scope and checkpoint")
+        return 0
+
     if args.sha:
         shas = list(dict.fromkeys(args.sha))
     else:

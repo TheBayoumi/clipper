@@ -165,6 +165,12 @@ def test_the_checkpoint_comes_from_the_destination_sha_git_supplies(
     head, parent = head_and_parent
     store = tmp_path / "verdicts.json"
     _clear(store, head)
+    from scripts.post_push_check import confirmation
+
+    confirmation(store, parent, parent)
+    import time
+
+    time.sleep(0.01)
     _clear(store, parent, phase="post_push")
     assert main(["--store", str(store), "--sha", head, "--prior-sha", parent]) == 0
     capsys.readouterr()

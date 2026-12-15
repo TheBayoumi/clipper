@@ -98,6 +98,18 @@ def confirmation(store: Path, sha: str, tip: str) -> dict[str, object]:
     return row
 
 
+def require_post_push_clearance(store: Path, sha: str, tip: str) -> None:
+    """The one post-push test both enforcement paths use.
+
+    `tip` is the SHA the remote holds for this commit. The observation is
+    recorded once, the first time that tip is seen, and only verdicts recorded
+    after it count. An absent observation therefore refuses: a review cannot be
+    shown to have happened after a push nobody saw.
+    """
+    row = confirmation(store, sha, tip)
+    require_clear_after(store, sha, "post_push", str(row["observed_at"]))
+
+
 def check(store: Path, sha: str, remote: str, branch: str) -> None:
     tip = remote_tip(remote, branch)
     if tip is None:
@@ -106,9 +118,7 @@ def check(store: Path, sha: str, remote: str, branch: str) -> None:
         raise Refusal(
             f"review would attach to the wrong commit: {remote} has {tip} on {branch}, not {sha}"
         )
-    row = confirmation(store, sha, tip)
-    observed_at = str(row["observed_at"])
-    require_clear_after(store, sha, "post_push", observed_at)
+    require_post_push_clearance(store, sha, tip)
 
 
 def main(argv: list[str] | None = None) -> int:
