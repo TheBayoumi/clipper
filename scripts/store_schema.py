@@ -187,6 +187,30 @@ def valid_ref(ref: str) -> bool:
     return result.returncode == 0
 
 
+# The one value a person has to read as itself: a range of two commit ids, which are
+# fixed-width and cannot carry a credential. Every other value is a digest, and this
+# is the single place that exception is declared.
+SHOWN_EXACTLY = frozenset({"range"})
+
+
+def describe(description: str, **values: object) -> str:
+    """The only way a message in this gate names a value.
+
+    A caller passes the value; the builder decides how it is shown. That is what
+    makes printing a raw value something the code cannot express rather than
+    something a test has to catch: there is no formatting left at the call site.
+    """
+    if not values:
+        return description
+    shown = []
+    for name, value in values.items():
+        label = name.replace("_", " ")
+        shown.append(
+            f"{label} {value}" if name in SHOWN_EXACTLY else f"{label} {fingerprint(value)}"
+        )
+    return f"{description} ({', '.join(shown)})"
+
+
 def fingerprint(value: object) -> str:
     """How a value is named in a message: never its text.
 

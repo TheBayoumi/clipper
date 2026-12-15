@@ -51,6 +51,7 @@ from scripts.review_verdicts import (
     require_not_frozen,
     transaction,
 )
+from scripts.store_schema import describe
 
 # The one path main may carry, from the owner's rule that main stays out of scope
 # except for the authorisation workflow.
@@ -102,7 +103,10 @@ def parse_records(text: str) -> list[Record]:
         local_ref, local_sha, remote_ref, remote_sha = parts
         if not remote_ref.startswith("refs/"):
             raise Refusal(
-                f"pre-push record names {_digest(remote_ref)}, which is not a full destination ref"
+                describe(
+                    "pre-push record names a ref that is not a full destination ref",
+                    remote_ref=remote_ref,
+                )
             )
         for label, sha in (("local", local_sha), ("remote", remote_sha)):
             if sha != ZERO_SHA and not SHA_RE.fullmatch(sha):
@@ -119,8 +123,10 @@ def parse_records(text: str) -> list[Record]:
             )
         if remote_ref in seen:
             raise Refusal(
-                f"two records name {_digest(remote_ref)}; one push cannot both move and "
-                "delete a ref"
+                describe(
+                    "two records name one ref; one push cannot both move and delete it",
+                    remote_ref=remote_ref,
+                )
             )
         seen.add(remote_ref)
         records.append(Record(local_ref, local_sha, remote_ref, remote_sha))
@@ -651,8 +657,10 @@ def hook(store: Path, remote_label: str, destination: str, stdin_text: str) -> i
             for record in records:
                 if _git(repo, "check-ref-format", record.remote_ref).returncode != 0:
                     raise Refusal(
-                        "malformed pre-push record: "
-                        f"{_digest(record.remote_ref)} is not a valid ref"
+                        describe(
+                            "malformed pre-push record: this is not a valid ref",
+                            remote_ref=record.remote_ref,
+                        )
                     )
             observe_reported_tips(data, records, identity)
             prove_ancestry(repo)
