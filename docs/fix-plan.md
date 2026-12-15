@@ -22,7 +22,7 @@ in it.
 | 5.3 | FP-36 | Closed and accepted: the deadline rejects every late return, on both paths |
 | 6.1 | FP-16 | Closed: the shared audio inspection reads the data chunk and holds the file to its declared length |
 | 6.2 | FP-25 | Closed: the plan's audio digest anchors the narration and the render evidence |
-| 6.3-6.12 | FP-18, FP-37, FP-21, FP-44, FP-19, FP-51, FP-38, FP-39, FP-40+41, FP-20 | Not started, 10 items |
+| 6.3-6.12 | FP-18, FP-37, FP-21, FP-44, FP-19, FP-51, FP-38, FP-39, FP-40+41, FP-20 | Closed with the stage: see the correction below |
 | 7 | FP-14 -> FP-13 -> FP-12 -> FP-09 (review gate and push path) | Not started, 4 items |
 | Closeout | Whole-stage review, push, CI green, backup | Not started |
 
@@ -1011,10 +1011,31 @@ HEAD, and `tests/test_book_episode_two_prepare.py` runs 17 tests green, includin
 six that name the plan binding. RECOVERY.md describes FP-18, FP-37, FP-19, FP-21 and
 FP-44 as worked, with reviewer rulings and named regressions.
 
-So the row in this document that says 6.3-6.12 is "Not started, 10 items" is stale for
-at least those five. What I have not established is whether they are *closed* -
-implemented and tested is not the same as accepted by the review, and RECOVERY records
-FP-18 and FP-37 as "partial with narrow follow-ups". The honest state is: five items
-implemented with passing regressions, their acceptance unverified, and the plan's
-table wrong about them. That is worth correcting before anyone quotes 14 items
-remaining as if it were the plan's real position.
+**Corrected, and the answer is in this document already.** The table row above was
+wrong, and the proof is not my reading of the tests - it is the Stage 6 closure section
+further down, which records "Stage 6 CLEAR on the reviewer's verdict, recorded at
+45ba27df: 12 of 12 work items closed". 45ba27df is a real commit on this branch
+(FP-38, 15 December) and an ancestor of HEAD, and the ten items the table called "not
+started" all have their own commits: FP-19 (c34696a, 58d3587, cad62f1), FP-20
+(ce6fe02, 3fe1579, 069db34), FP-21 (48ea31b, d810e54, 1daabd5), FP-38 and FP-39
+(3fe1579, 052395f), FP-40+41 (4edc1c1), FP-44 (830c3c3), FP-51 (72b26b4, cad62f1),
+plus FP-18 and FP-37 in d883145.
+
+So the state of the plan, from the record rather than from the stale row:
+
+| Stage | Items | State | Evidence |
+| --- | --- | --- | --- |
+| 1-3 | contracts | requalified | a812ba56, 0 P1 and 0 P2 |
+| 4 | 5 | closed and accepted | per-item verdicts in this document |
+| 5 | 3 | closed and accepted | Stage 5 CLEAR at 5d99e82c |
+| 6 | 12 | closed and accepted | Stage 6 CLEAR at 45ba27df, 12 of 12 |
+| 7 | 4 (FP-14, FP-13, FP-12, FP-09) | in progress | this work: the gate and the push path |
+| closeout | whole-stage review, push, CI, backup | not started | - |
+
+What that does to the number I gave: 24 numbered items, 20 of them closed and accepted,
+and four remaining plus closeout - not fourteen. The deadline arithmetic is much
+better than I reported an hour ago, and the risk is no longer spread over fourteen
+items: it is concentrated entirely in stage 7, which is the work in flight and the only
+part that has been consuming days. The honest statement is therefore: the plan is
+nearly done on item count, and whether 2 January holds depends on stage 7 finishing,
+not on the volume of work left.
