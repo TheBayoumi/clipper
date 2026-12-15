@@ -381,6 +381,12 @@ The fix in the lost batch was `pip install -e ".[dev,modal]"`, and building the
 environment proved it unsatisfiable: the `modal` extra pins
 `huggingface-hub>=1.24,<2` while `dev`'s `transformers==4.57.3` pins
 `huggingface-hub<1.0`. That install would have failed before a single test ran.
+
+It belongs next to rule seven, as its cousin: an extra's name is not evidence of
+what it installs. The lost fix read as correct - the tests need modal, so install
+the modal extra - and it was unsatisfiable, and the only reason anyone knows that
+is that the environment was built instead of the name trusted. A gate that runs
+the command is worth more than a reading of what the command should do.
 The job now installs `.[dev]` and then `modal==1.5.5` on its own, and the
 `node_modules` symlink is gone so npm owns that directory.
 
