@@ -452,3 +452,28 @@ def test_creating_a_ref_subtracts_the_other_reported_tips(tmp_path):
     head = _commit(repo, "one")
     assert introduced_commits(None, head, str(repo), other_tips=[base]) == [head]
     assert set(introduced_commits(None, head, str(repo), other_tips=[])) == {base, head}
+
+
+def test_a_blank_line_between_records_is_malformed(tmp_path):
+    """I03: an empty stream is a no-op push; a blank line in a stream is a bad record."""
+    repo, _base = _repo(tmp_path)
+    result = _hook(repo, "\n", tmp_path / "v.json")
+    assert result.returncode == 1
+    assert "4 non-empty fields" in result.stderr
+
+
+def test_an_observation_survives_a_refusal_raised_while_deciding(tmp_path):
+    """I02/I12: the record of what git reported must not be lost with the refusal."""
+    repo, base = _repo(tmp_path)
+    (repo / "README.md").write_text("one\n")
+    head = _commit(repo, "one")
+    store = tmp_path / "v.json"
+    identity = destination_identifier("https://example.invalid/r.git", str(repo))
+    _clear(store, [head])
+    # A remote tip that is not an object here makes rev-list refuse mid-decision.
+    result = _hook(repo, f"HEAD {head} {BRANCH} {'c' * 40}\n", store)
+    assert result.returncode == 1
+    data = load(store)
+    generations = [g for g in data["observations"]["generations"] if g["ref"] == BRANCH]
+    assert generations and generations[-1]["tip"] == "c" * 40
+    assert receipt_time(data, identity, BRANCH, "c" * 40) is not None

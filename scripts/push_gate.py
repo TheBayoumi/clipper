@@ -87,9 +87,10 @@ def parse_records(text: str) -> list[Record]:
     """
     records: list[Record] = []
     seen: set[str] = set()
-    for line in text.split("\n"):
-        if line == "":
-            continue
+    # One trailing newline is the record terminator. Any other blank line is a
+    # malformed record: an empty stream is the only legitimate "nothing to check".
+    body = text[:-1] if text.endswith("\n") else text
+    for line in body.split("\n"):
         if not line.strip():
             raise Refusal(f"malformed pre-push record, expected 4 non-empty fields: {line!r}")
         parts = line.split(" ")

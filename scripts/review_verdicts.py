@@ -151,7 +151,16 @@ def transaction(store: Path) -> Iterator[dict[str, Any]]:
     with locked(store):
         data = load(store)
         before = json.dumps(data, sort_keys=True)
-        yield data
+        try:
+            yield data
+        except Refusal:
+            # A refusal is a decision, not a rollback: whatever the body wrote
+            # before refusing - an observation of what git reported - is still the
+            # record of what was seen, and losing it would leave the next push
+            # comparing against nothing.
+            if json.dumps(data, sort_keys=True) != before:
+                save(store, data)
+            raise
         validate(store, data)
         if json.dumps(data, sort_keys=True) != before:
             save(store, data)
