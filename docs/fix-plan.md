@@ -300,3 +300,28 @@ and a rewritten tip invalidates it.
 
 `7434b258`: run 49433902890 was still in progress when this was written. Its
 result belongs here as soon as it lands, against that SHA and no other.
+
+## CI on the pushed checkpoints
+
+Read from the GitHub API against each exact SHA, not from expectation. Times are
+UTC, read at 01:22Z on 15 December.
+
+| SHA | run | state | reading |
+| --- | --- | --- | --- |
+| e95ae78b | 49433491948 | failure | "Book OCR opener benchmark" workflow, 4 of 4 jobs, at the fetch step. Not the quality job. Pre-existing, see below. |
+| 212c405b | 49433497285 | failure | `quality` 3.11 and 3.12, both at `Run ruff check .`. The lint gap the local gate now closes. |
+| 7434b258 | 49433902890 | in progress | fix-forward for the ruff findings and the mypy error in the FP-39 review-bytes path. |
+| 8d7eadda | 49435325981 | in progress | the CI record commit. |
+| 76995af1 | 49436880879 | queued | the local-gate commit and this record. |
+
+The OCR workflow failure is not this branch's work and not this branch's fault.
+`scripts/ocr_opener_benchmark.py:190` reads `manifest["candidates"]`, and the
+manifest it defaults to, `niches/book-source-candidates-v1.json`, has top-level
+keys `schema`, `status` and `books`. There is no `candidates` key, so the fetch
+step dies with `KeyError: 'candidates'` before it ever reaches the SHA-256
+comparison the step is named for. The script never mentions `books` anywhere.
+The same workflow failed the same way on b1d78597 on 7 December, a week before
+this branch's first push, which is what makes it pre-existing rather than a
+regression here. It is recorded as an open finding, not fixed in this commit:
+the fix is a schema decision about which key owns the candidate list, and that
+is not a decision to make inside a gate commit.
