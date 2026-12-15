@@ -24,7 +24,7 @@
             "effort": "high",
             "phase": "pre_push",
             "recorded_at": "2026-12-15T13:08:13.437817+00:00",
-            "source": "Reviewer re-issued CLEAR for 0d8afa1 in the wave 4 re-issue conversation on 2026-12-15, after the fix landed at 8d66ada (a damaged verdict history is damage, and GIT_NO_LAZY_FETCH in gate children). Resolution verdict, not a re-review of the diff: the diff at 0d8afa1 still contains K2-F06, the missing GIT_NO_LAZY_FETCH for gate children. Verified at HEAD before recording: 8d66ada carries the fix, it is a descendant of 0d8afa1, and the gate suites pass (140 tests). Original NOT CLEAR row kept.",
+            "source": "Reviewer re-issued CLEAR for 0d8afa1 in the wave 4 re-issue conversation on 2026-12-15, after the fix landed at 8d66ada (a damaged verdict history is damage, and GIT_NO_LAZY_FETCH in gate children). Resolution verdict, not a re-review of the diff: the diff at 0d8afa1 still contains K2-F06, the missing GIT_NO_LAZY_FETCH for gate children. Verified at HEAD before recording: 8d66ada carries the fix, it is a descendant of 0d8afa1, and the gate suites pass (140 tests). Original NOT CLEAR row kept. Clearance basis, stated so this row is not read as more than it is: the reviewer's own fetch of 8d66ada returned nothing, which it said in its reply, so it cleared on the fix description and test evidence I supplied rather than on its own inspection of that commit.",
             "verdict": "CLEAR"
           }
         ]
@@ -39,7 +39,7 @@
             "model": "High",
             "phase": "pre_push",
             "recorded_at": "2026-12-15T13:10:11.519958+00:00",
-            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording.",
+            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
           }
         ]
@@ -54,7 +54,7 @@
             "model": "High",
             "phase": "pre_push",
             "recorded_at": "2026-12-15T13:10:11.616739+00:00",
-            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording.",
+            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
           }
         ]
@@ -84,7 +84,7 @@
             "model": "High",
             "phase": "pre_push",
             "recorded_at": "2026-12-15T13:10:11.759471+00:00",
-            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording.",
+            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
           }
         ]
@@ -137,7 +137,7 @@
             "model": "High",
             "phase": "pre_push",
             "recorded_at": "2026-12-15T13:10:11.568522+00:00",
-            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording.",
+            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
           }
         ]
@@ -152,7 +152,7 @@
             "model": "High",
             "phase": "pre_push",
             "recorded_at": "2026-12-15T13:10:11.952903+00:00",
-            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording.",
+            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
           }
         ]
@@ -167,7 +167,7 @@
             "model": "High",
             "phase": "pre_push",
             "recorded_at": "2026-12-15T13:10:11.664907+00:00",
-            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording.",
+            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
           }
         ]
@@ -225,7 +225,7 @@
             "model": "High",
             "phase": "pre_push",
             "recorded_at": "2026-12-15T13:10:11.712011+00:00",
-            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording.",
+            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
           }
         ]
@@ -239,7 +239,7 @@
             "effort": "high",
             "phase": "pre_push",
             "recorded_at": "2026-12-15T13:08:13.388840+00:00",
-            "source": "Reviewer re-issued CLEAR for 99ad3dc in the wave 4 re-issue conversation on 2026-12-15, after the fix landed at 8d66ada (a damaged verdict history is damage, and GIT_NO_LAZY_FETCH in gate children). Resolution verdict, not a re-review of the diff: the diff at 99ad3dc still contains K2-F03, the normalisation of a null verdicts field to an empty dictionary. Verified at HEAD before recording: 8d66ada carries the fix, it is a descendant of 99ad3dc, and the gate suites pass (140 tests). Original NOT CLEAR row kept.",
+            "source": "Reviewer re-issued CLEAR for 99ad3dc in the wave 4 re-issue conversation on 2026-12-15, after the fix landed at 8d66ada (a damaged verdict history is damage, and GIT_NO_LAZY_FETCH in gate children). Resolution verdict, not a re-review of the diff: the diff at 99ad3dc still contains K2-F03, the normalisation of a null verdicts field to an empty dictionary. Verified at HEAD before recording: 8d66ada carries the fix, it is a descendant of 99ad3dc, and the gate suites pass (140 tests). Original NOT CLEAR row kept. Clearance basis, stated so this row is not read as more than it is: the reviewer's own fetch of 8d66ada returned nothing, which it said in its reply, so it cleared on the fix description and test evidence I supplied rather than on its own inspection of that commit.",
             "verdict": "CLEAR"
           }
         ]
@@ -254,7 +254,7 @@
             "model": "High",
             "phase": "pre_push",
             "recorded_at": "2026-12-15T13:10:11.857521+00:00",
-            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording.",
+            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
           }
         ]
@@ -283,7 +283,7 @@
             "effort": "high",
             "phase": "pre_push",
             "recorded_at": "2026-12-15T13:08:13.486515+00:00",
-            "source": "Reviewer re-issued CLEAR for ade4ae6 in the wave 4 re-issue conversation on 2026-12-15, after the fix landed at 8d66ada (a damaged verdict history is damage, and GIT_NO_LAZY_FETCH in gate children). Resolution verdict, not a re-review of the diff: the diff at ade4ae6 still contains K2-F06, the missing GIT_NO_LAZY_FETCH for gate children. Verified at HEAD before recording: 8d66ada carries the fix, it is a descendant of ade4ae6, and the gate suites pass (140 tests). Original NOT CLEAR row kept.",
+            "source": "Reviewer re-issued CLEAR for ade4ae6 in the wave 4 re-issue conversation on 2026-12-15, after the fix landed at 8d66ada (a damaged verdict history is damage, and GIT_NO_LAZY_FETCH in gate children). Resolution verdict, not a re-review of the diff: the diff at ade4ae6 still contains K2-F06, the missing GIT_NO_LAZY_FETCH for gate children. Verified at HEAD before recording: 8d66ada carries the fix, it is a descendant of ade4ae6, and the gate suites pass (140 tests). Original NOT CLEAR row kept. Clearance basis, stated so this row is not read as more than it is: the reviewer's own fetch of 8d66ada returned nothing, which it said in its reply, so it cleared on the fix description and test evidence I supplied rather than on its own inspection of that commit.",
             "verdict": "CLEAR"
           }
         ]
@@ -298,7 +298,7 @@
             "model": "High",
             "phase": "pre_push",
             "recorded_at": "2026-12-15T13:10:11.809076+00:00",
-            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording.",
+            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
           }
         ]
@@ -312,7 +312,7 @@
             "effort": "high",
             "phase": "pre_push",
             "recorded_at": "2026-12-15T13:08:13.533857+00:00",
-            "source": "Reviewer re-issued CLEAR for cb3fd30 in the wave 4 re-issue conversation on 2026-12-15, after the fix landed at 8d66ada (a damaged verdict history is damage, and GIT_NO_LAZY_FETCH in gate children). Resolution verdict, not a re-review of the diff: the diff at cb3fd30 still contains K2-F06, the missing GIT_NO_LAZY_FETCH for gate children. Verified at HEAD before recording: 8d66ada carries the fix, it is a descendant of cb3fd30, and the gate suites pass (140 tests). Original NOT CLEAR row kept.",
+            "source": "Reviewer re-issued CLEAR for cb3fd30 in the wave 4 re-issue conversation on 2026-12-15, after the fix landed at 8d66ada (a damaged verdict history is damage, and GIT_NO_LAZY_FETCH in gate children). Resolution verdict, not a re-review of the diff: the diff at cb3fd30 still contains K2-F06, the missing GIT_NO_LAZY_FETCH for gate children. Verified at HEAD before recording: 8d66ada carries the fix, it is a descendant of cb3fd30, and the gate suites pass (140 tests). Original NOT CLEAR row kept. Clearance basis, stated so this row is not read as more than it is: the reviewer's own fetch of 8d66ada returned nothing, which it said in its reply, so it cleared on the fix description and test evidence I supplied rather than on its own inspection of that commit.",
             "verdict": "CLEAR"
           }
         ]
@@ -327,7 +327,7 @@
             "model": "High",
             "phase": "pre_push",
             "recorded_at": "2026-12-15T13:10:12.001636+00:00",
-            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording.",
+            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
           }
         ]
@@ -342,7 +342,7 @@
             "model": "High",
             "phase": "pre_push",
             "recorded_at": "2026-12-15T13:10:11.905054+00:00",
-            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording.",
+            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
           }
         ]
