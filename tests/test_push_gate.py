@@ -393,7 +393,7 @@ def test_the_same_tip_repeated_keeps_the_generation_and_its_timestamp(tmp_path):
 
 def test_git_diagnostics_are_never_forwarded(tmp_path):
     """I01, P5: a refusal names the range, never git's own stderr."""
-    repo, base = _repo(tmp_path)
+    repo, _base = _repo(tmp_path)
     (repo / "README.md").write_text("one\n")
     head = _commit(repo, "one")
     store = tmp_path / "v.json"
