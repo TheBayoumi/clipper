@@ -16,6 +16,21 @@
   },
   "schema": 2,
   "verdicts": {
+    "004d127092de15ce6ed875d59db1bdeea6fb287a": {
+      "sha": "004d127092de15ce6ed875d59db1bdeea6fb287a",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T14:11:49.525285+00:00",
+            "source": "Fresh review, batch 2, commit's own diff attached, no prior findings supplied. Reviewer inspected the attached diffs directly; repository and suite unreachable from its side, so its HEAD dispositions are judgements about the diffs, not executions. Findings: F02, F03, F04, F05, including the IPv6 destination and disabled-promisor questions I asked it to check.",
+            "verdict": "NOT CLEAR"
+          }
+        ]
+      }
+    },
     "02bce4261e2eb1fbdcba79b9f544e0608d807d8f": {
       "sha": "02bce4261e2eb1fbdcba79b9f544e0608d807d8f",
       "verdicts": {
@@ -173,6 +188,21 @@
         ]
       }
     },
+    "409ba1c9f234e73b85d6db31dd944eaa9cd510c8": {
+      "sha": "409ba1c9f234e73b85d6db31dd944eaa9cd510c8",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T14:11:49.625046+00:00",
+            "source": "Fresh review, batch 2, commit's own diff attached, no prior findings supplied. Reviewer inspected the attached diffs directly; repository and suite unreachable from its side, so its HEAD dispositions are judgements about the diffs, not executions. Findings: F11, F12.",
+            "verdict": "NOT CLEAR"
+          }
+        ]
+      }
+    },
     "418162631a855fc5923bc1d4fca8d7f6011182f2": {
       "sha": "418162631a855fc5923bc1d4fca8d7f6011182f2",
       "verdicts": {
@@ -265,6 +295,21 @@
             "phase": "pre_push",
             "recorded_at": "2026-12-15T13:20:09.440844+00:00",
             "source": "Fresh review of the commit's own diff, attached as 65b58f7.diff, in a new conversation; no prior findings supplied. Findings F01 (tests/test_pre_push_hook.py:39-43,51 hardcodes .venv312/bin/python instead of sys.executable) and F02 (the missing-base regression test supplies an all-zero remote SHA and pushes to a path without configuring origin, so it does not reproduce the remote state it claims to test). Both are dead with the deleted test module; F02 leaves open whether the replacement gate preserves the missing-base refusal, which the reviewer could not check. Reviewer stated GitHub returned 404 for the commit and the branch files, so HEAD dispositions rest on the deletion history it was given.",
+            "verdict": "NOT CLEAR"
+          }
+        ]
+      }
+    },
+    "76f37acb373dd9764af1c0d78c4683526aa034a6": {
+      "sha": "76f37acb373dd9764af1c0d78c4683526aa034a6",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T14:11:49.471809+00:00",
+            "source": "Fresh review, batch 2, commit's own diff attached, no prior findings supplied. Reviewer inspected the attached diffs directly; repository and suite unreachable from its side, so its HEAD dispositions are judgements about the diffs, not executions. Findings: F01.",
             "verdict": "NOT CLEAR"
           }
         ]
@@ -402,6 +447,21 @@
         ]
       }
     },
+    "c71b37a9f0e41acde3f1fc46c5a72af7ae6427a6": {
+      "sha": "c71b37a9f0e41acde3f1fc46c5a72af7ae6427a6",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T14:11:49.573359+00:00",
+            "source": "Fresh review, batch 2, commit's own diff attached, no prior findings supplied. Reviewer inspected the attached diffs directly; repository and suite unreachable from its side, so its HEAD dispositions are judgements about the diffs, not executions. Findings: F06, F07, F08, F09, F10.",
+            "verdict": "NOT CLEAR"
+          }
+        ]
+      }
+    },
     "cb3fd309880e5981fdbdc1dfd9b416a762f631a4": {
       "sha": "cb3fd309880e5981fdbdc1dfd9b416a762f631a4",
       "verdicts": {
@@ -412,6 +472,21 @@
             "recorded_at": "2026-12-15T13:08:13.533857+00:00",
             "source": "Reviewer re-issued CLEAR for cb3fd30 in the wave 4 re-issue conversation on 2026-12-15, after the fix landed at 8d66ada (a damaged verdict history is damage, and GIT_NO_LAZY_FETCH in gate children). Resolution verdict, not a re-review of the diff: the diff at cb3fd30 still contains K2-F06, the missing GIT_NO_LAZY_FETCH for gate children. Verified at HEAD before recording: 8d66ada carries the fix, it is a descendant of cb3fd30, and the gate suites pass (140 tests). Original NOT CLEAR row kept. Clearance basis, stated so this row is not read as more than it is: the reviewer's own fetch of 8d66ada returned nothing, which it said in its reply, so it cleared on the fix description and test evidence I supplied rather than on its own inspection of that commit.",
             "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "d2197bb96b05cc2b8c94c11c69f171055bf2580c": {
+      "sha": "d2197bb96b05cc2b8c94c11c69f171055bf2580c",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T14:11:49.677763+00:00",
+            "source": "Fresh review, batch 2, commit's own diff attached, no prior findings supplied. Reviewer inspected the attached diffs directly; repository and suite unreachable from its side, so its HEAD dispositions are judgements about the diffs, not executions. Findings: F13, F14, F15; F15 says the sensitive-name collection in the regression test still excludes sha, so the structural test can pass while a secret survives.",
+            "verdict": "NOT CLEAR"
           }
         ]
       }
