@@ -119,10 +119,14 @@ def test_a_malformed_record_is_refused_rather_than_skipped():
 
 
 def test_an_empty_field_inside_a_four_field_record_is_refused():
-    """A repeated space is not a valid record, however many fields it yields."""
+    """A trailing space leaves four fields, the last one empty.
+
+    The double-space form yields five fields and is already refused by the count
+    check, so it cannot detect a rollback of the empty-field rule. This one does.
+    """
     sha = "d" * 40
-    with pytest.raises(Refusal):
-        parse_hook_stdin(f"refs/heads/a  {sha} refs/heads/a {ZERO}")
+    with pytest.raises(Refusal, match="malformed pre-push record"):
+        parse_hook_stdin(f"refs/heads/a {sha} refs/heads/a ")
 
 
 def test_a_deletion_only_push_does_not_bypass_an_active_freeze(tmp_path, capsys):
