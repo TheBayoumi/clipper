@@ -208,11 +208,6 @@ def _canonical_path(spec: str, repo: str | None) -> str:
         raise Refusal(DESTINATION_UNREADABLE) from None
 
 
-def _canonical_other(spec: str, repo: str | None) -> str:
-    """Section 4's last row: anything else, as given, under its own kind."""
-    return spec
-
-
 # One table, first row that matches decides both the kind and the descriptor.
 # Nothing here trims: a trailing space is part of the string, so it is part of the
 # identity, and two destinations that differ only by one are two identities.
@@ -220,7 +215,6 @@ FORMS: tuple[tuple[str, Callable[[str], bool], Callable[[str, str | None], str]]
     ("url", _looks_like_url, _canonical_url),
     ("ssh", _looks_like_short_form, _canonical_short_form),
     ("path", lambda spec: spec != "", _canonical_path),
-    ("other", lambda spec: True, _canonical_other),
 )
 
 
@@ -354,7 +348,7 @@ def introduced_commits(
         # A created ref introduces everything it can reach that the destination's
         # other reported tips cannot: git's hook input does not enumerate every ref
         # the destination holds, so this is conservative, not exhaustive.
-        subtract = [tip for tip in (other_tips or []) if tip and tip != local_sha]
+        subtract = [tip for tip in (other_tips or []) if tip]
         argv = ["rev-list", local_sha]
         if subtract:
             argv += ["--not", *subtract]
@@ -404,6 +398,7 @@ def _refuse_advance(
     destination: str,
     repo: str | None,
     refusals: list[str],
+    other_tips: list[str] | None = None,
 ) -> list[str]:
     """P1, P2 and P4 for one advancing record. Returns the checks that ran."""
     checks: list[str] = []
@@ -414,7 +409,7 @@ def _refuse_advance(
         refusals.append(f"push refused for {local_sha}: not a commit in this repository")
         return checks
 
-    commits = introduced_commits(remote_sha, local_sha, repo)
+    commits = introduced_commits(remote_sha, local_sha, repo, other_tips)
     try:
         require_clear_in(data, commits)
         checks.append(f"P1 {len(commits)} commit(s)")
@@ -488,6 +483,13 @@ def decide(
     """Refusal texts and the checks that ran, for every record git supplied."""
     refusals: list[str] = []
     checks: list[str] = []
+    # What the destination is reported to hold under its other refs. A created ref
+    # introduces only what those tips cannot reach, and a tip this repository does
+    # not have cannot be subtracted - which leaves more commits to check, the safe
+    # direction, rather than fewer.
+    reported_tips = [
+        r.remote_sha for r in records if r.remote_sha != ZERO_SHA and is_commit(r.remote_sha, repo)
+    ]
     for record in records:
         # The observation is written first and whatever the decision is: it records
         # what git reported, not what was allowed. Writing it after the freeze check
@@ -529,7 +531,7 @@ def decide(
                 )
             continue
 
-        checks.extend(_refuse_advance(data, record, destination, repo, refusals))
+        checks.extend(_refuse_advance(data, record, destination, repo, refusals, reported_tips))
     return refusals, checks
 
 
@@ -550,7 +552,17 @@ def hook(store: Path, remote_label: str, destination: str, stdin_text: str) -> i
     except Refusal as refusal:
         print(str(refusal), file=sys.stderr)
         return 1
-    repo = _git(None, "rev-parse", "--show-toplevel").stdout.strip() or None
+    top = _git(None, "rev-parse", "--show-toplevel")
+    if top.returncode != 0 or not top.stdout.removesuffix("\n"):
+        print(
+            "push refused: this is not inside a work tree, so the repository the gate "
+            "would check cannot be named",
+            file=sys.stderr,
+        )
+        return 1
+    # Only the terminating newline: a worktree directory name may end in a space, and
+    # stripping it would point every later git command at a sibling that may exist.
+    repo: str | None = top.stdout.removesuffix("\n")
     for record in records:
         check = _git(repo, "check-ref-format", record.remote_ref)
         if check.returncode != 0:

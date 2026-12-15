@@ -41,8 +41,8 @@ def _commit(repo: Path, message: str) -> str:
     return _git(repo, "rev-parse", "HEAD")
 
 
-def _repo(tmp_path: Path) -> tuple[Path, str]:
-    repo = tmp_path / "repo"
+def _repo(tmp_path: Path, name: str = "repo") -> tuple[Path, str]:
+    repo = tmp_path / name
     repo.mkdir()
     _git(repo, "init", "-q", "-b", "main")
     _git(repo, "config", "user.email", "t@example.invalid")
@@ -57,9 +57,15 @@ def _repo(tmp_path: Path) -> tuple[Path, str]:
     return repo, base
 
 
-def _hook(repo: Path, stdin: str, store: Path, destination: str = "https://example.invalid/r.git"):
+def _hook(
+    repo: Path,
+    stdin: str,
+    store: Path,
+    destination: str = "https://example.invalid/r.git",
+    label: str = "origin",
+):
     return subprocess.run(
-        ["bash", str(HOOK), "origin", destination],
+        ["bash", str(HOOK), label, destination],
         cwd=repo,
         input=stdin,
         capture_output=True,
@@ -236,6 +242,81 @@ def test_the_hook_refuses_an_unreadable_destination_without_a_traceback(tmp_path
     assert refused.returncode == 1
     assert "cannot be read as a repository" in refused.stderr
     assert "Traceback" not in refused.stderr
+
+
+def test_an_empty_destination_is_refused():
+    """Section 4's table has no row for nothing: a missing destination refuses."""
+    with pytest.raises(Refusal):
+        destination_identifier("")
+
+
+def test_no_git_command_ever_receives_the_destination(tmp_path, monkeypatch):
+    """The destination is hashed, never handed to a program that could resolve or print it."""
+    from scripts import push_gate
+
+    repo, base = _repo(tmp_path)
+    (repo / "README.md").write_text("one\n")
+    head = _commit(repo, "one")
+    store = tmp_path / "v.json"
+    _clear(store, [head])
+    seen: list[list[str]] = []
+    real = push_gate.subprocess.run
+
+    def record(argv, *args, **kwargs):
+        seen.append([str(part) for part in argv])
+        return real(argv, *args, **kwargs)
+
+    monkeypatch.setattr(push_gate.subprocess, "run", record)
+    destination = "gh:owner/secret-repo.git"
+    push_gate.hook(store, "origin", destination, f"HEAD {head} {BRANCH} {base}\n")
+    assert seen, "the hook ran no command at all, so this test would prove nothing"
+    for argv in seen:
+        for part in argv:
+            assert "secret-repo" not in part
+
+
+def test_a_worktree_directory_ending_in_a_space_is_not_trimmed(tmp_path):
+    """The repository is named by git's own answer, minus its newline and nothing else."""
+    repo, base = _repo(tmp_path, name="repo ")
+    (repo / "README.md").write_text("one\n")
+    head = _commit(repo, "one")
+    store = tmp_path / "v.json"
+    identity = destination_identifier("https://example.invalid/r.git", str(repo))
+    _clear(store, [head])
+    _cleared_checkpoint(store, base, identity, BRANCH)
+    result = _hook(repo, f"HEAD {head} {BRANCH} {base}\n", store)
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_remote_label_that_starts_with_a_dash_is_data(tmp_path):
+    """git names the remote; a name beginning with a dash is still a name."""
+    repo, base = _repo(tmp_path)
+    (repo / "README.md").write_text("one\n")
+    head = _commit(repo, "one")
+    store = tmp_path / "v.json"
+    identity = destination_identifier("https://example.invalid/r.git", str(repo))
+    _clear(store, [head])
+    _cleared_checkpoint(store, base, identity, BRANCH)
+    result = _hook(repo, f"HEAD {head} {BRANCH} {base}\n", store, label="-backup")
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_created_ref_beside_an_update_checks_only_what_it_introduces(tmp_path):
+    """I05: the destination's other reported tips are what a created ref is measured against."""
+    repo, base = _repo(tmp_path)
+    (repo / "README.md").write_text("one\n")
+    head = _commit(repo, "one")
+    store = tmp_path / "v.json"
+    identity = destination_identifier("https://example.invalid/r.git", str(repo))
+    _clear(store, [head])
+    # The update's checkpoint: base was seen at the destination and cleared after.
+    _cleared_checkpoint(store, base, identity, "refs/heads/other")
+    result = _hook(
+        repo,
+        f"HEAD {head} refs/heads/other {base}\nHEAD {head} refs/heads/new {ZERO}\n",
+        store,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 # ---------------------------------------------------------------- P1
@@ -537,6 +618,8 @@ def test_creating_a_ref_subtracts_the_other_reported_tips(tmp_path):
     head = _commit(repo, "one")
     assert introduced_commits(None, head, str(repo), other_tips=[base]) == [head]
     assert set(introduced_commits(None, head, str(repo), other_tips=[])) == {base, head}
+    # A tip equal to this one still subtracts: the destination already holds it.
+    assert introduced_commits(None, head, str(repo), other_tips=[head]) == [head]
 
 
 def test_a_blank_line_between_records_is_malformed(tmp_path):

@@ -28,4 +28,4 @@ fi
 
 # git's arguments are passed through untouched. The gate parses the records itself.
 exec "$python_bin" "$repo_root/scripts/push_gate.py" "${store_args[@]}" \
-    --remote-label "$1" --destination "$2"
+    --remote-label="$1" --destination="$2"

@@ -289,3 +289,53 @@ exception reach stderr as a traceback.
 
 Each was applied to the file, the named test run, and the file restored from a
 copy with the restore verified by sha256.
+
+## I01, I05 and the hook's three defects, 15 December 2026
+
+**I01, the recording CLI forwarded git's diagnostics.** The gate path was fixed
+first; `_commits_in_range` in `scripts/review_verdicts.py` was not, and it built
+its refusal from `result.stderr`. A `record_range` that fails now says which range
+it could not enumerate and nothing else: git's diagnostics can quote a path, a URL
+or a remote, and this message is printed.
+
+**I05, the other reported tips never reached the enforcement path.** A created ref
+introduces only what the destination's other reported tips cannot reach, and
+`decide()` was calling `introduced_commits` without them, so creating a branch
+beside an update demanded verdicts for the update's whole history. The tips now
+come from the same records, a tip equal to this one included - the destination
+already holds it, so it subtracts - and a tip this repository does not have is
+left out rather than passed on, which leaves more commits to check, the safe
+direction. The unit test alone would not have caught this: the wiring is what was
+missing, so the test is a two-record hook run.
+
+**The worktree directory ending in a space.** Recorded here as its own finding,
+not as part of destination identity, which never trimmed anything. The hook asked
+git for the top level and stripped the answer, so a directory named `repo ` became
+`repo` and every later git command ran in a sibling that may not exist. Only the
+terminating newline is removed now, and a top level git will not name is a refusal
+rather than a `None`.
+
+**A remote label beginning with a dash.** The hook passed `--remote-label "$1"`,
+and argparse reads a value that begins with a dash as an option, so a remote named
+`-backup` was rejected before any ref was checked. Both values are bound with `=`.
+
+**The empty destination.** Section 4's table has no row for nothing, and nothing
+is what an empty `$2` is: it refuses. Every other string is classified as a URL,
+an SSH short form or a path and hashed, including forms the table does not name,
+because identical strings are one identity and different strings are two, so an
+opaque form cannot merge two repositories. The condition that makes accepting
+them safe is that the destination is never handed to a program and never printed,
+and it is pinned: one test runs the whole hook with `subprocess.run` recorded and
+asserts that no command it ran received any part of the destination string.
+
+| Mutation applied | Test | Result |
+| git's stderr put back into the range refusal | `test_a_range_git_cannot_enumerate_does_not_quote_git` | failed |
+| the other reported tips not passed to `introduced_commits` | `test_a_created_ref_beside_an_update_checks_only_what_it_introduces` | failed |
+| a tip equal to this one filtered out of the subtraction | `test_creating_a_ref_subtracts_the_other_reported_tips` | failed |
+| `strip()` restored on git's answer | `test_a_worktree_directory_ending_in_a_space_is_not_trimmed` | failed |
+| the hook's arguments space-separated again | `test_a_remote_label_that_starts_with_a_dash_is_data` | failed |
+| an accepting row put back for the empty string | `test_an_empty_destination_is_refused` | failed |
+| the destination passed to a git command | `test_no_git_command_ever_receives_the_destination` | failed |
+
+Each was applied to the file, the named test run, and the file restored from a
+copy with the restore verified by sha256.

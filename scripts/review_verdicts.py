@@ -828,7 +828,9 @@ def _commits_in_range(base: str, tip: str, repo: str | None) -> list[str]:
         cwd=repo,
     )
     if result.returncode != 0:
-        raise Refusal(f"cannot enumerate {base}..{tip}: {result.stderr.strip()}")
+        # P5: a refusal names the range and nothing git said about it. Git's own
+        # diagnostics can quote a path, a URL or a remote, and this message is printed.
+        raise Refusal(f"cannot enumerate {base}..{tip}")
     commits = [line.strip() for line in result.stdout.split("\n") if line.strip()]
     if tip not in commits:
         commits.append(tip)

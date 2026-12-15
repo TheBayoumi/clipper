@@ -498,3 +498,20 @@ def test_a_declared_field_with_the_wrong_shape_is_refused(tmp_path):
     _write(store, data)
     with pytest.raises(Refusal, match="expected a list"):
         load(store)
+
+
+def test_a_range_git_cannot_enumerate_does_not_quote_git(tmp_path):
+    """I01: the recording CLI names the range, never git's own diagnostics."""
+    with pytest.raises(Refusal) as refused:
+        record_range(
+            tmp_path / "v.json",
+            "c" * 40,
+            "d" * 40,
+            sorted(REVIEWERS)[0],
+            "CLEAR",
+            "thread",
+            repo=str(tmp_path),
+        )
+    assert "cannot enumerate" in str(refused.value)
+    assert "fatal" not in str(refused.value)
+    assert str(tmp_path) not in str(refused.value)
