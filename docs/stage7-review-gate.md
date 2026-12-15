@@ -243,3 +243,49 @@ restored from a copy with the restore verified by sha256. The four "fell through
 lines are the honest result: with its own probe removed, the gate does not become
 permissive, it refuses later and for a different reason, and the test catches that
 because it asserts the ancestry refusal rather than refusal in general.
+
+## Destination identity: one table, 15 December 2026
+
+I16, I13 and I20 are one class, not three: a destination written one way not
+being recognised as the destination written another. Section 4 of the design is
+now one table in `scripts/push_gate.py`. Each string git hands the hook as `$2`
+takes exactly one row, and the row decides the kind and the descriptor that are
+hashed:
+
+| Form | Recognised as | Descriptor |
+| an alias with an `insteadOf` mapping | rewritten first, then classified | the expansion |
+| `scheme://…` | `url` | scheme and host lowercased, userinfo, port, path, query and fragment kept |
+| `user@host:path` | `ssh` | as given |
+| `host:path` (no user) | `ssh` | as given |
+| absolute path | `path` | resolved, realpath |
+| relative path | `path` | resolved against the repository's top level, realpath |
+| anything else (an empty string) | `other` | as given |
+
+Two fixes in the table rather than at the call sites: `host:repo.git` is now a
+remote instead of falling through to the filesystem, which is how it used to
+collide with `./host:repo.git`; and a URL keeps its fragment, because git's file
+transport reads `#` as part of the path, so `file:///srv/repo#one.git` and
+`file:///srv/repo#two.git` are two repositories and used to be one identity.
+
+Nothing in the table trims. A trailing space stays in the descriptor, so it stays
+in the identity, and two destinations that differ only by one are two
+destinations. That is the whole of the trailing-space answer: the table never
+silently edits a string it was given.
+
+A destination the table cannot read is refused with a fixed message that says
+nothing about it - a URL that `urlsplit` rejects can quote the whole netloc,
+userinfo included - and the hook now catches that refusal instead of letting the
+exception reach stderr as a traceback.
+
+| Mutation applied | Test | Result |
+| the short form requires a user again | `test_a_short_form_without_a_user_is_not_a_local_path` | failed |
+| the fragment dropped again | `test_a_fragment_is_part_of_a_file_url_identity` | failed |
+| the string trimmed before classification | `test_a_destination_is_never_trimmed` | failed |
+| the query dropped | `test_a_port_and_a_query_stay_in_the_identity` | failed |
+| `insteadOf` no longer applied | `test_an_alias_and_its_expansion_are_one_destination` | failed |
+| the parse refusal replaced by the bare `urlsplit` | `test_an_unreadable_destination_is_refused_without_being_printed` | failed |
+| the path resolved against the process, not the repository | `test_a_relative_path_from_two_repositories_is_two_destinations` | failed |
+| the hook's catch removed | `test_the_hook_refuses_an_unreadable_destination_without_a_traceback` | failed |
+
+Each was applied to the file, the named test run, and the file restored from a
+copy with the restore verified by sha256.

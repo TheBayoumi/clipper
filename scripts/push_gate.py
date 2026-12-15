@@ -30,6 +30,7 @@ import hashlib
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -56,8 +57,6 @@ from scripts.review_verdicts import (
 MAIN_ALLOWED: tuple[str, ...] = (".github/workflows/production-authorisation.yml",)
 
 SHA_RE = re.compile(r"[0-9a-f]{40}")
-SCP_STYLE = re.compile(r"^[^/@\s]+@[^/:\s]+:")
-DESTINATION_LABEL = "the push destination"
 
 
 # --------------------------------------------------------------------------
@@ -126,42 +125,122 @@ def parse_records(text: str) -> list[Record]:
 # destination identity
 
 
+DESTINATION_UNREADABLE = (
+    "push refused: the push destination cannot be read as a repository this gate can "
+    "name. Nothing about it is printed, because it may carry a credential."
+)
+
+
+def _instead_of(spec: str, repo: str | None) -> str:
+    """Git's own rewrite: `url.<base>.insteadOf` maps a prefix to a base.
+
+    An alias and the URL it expands to are one destination, and git treats them as
+    one, so the gate does too. Longest prefix wins, as in git. A missing or
+    unreadable config is no rewrite rather than a refusal: the alias then stands as
+    the string it was given, which is still one identity per string.
+    """
+    result = _git(repo, "config", "--get-regexp", r"^url\..*\.insteadof$")
+    if result.returncode != 0:
+        return spec
+    best_prefix = ""
+    best_base = ""
+    for line in result.stdout.splitlines():
+        key, _, prefix = line.partition(" ")
+        if not key or not prefix:
+            continue
+        base = key[len("url.") : -len(".insteadof")]
+        if spec.startswith(prefix) and len(prefix) > len(best_prefix):
+            best_prefix, best_base = prefix, base
+    return best_base + spec[len(best_prefix) :] if best_prefix else spec
+
+
+def _looks_like_url(spec: str) -> bool:
+    scheme, sep, _ = spec.partition("://")
+    return bool(sep) and bool(scheme)
+
+
+def _looks_like_short_form(spec: str) -> bool:
+    """Git's own rule: a colon before any slash is an SSH short form, user or not.
+
+    `host:repo.git` without a user is as much a remote as `user@host:repo.git`, and
+    reading it as a local path is how it would otherwise collide with `./host:repo.git`.
+    """
+    if "://" in spec or spec.startswith("/"):
+        return False
+    head, sep, path = spec.partition(":")
+    return bool(sep) and bool(path) and bool(head) and "/" not in head
+
+
+def _canonical_url(spec: str, repo: str | None) -> str:
+    try:
+        parts = urlsplit(spec)
+    except ValueError:
+        raise Refusal(DESTINATION_UNREADABLE) from None
+    userinfo, _, hostport = parts.netloc.rpartition("@")
+    host, _, port = hostport.partition(":")
+    if (not host and parts.scheme.lower() != "file") or (port and not port.isdigit()):
+        # A URL with no host is malformed unless it is the local transport, where
+        # `file:///path` is the whole of it.
+        raise Refusal(DESTINATION_UNREADABLE)
+    netloc = (userinfo + "@" if userinfo else "") + host.lower()
+    if port:
+        netloc += ":" + port
+    descriptor = f"{parts.scheme.lower()}://{netloc}{parts.path}"
+    if parts.query:
+        descriptor += "?" + parts.query
+    if parts.fragment:
+        # Git's file transport reads `#` as part of the path, so dropping it would
+        # give two different repositories one identity.
+        descriptor += "#" + parts.fragment
+    return descriptor
+
+
+def _canonical_short_form(spec: str, repo: str | None) -> str:
+    """Kept as given: the design gives the short form its own kind and its own text."""
+    return spec
+
+
+def _canonical_path(spec: str, repo: str | None) -> str:
+    base = Path(repo) if repo else Path.cwd()
+    try:
+        return str(Path(spec).resolve()) if spec.startswith("/") else str((base / spec).resolve())
+    except OSError:
+        raise Refusal(DESTINATION_UNREADABLE) from None
+
+
+def _canonical_other(spec: str, repo: str | None) -> str:
+    """Section 4's last row: anything else, as given, under its own kind."""
+    return spec
+
+
+# One table, first row that matches decides both the kind and the descriptor.
+# Nothing here trims: a trailing space is part of the string, so it is part of the
+# identity, and two destinations that differ only by one are two identities.
+FORMS: tuple[tuple[str, Callable[[str], bool], Callable[[str, str | None], str]], ...] = (
+    ("url", _looks_like_url, _canonical_url),
+    ("ssh", _looks_like_short_form, _canonical_short_form),
+    ("path", lambda spec: spec != "", _canonical_path),
+    ("other", lambda spec: True, _canonical_other),
+)
+
+
 def destination_identifier(spec: str, repo: str | None = None) -> str:
     """A stable, opaque identity for the destination, with nothing printable in it.
 
-    The descriptor keeps every component that can select a repository - userinfo,
-    port, path and query - because treating two repositories as one identity reuses
-    a clearance across them, while treating one repository as two only costs an
-    extra review. The kind is part of the hash, so a path, a URL and an SSH short
-    form can never collide.
+    Section 4 of the design, as one table: a URL, an SSH short form with or without
+    a user, a local path (absolute or relative), an alias resolved through
+    `insteadOf`, and anything else as given. The kind is part of the hash, so no two
+    kinds collide, and the descriptor keeps every component that can select a
+    repository - userinfo, port, path, query, fragment - because treating two
+    repositories as one identity reuses a clearance across them, while treating one
+    repository as two only costs an extra review.
     """
-    if "://" in spec:
-        parts = urlsplit(spec)
-        scheme = parts.scheme.lower()
-        userinfo, _, hostport = parts.netloc.rpartition("@")
-        host, _, port = hostport.partition(":")
-        netloc = (userinfo + "@" if userinfo else "") + host.lower()
-        if port:
-            netloc += ":" + port
-        kind = "url"
-        descriptor = f"{scheme}://{netloc}{parts.path}"
-        if parts.query:
-            descriptor += "?" + parts.query
-    elif SCP_STYLE.match(spec):
-        kind = "ssh"
-        descriptor = spec
-    else:
-        kind = "path"
-        base = Path(repo) if repo else Path.cwd()
-        descriptor = (
-            str((base / spec).resolve()) if not spec.startswith("/") else str(Path(spec).resolve())
-        )
-    return hashlib.sha256((kind + "\n" + descriptor).encode("utf-8")).hexdigest()
-
-
-def label(spec: str) -> str:
-    """How the destination is named in a message: never the argument itself."""
-    return DESTINATION_LABEL
+    spec = _instead_of(spec, repo)
+    for kind, matches, canonicalise in FORMS:
+        if matches(spec):
+            descriptor = canonicalise(spec, repo)
+            return hashlib.sha256((kind + "\n" + descriptor).encode("utf-8")).hexdigest()
+    raise Refusal(DESTINATION_UNREADABLE)
 
 
 # --------------------------------------------------------------------------
@@ -480,7 +559,11 @@ def hook(store: Path, remote_label: str, destination: str, stdin_text: str) -> i
                 file=sys.stderr,
             )
             return 1
-    identity = destination_identifier(destination, repo)
+    try:
+        identity = destination_identifier(destination, repo)
+    except Refusal as refusal:
+        print(str(refusal), file=sys.stderr)
+        return 1
     try:
         prove_ancestry(repo)
     except Refusal as refusal:

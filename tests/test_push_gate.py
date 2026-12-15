@@ -153,6 +153,91 @@ def test_a_path_a_url_and_an_ssh_form_never_collide():
     assert len({path, url, ssh}) == 3
 
 
+def test_a_short_form_without_a_user_is_not_a_local_path(tmp_path):
+    """`host:repo.git` is a remote. Read as a path it would collide with ./host:repo.git."""
+    repo, _ = _repo(tmp_path)
+    assert destination_identifier("host:repo.git", str(repo)) != destination_identifier(
+        "./host:repo.git", str(repo)
+    )
+
+
+def test_a_short_form_with_and_without_a_user_stay_apart(tmp_path):
+    repo, _ = _repo(tmp_path)
+    assert destination_identifier("git@host:repo.git", str(repo)) != destination_identifier(
+        "host:repo.git", str(repo)
+    )
+
+
+def test_a_fragment_is_part_of_a_file_url_identity():
+    """Git's file transport reads `#` as part of the path, so it selects a repository."""
+    one = destination_identifier("file:///srv/repo#one.git")
+    two = destination_identifier("file:///srv/repo#two.git")
+    plain = destination_identifier("file:///srv/repo")
+    assert len({one, two, plain}) == 3
+
+
+def test_a_destination_is_never_trimmed():
+    """A trailing space is part of the string, so it is part of the identity."""
+    assert destination_identifier("https://host/r.git ") != destination_identifier(
+        "https://host/r.git"
+    )
+
+
+def test_a_port_and_a_query_stay_in_the_identity():
+    base = destination_identifier("https://host/r.git")
+    assert destination_identifier("https://host:8443/r.git") != base
+    assert destination_identifier("https://host/r.git?x=1") != base
+    assert destination_identifier("https://host/r.git?x=1") != destination_identifier(
+        "https://host/r.git?x=2"
+    )
+
+
+def test_an_alias_and_its_expansion_are_one_destination(tmp_path):
+    """git resolves `insteadOf` before it picks a transport, so the gate does too."""
+    repo, _ = _repo(tmp_path)
+    _git(repo, "config", "url.git@github.com:.insteadOf", "gh:")
+    alias = destination_identifier("gh:owner/repo.git", str(repo))
+    expanded = destination_identifier("git@github.com:owner/repo.git", str(repo))
+    other = destination_identifier("gh:owner/other.git", str(repo))
+    assert alias == expanded
+    assert other != alias
+
+
+def test_a_relative_path_from_two_repositories_is_two_destinations(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    first, _ = _repo(tmp_path / "a")
+    second, _ = _repo(tmp_path / "b")
+    assert destination_identifier("../remote.git", str(first)) != destination_identifier(
+        "../remote.git", str(second)
+    )
+
+
+def test_an_unreadable_destination_is_refused_without_being_printed():
+    spec = "https://[::1/r.git"
+    with pytest.raises(Refusal) as refused:
+        destination_identifier(spec)
+    assert str(refused.value).startswith("push refused: the push destination cannot be read")
+    assert spec not in str(refused.value)
+
+
+def test_the_hook_refuses_an_unreadable_destination_without_a_traceback(tmp_path):
+    repo, base = _repo(tmp_path)
+    (repo / "README.md").write_text("one\n")
+    head = _commit(repo, "one")
+    store = tmp_path / "v.json"
+    _clear(store, [head])
+    refused = _hook(
+        repo,
+        f"HEAD {head} {BRANCH} {base}\n",
+        store,
+        destination="https://[::1/r.git",
+    )
+    assert refused.returncode == 1
+    assert "cannot be read as a repository" in refused.stderr
+    assert "Traceback" not in refused.stderr
+
+
 # ---------------------------------------------------------------- P1
 
 
