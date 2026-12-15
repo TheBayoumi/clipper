@@ -834,3 +834,92 @@ and is a fail-closed hardening rather than an exploit anyone has walked through.
 
 Neither is written as code here, and neither has been put to the owner. A patch waits
 for his word on H01 and H05, and for the reviewer to write it.
+
+## The partial revert, as the reviewer would build it
+
+The full revert came back NOT CLEAR (A99-F01 to A99-F04), so both ends are
+blocked: unification is an unevidenced assumption, and reverting loses proven
+local equivalence along with hardening that had nothing to do with the
+assumption. Put to the reviewer as three questions, it answered for a narrower
+shape and said it would accept it as the design direction, while stating that
+this is a design judgement and not code clearance. The full reply is saved
+outside the repository; the substance is below.
+
+**1. Local identity is the Git-resolved repository, not the filesystem path.**
+The filesystem alone is not enough, and neither is Git alone: it is both. The
+identity keys on the canonical absolute path of the effective Git directory that
+Git resolves for the destination - `$GIT_DIR`, resolved with Git's own
+repository-resolution rules, including gitfiles and `--resolve-git-dir` - and it
+must resolve the destination itself rather than discovering an enclosing
+repository by walking up parent directories. Where resolution is ambiguous the
+gate refuses; it never falls back to hashing the unresolved spelling.
+
+Pairs that must collapse: an absolute repository path and its `file://` URL; an
+absolute path and an equivalent relative one; the same path with a trailing
+slash; a path and a symlink to it; a working tree root and its own `.git`
+directory; a working tree with a gitfile and the directory that gitfile names; a
+linked worktree root and its own administrative directory; a named remote and the
+effective push destination Git supplies for it.
+
+Pairs that must stay apart: a main working tree and a separate linked worktree;
+two independent bare repositories; a repository and an independent clone with
+identical commits; a path and a `repo.git` that resolves to a different
+repository; and every remote non-equivalence case - scheme against scheme, the
+ssh form against the scp form, `.git` against no `.git`, authenticated against
+unauthenticated, two accounts on one host, two ports on one host.
+
+Its judgement on `$GIT_COMMON_DIR` is the one that decides the worktree
+question: linked worktrees share most refs and objects but keep their own HEAD
+and some refs, so sharing storage is not proof of equivalent destinations. It
+verified the accept-and-reject cases above against real Git 2.47.3 repositories
+with dry-run pushes, and noted that Git can resolve a missing spelling to an
+existing `repo.git`, which is why blindly adding or stripping `.git` is not a
+resolution algorithm.
+
+Limitation to state rather than paper over: a canonical Git directory path
+establishes identity at resolution time, not permanent repository identity. A
+repository replaced at the same path inherits that path's identity.
+
+**2. A new namespace, destination-v3, with historical identities retired.** The
+partial revert changes the equivalence rules again, so reusing `destination-v2`
+would put two different identity algorithms in one version. The version
+participates in the hashed payload alongside a discriminator separating local
+from remote identities, and the namespace is identifiable in the stored record
+rather than existing only inside the hash preimage.
+
+Historical generations stay readable and auditable, can never satisfy a current
+destination-scoped requirement, and are never translated into current digests.
+Unknown namespaces or malformed records are an explicit refusal. Current
+observations are made under v3, and any destination-scoped clearance is obtained
+against the new observation under the existing checkpoint rules. One invariant it
+added that I had not thought of: a namespace change must not reset enforcement
+history, so an established repository must not become eligible for a first-push
+exception because its old identities were retired. For this environment, where
+the store is a day old and nothing has been pushed, fresh observation is
+inexpensive; for an established store the same rules apply and the cost is
+reviews, with no compatibility bypass.
+
+**3. All three pieces of hardening survive, because none of them depended on the
+assumption.**
+- Stricter destination validation: keep. Validation decides whether an input is
+  safe and unambiguous to process; canonicalisation decides whether two valid
+  inputs are the same destination. They are separate jobs, and validation must
+  not become normalisation - credentials, transport, path spelling and other
+  identity-bearing parts are not discarded by it.
+- Surrogate-safe hashing: keep. This is an input-representation concern, not an
+  equivalence one: POSIX paths can carry bytes Python represents as surrogates,
+  and strict UTF-8 raises on them. The encoding policy is fixed as part of the v3
+  contract, deterministic and lossless, never replacement or ignore.
+- The broader exception boundary: keep, and keep it narrow in place. Expected
+  failures become sanitised refusals; unexpected ones reach an outer boundary that
+  emits a fixed internal-error refusal and a non-zero exit, never the raw message,
+  representation, traceback or subprocess stderr. It does not catch BaseException
+  indiscriminately and does not perform compensating store writes. And, its
+  sharpest line: a broader boundary does not replace transactional safety - an
+  exception caught after an unauthorised store mutation is still a defect.
+
+**What this costs.** A bounded local Git probe and filesystem resolution per
+destination, a store validation for the identity version, more regression tests,
+deliberately separate observations for linked worktrees, and a fresh observation
+(and therefore a review) per destination after the change. No network request and
+no remote authentication is involved.
