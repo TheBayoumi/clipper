@@ -49,8 +49,11 @@ def parse_hook_stdin(text: str) -> list[tuple[str, str, str, str]]:
         if not line.strip():
             continue
         parts = line.split(" ")
-        if len(parts) != 4:
-            raise Refusal(f"malformed pre-push record, expected 4 fields: {line!r}")
+        if len(parts) != 4 or any(not field for field in parts):
+            # An empty field inside an otherwise four-field record is malformed
+            # too: it can only come from a repeated space, which means the record
+            # is not the one git wrote.
+            raise Refusal(f"malformed pre-push record, expected 4 non-empty fields: {line!r}")
         records.append((parts[0], parts[1], parts[2], parts[3]))
     return records
 

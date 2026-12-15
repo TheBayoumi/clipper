@@ -118,6 +118,13 @@ def test_a_malformed_record_is_refused_rather_than_skipped():
         parse_hook_stdin("refs/heads/a only-two-fields")
 
 
+def test_an_empty_field_inside_a_four_field_record_is_refused():
+    """A repeated space is not a valid record, however many fields it yields."""
+    sha = "d" * 40
+    with pytest.raises(Refusal):
+        parse_hook_stdin(f"refs/heads/a  {sha} refs/heads/a {ZERO}")
+
+
 def test_a_deletion_only_push_does_not_bypass_an_active_freeze(tmp_path, capsys):
     from scripts.review_freeze import open_freeze
 
