@@ -186,3 +186,22 @@ back is the same category as a gate nobody measured.
 
 First upload: `clipper-069db34f-20261215T004327Z.bundle`, 6977083 bytes,
 verified present with the same size after upload.
+
+## Stage 6 closure and the first checkpoint push
+
+Stage 6 CLEAR on the reviewer's verdict, recorded at 45ba27df: 12 of 12 work
+items closed. The reviewer's landing restriction stands: the authorisation
+workflow is the only file permitted in a push to main, and no push or live
+production run is authorised by that review.
+
+Push scope: `review/unified-tts-cleanup` only, on the owner's word of Dec 15.
+Remote tip before the push: `11a58cbf8f743dece7f65906900997e046f20121`, the
+Stage 0 checkpoint from Dec 12. The local branch is a fast-forward descendant of
+it (153 commits), so the push needs no force and touches no other branch.
+
+What the repository's own gate does with this push: `.github/workflows/ci.yml`
+runs on push to `review/**` and validates after the push lands; nothing in the
+repository can refuse the push itself, because the push gate was scrapped on
+Dec 12 and nothing has replaced it. So this push is authorised by the owner and
+by the Stage 6 verdict, not by an in-repo gate, and CI's result is the check that
+follows it.
