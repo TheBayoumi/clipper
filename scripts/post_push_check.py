@@ -15,27 +15,87 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from datetime import UTC, datetime
+
 from scripts.review_verdicts import (
     STORE_DEFAULT,
     Refusal,
-    require_clear,
+    load,
+    require_clear_after,
+    save,
 )
 
 
-def remote_tip(remote: str, branch: str) -> str | None:
-    """The SHA the remote reports for `refs/heads/<branch>`, or None if absent."""
+def push_destination(remote: str, repo: str | None = None) -> str:
+    """The URL or path a push to `remote` actually lands on.
+
+    A named remote can have a fetch URL and a push URL that differ. Reading the
+    fetch URL would let the gate verify a repository the push never touched, so
+    the push URL is resolved explicitly and an ambiguous one is refused.
+    """
+    if "://" in remote or remote.startswith("/") or remote.startswith("."):
+        return remote
     result = subprocess.run(
-        ["git", "ls-remote", remote, f"refs/heads/{branch}"],
+        ["git", "remote", "get-url", "--push", "--all", remote],
         capture_output=True,
         text=True,
         check=False,
+        cwd=repo,
+    )
+    urls = [line for line in result.stdout.splitlines() if line.strip()]
+    if result.returncode != 0 or not urls:
+        raise Refusal(f"cannot resolve the push URL of remote {remote!r}: {result.stderr.strip()}")
+    if len(urls) > 1:
+        raise Refusal(
+            f"remote {remote!r} has {len(urls)} push URLs, so the destination is ambiguous: "
+            + ", ".join(urls)
+        )
+    return urls[0]
+
+
+def remote_tip(remote: str, branch: str, repo: str | None = None) -> str | None:
+    """The SHA the destination reports for exactly `refs/heads/<branch>`."""
+    destination = push_destination(remote, repo)
+    ref = f"refs/heads/{branch}"
+    result = subprocess.run(
+        ["git", "ls-remote", destination, ref],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=repo,
     )
     if result.returncode != 0:
-        raise Refusal(f"cannot read {remote} for {branch}: {result.stderr.strip()}")
-    line = result.stdout.strip()
-    if not line:
-        return None
-    return line.split()[0]
+        raise Refusal(f"cannot read {destination} for {branch}: {result.stderr.strip()}")
+    for line in result.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 2 and parts[1] == ref:
+            return parts[0]
+    return None
+
+
+def confirmation(store: Path, sha: str, tip: str) -> dict[str, object]:
+    """When this exact tip was first observed as pushed, recorded once.
+
+    A `post_push` verdict is only evidence if it was given after the commit was
+    already on the remote. The phase label alone cannot show that, because the
+    store accepts a post_push row while the commit is still local. So the moment
+    of observation is recorded here, the first time the remote is seen holding
+    the tip, and only verdicts recorded at or after that moment count.
+    """
+    data = load(store)
+    confirmations = data.setdefault("push_confirmations", {})
+    if not isinstance(confirmations, dict):
+        raise Refusal(f"{store}: push_confirmations is not an object")
+    existing = confirmations.get(sha)
+    if isinstance(existing, dict) and existing.get("tip") == tip:
+        return existing
+    row = {
+        "tip": tip,
+        "observed_at": datetime.now(UTC).isoformat(timespec="microseconds"),
+    }
+    confirmations[sha] = row
+    save(store, data)
+    return row
 
 
 def check(store: Path, sha: str, remote: str, branch: str) -> None:
@@ -46,7 +106,9 @@ def check(store: Path, sha: str, remote: str, branch: str) -> None:
         raise Refusal(
             f"review would attach to the wrong commit: {remote} has {tip} on {branch}, not {sha}"
         )
-    require_clear(store, sha, phase="post_push")
+    row = confirmation(store, sha, tip)
+    observed_at = str(row["observed_at"])
+    require_clear_after(store, sha, "post_push", observed_at)
 
 
 def main(argv: list[str] | None = None) -> int:

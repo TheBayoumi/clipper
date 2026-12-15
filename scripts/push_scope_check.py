@@ -9,6 +9,7 @@ rename detection is off, so a rename arrives as a delete plus an add.
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 
@@ -23,14 +24,33 @@ def _git(repo: str | None, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", *args], capture_output=True, text=True, check=False, cwd=repo)
 
 
+def _git_bytes(repo: str | None, *args: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(["git", *args], capture_output=True, check=False, cwd=repo)
+
+
 def changed_paths(base: str, sha: str, repo: str | None = None) -> list[str]:
     # NUL-delimited, so a path that is entirely whitespace is a path and not a
     # blank line. Filtering on strip() would silently drop it from the scope
     # decision, which is a path nobody checked.
-    result = _git(repo, "diff", "--name-only", "--no-renames", "-z", base, sha)
+    # --no-replace-objects: `git diff` honours replacement refs while a push
+    # transfers the original objects, so a local replacement could hide an
+    # unrelated change behind a workflow-only diff. --ignore-submodules=none
+    # keeps changed gitlinks visible when a local setting would drop them.
+    result = _git_bytes(
+        repo,
+        "--no-replace-objects",
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "-z",
+        base,
+        sha,
+    )
     if result.returncode != 0:
-        raise Refusal(f"cannot read the range {base}..{sha}: {result.stderr.strip()}")
-    return [part for part in result.stdout.split("\0") if part]
+        stderr = result.stderr.decode("utf-8", "replace").strip()
+        raise Refusal(f"cannot read the range {base}..{sha}: {stderr}")
+    return [os.fsdecode(part) for part in result.stdout.split(b"\0") if part]
 
 
 def check(

@@ -49,6 +49,10 @@ def test_remote_tip_is_read_from_the_remote(tmp_path, remote):
 def test_post_push_clear_on_the_pushed_sha_permits_continuing(tmp_path, remote):
     path, head = remote
     store = tmp_path / "verdicts.json"
+    # The first observation of the pushed tip is what starts the post-push window,
+    # and by design it refuses until a review is recorded after it.
+    with pytest.raises(Refusal):
+        check(store, head, path, BRANCH)
     _clear(store, head, "post_push")
     check(store, head, path, BRANCH)
 

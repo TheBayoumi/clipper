@@ -362,6 +362,7 @@ tests/test_editorial_generation_deadline.py
 tests/test_editorial_integrity.py
 tests/test_editorial_runtime_capacity.py
 tests/test_fixture.py
+tests/test_gate_regressions.py
 tests/test_generated_media_policy.py
 tests/test_github_identity_refs.py
 tests/test_grant_publication.py

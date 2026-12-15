@@ -39,7 +39,7 @@ VERDICTS = ("CLEAR", "NOT CLEAR")
 
 PHASES = ("pre_push", "post_push")
 
-SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SHA_RE = re.compile(r"[0-9a-f]{40}")
 
 
 class Refusal(Exception):
@@ -49,9 +49,36 @@ class Refusal(Exception):
 def load(store: Path) -> dict[str, Any]:
     if not store.exists():
         return {}
-    data = json.loads(store.read_text())
+    try:
+        data = json.loads(store.read_text())
+    except json.JSONDecodeError as exc:
+        raise Refusal(f"{store} is not valid JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise Refusal(f"{store} is not a JSON object keyed by commit SHA")
+    for sha, entry in data.items():
+        if not isinstance(entry, dict):
+            raise Refusal(f"{store}: entry {sha} is not an object")
+        verdicts = entry.get("verdicts")
+        if verdicts is None:
+            continue
+        if not isinstance(verdicts, dict):
+            raise Refusal(f"{store}: entry {sha} has a non-object verdicts field")
+        for reviewer, history in verdicts.items():
+            if not isinstance(history, list):
+                raise Refusal(f"{store}: {sha}/{reviewer} history is not a list")
+            for row in history:
+                if not isinstance(row, dict):
+                    raise Refusal(f"{store}: {sha}/{reviewer} has a non-object row")
+                if "verdict" not in row:
+                    raise Refusal(f"{store}: {sha}/{reviewer} has a row with no verdict")
+                if row["verdict"] not in VERDICTS:
+                    raise Refusal(f"{store}: {sha}/{reviewer} has verdict {row['verdict']!r}")
+                # F08: a row with no phase, or an unknown one, belongs to no gate.
+                if row.get("phase") not in PHASES:
+                    raise Refusal(
+                        f"{store}: {sha}/{reviewer} has a row whose phase is "
+                        f"{row.get('phase')!r}, which is not one of {', '.join(PHASES)}"
+                    )
     return data
 
 
@@ -70,7 +97,7 @@ def record(
     effort: str | None = None,
     phase: str = "pre_push",
 ) -> dict[str, Any]:
-    if not SHA_RE.match(sha):
+    if not SHA_RE.fullmatch(sha):
         raise Refusal(f"{sha!r} is not a full 40-character commit SHA")
     if reviewer not in REVIEWERS:
         raise Refusal(
@@ -91,7 +118,7 @@ def record(
         "phase": phase,
         "verdict": verdict,
         "source": source,
-        "recorded_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "recorded_at": datetime.now(UTC).isoformat(timespec="microseconds"),
     }
     if model:
         record_row["model"] = model
@@ -104,7 +131,7 @@ def record(
 
 def missing(store: Path, sha: str, phase: str = "pre_push") -> list[str]:
     """Reviewers with no CLEAR verdict in this phase for this exact commit."""
-    if not SHA_RE.match(sha):
+    if not SHA_RE.fullmatch(sha):
         raise Refusal(f"{sha!r} is not a full 40-character commit SHA")
     data = load(store)
     entry = data.get(sha, {})
@@ -132,6 +159,33 @@ def require_clear(store: Path, sha: str, phase: str = "pre_push") -> None:
     ]
     for reviewer in absent:
         lines.append(f"  missing or not clear: {REVIEWERS[reviewer]} ({reviewer})")
+    raise Refusal("\n".join(lines))
+
+
+def require_clear_after(store: Path, sha: str, phase: str, not_before: str) -> None:
+    """Like require_clear, but only verdicts recorded at or after `not_before` count."""
+    if not SHA_RE.fullmatch(sha):
+        raise Refusal(f"{sha!r} is not a full 40-character commit SHA")
+    data = load(store)
+    entry = data.get(sha, {})
+    verdicts = entry.get("verdicts", {}) if isinstance(entry, dict) else {}
+    absent: list[str] = []
+    for reviewer in REVIEWERS:
+        rows = [
+            row
+            for row in (verdicts.get(reviewer) or [])
+            if row["phase"] == phase and str(row.get("recorded_at", "")) > not_before
+        ]
+        if not rows or rows[-1]["verdict"] != "CLEAR":
+            absent.append(reviewer)
+    if not absent:
+        return
+    lines = [
+        f"continuing refused for {sha}: no CLEAR {phase} verdict recorded after "
+        f"{not_before} from {len(absent)} required reviewer(s)"
+    ]
+    for reviewer in absent:
+        lines.append(f"  missing or not clear since the push was observed: {REVIEWERS[reviewer]}")
     raise Refusal("\n".join(lines))
 
 

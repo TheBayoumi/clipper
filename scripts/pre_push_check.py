@@ -34,26 +34,37 @@ from scripts.review_verdicts import (
 ZERO_SHA = "0" * 40
 
 
-def deletions_from_hook_stdin(lines: list[str]) -> list[str]:
+def parse_hook_stdin(text: str) -> list[tuple[str, str, str, str]]:
+    """Split git's pre-push records on LF and each record on ASCII spaces only.
+
+    str.splitlines() also splits on U+2028 and friends, which Git permits in ref
+    names: a ref containing one would be cut into fragments with fewer than four
+    fields and silently skipped. A malformed record is a refusal, not a skip.
+    """
+    records: list[tuple[str, str, str, str]] = []
+    for line in text.split("\n"):
+        if not line.strip():
+            continue
+        parts = line.split(" ")
+        if len(parts) != 4:
+            raise Refusal(f"malformed pre-push record, expected 4 fields: {line!r}")
+        records.append((parts[0], parts[1], parts[2], parts[3]))
+    return records
+
+
+def deletions_from_hook_stdin(records: list[tuple[str, str, str, str]]) -> list[str]:
     """Remote refs this push would delete, in order."""
     out: list[str] = []
-    for line in lines:
-        parts = line.split()
-        if len(parts) < 4:
-            continue
-        if parts[1] == ZERO_SHA and parts[2] not in out:
-            out.append(parts[2])
+    for _local_ref, local_sha, remote_ref, _remote_sha in records:
+        if local_sha == ZERO_SHA and remote_ref not in out:
+            out.append(remote_ref)
     return out
 
 
-def shas_from_hook_stdin(lines: list[str]) -> list[str]:
+def shas_from_hook_stdin(records: list[tuple[str, str, str, str]]) -> list[str]:
     """The local SHAs a hook invocation would push, in order, deduplicated."""
     out: list[str] = []
-    for line in lines:
-        parts = line.split()
-        if len(parts) < 4:
-            continue
-        local_sha = parts[1]
+    for _local_ref, local_sha, _remote_ref, _remote_sha in records:
         if local_sha == ZERO_SHA:
             continue
         if local_sha not in out:
@@ -62,12 +73,16 @@ def shas_from_hook_stdin(lines: list[str]) -> list[str]:
 
 
 def is_commit(sha: str) -> bool:
+    # `^{commit}` peels annotated tags, so a tag object would pass as a commit
+    # and its verdicts would be looked up under the tag's SHA. The object itself
+    # has to be a commit.
     result = subprocess.run(
-        ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
+        ["git", "cat-file", "-t", sha],
         capture_output=True,
+        text=True,
         check=False,
     )
-    return result.returncode == 0
+    return result.returncode == 0 and result.stdout.strip() == "commit"
 
 
 def check(
@@ -137,12 +152,17 @@ def main(argv: list[str] | None = None, stdin_lines: list[str] | None = None) ->
     if args.sha:
         shas = list(dict.fromkeys(args.sha))
     else:
-        lines = stdin_lines if stdin_lines is not None else sys.stdin.read().splitlines()
-        if not lines:
+        text = "\n".join(stdin_lines) if stdin_lines is not None else sys.stdin.read()
+        if not text.strip():
             print("no commit to check: pass --sha or run as a pre-push hook", file=sys.stderr)
             return 1
-        shas = shas_from_hook_stdin(lines)
-        deletions = deletions_from_hook_stdin(lines)
+        try:
+            records = parse_hook_stdin(text)
+        except Refusal as refusal:
+            print(str(refusal), file=sys.stderr)
+            return 1
+        shas = shas_from_hook_stdin(records)
+        deletions = deletions_from_hook_stdin(records)
         if not shas:
             # A deletion-only push still passes the freeze and the main rule.
             refusals = check(args.store, [], args.freeze, args.branch, deletions, None)

@@ -23,9 +23,8 @@ if [ -n "${CLIPPER_VERDICT_STORE:-}" ]; then
     store_args=(--store "$CLIPPER_VERDICT_STORE")
 fi
 
-input="$(cat)"
-
-if ! printf '%s\n' "$input" | "$python_bin" "$repo_root/scripts/pre_push_check.py" "${store_args[@]}"; then
+if ! input="$(cat)"; then
+    echo "pre-push refused: could not read the refs from stdin" >&2
     exit 1
 fi
 
@@ -53,7 +52,7 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     branch="${remote_ref#refs/heads/}"
     if ! printf '%s %s %s %s\n' "$local_ref" "$local_sha" "$remote_ref" "$remote_sha" \
         | "$python_bin" "$repo_root/scripts/pre_push_check.py" \
-            "${store_args[@]}" --prior-sha "$remote_sha"; then
+            "${store_args[@]}" --branch "$branch" --prior-sha "$remote_sha"; then
         exit 1
     fi
 done <<< "$input"

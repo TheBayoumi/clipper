@@ -6,8 +6,8 @@ import subprocess
 
 import pytest
 
-from scripts.pre_push_check import main, shas_from_hook_stdin
-from scripts.review_verdicts import REVIEWERS, record
+from scripts.pre_push_check import main, parse_hook_stdin, shas_from_hook_stdin
+from scripts.review_verdicts import REVIEWERS, Refusal, record
 
 ZERO = "0" * 40
 
@@ -92,12 +92,30 @@ def test_a_clear_commit_is_allowed_by_sha(tmp_path, head_and_parent, capsys):
 
 def test_hook_stdin_deduplicates_and_skips_deletions():
     sha = "d" * 40
-    lines = [
-        f"refs/heads/a {sha} refs/heads/a {ZERO}",
-        f"refs/heads/b {sha} refs/heads/b {ZERO}",
-        f"(delete) {ZERO} refs/heads/c {ZERO}",
-    ]
-    assert shas_from_hook_stdin(lines) == [sha]
+    records = parse_hook_stdin(
+        "\n".join(
+            [
+                f"refs/heads/a {sha} refs/heads/a {ZERO}",
+                f"refs/heads/b {sha} refs/heads/b {ZERO}",
+                f"(delete) {ZERO} refs/heads/c {ZERO}",
+            ]
+        )
+    )
+    assert shas_from_hook_stdin(records) == [sha]
+
+
+def test_a_ref_name_containing_a_unicode_separator_is_one_record():
+    """Git permits U+2028 in ref names; splitlines() would cut the record in two."""
+    sha = "d" * 40
+    record = f"refs/heads/a\u2028b {sha} refs/heads/a\u2028b {ZERO}"
+    records = parse_hook_stdin(record)
+    assert len(records) == 1
+    assert records[0][1] == sha
+
+
+def test_a_malformed_record_is_refused_rather_than_skipped():
+    with pytest.raises(Refusal):
+        parse_hook_stdin("refs/heads/a only-two-fields")
 
 
 def test_a_deletion_only_push_does_not_bypass_an_active_freeze(tmp_path, capsys):

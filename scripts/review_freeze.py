@@ -30,9 +30,23 @@ def _now() -> str:
 
 
 def load(path: Path) -> dict[str, object] | None:
+    """The recorded freeze, or None when no freeze file exists at all.
+
+    A file that exists but cannot be read as a freeze is an error, never an
+    absence: treating null or a missing `open` as "no freeze" would let a push
+    through on an indeterminate state.
+    """
     if not path.exists():
         return None
-    return json.loads(path.read_text())
+    try:
+        state = json.loads(path.read_text())
+    except json.JSONDecodeError as exc:
+        raise Refusal(f"{path} is not valid JSON: {exc}") from exc
+    if not isinstance(state, dict):
+        raise Refusal(f"{path} does not hold a freeze object")
+    if not isinstance(state.get("open"), bool):
+        raise Refusal(f"{path} has no boolean 'open' field, so its state is indeterminate")
+    return state
 
 
 def current_branch() -> str:
@@ -45,6 +59,13 @@ def current_branch() -> str:
 def open_freeze(path: Path, reason: str, branch: str | None = None) -> dict[str, object]:
     if not reason.strip():
         raise Refusal("a freeze needs a reason: what overall review is reading the branch")
+    existing = load(path)
+    if existing is not None and existing.get("open"):
+        raise Refusal(
+            f"{path} already holds an open freeze on {existing.get('branch')} since "
+            f"{existing.get('opened_at')} - {existing.get('reason')}. "
+            "close it before opening another."
+        )
     state = {
         "open": True,
         "reason": reason,
@@ -60,6 +81,10 @@ def close_freeze(path: Path, note: str) -> dict[str, object]:
     state = load(path)
     if state is None:
         raise Refusal(f"no freeze is open at {path}")
+    if not state.get("open"):
+        raise Refusal(
+            f"{path} was already closed at {state.get('closed_at')} - {state.get('closed_because')}"
+        )
     state["open"] = False
     state["closed_at"] = _now()
     state["closed_because"] = note
