@@ -1,0 +1,17 @@
+{
+  "5f55715047a109a4fafdc09e8e1bebb938a92018": {
+    "sha": "5f55715047a109a4fafdc09e8e1bebb938a92018",
+    "verdicts": {
+      "chatgpt_web": [
+        {
+          "effort": "High",
+          "model": "GPT-6.2",
+          "phase": "pre_push",
+          "recorded_at": "2026-12-15T06:00:33+00:00",
+          "source": "ChatGPT web, Clipper review thread, Stage 7 fifth submission, GPT-6.2 High",
+          "verdict": "CLEAR"
+        }
+      ]
+    }
+  }
+}
