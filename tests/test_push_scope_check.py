@@ -109,3 +109,16 @@ def test_cli_refuses_a_main_push_that_carries_another_path(repo, capsys):
     head = _commit(path, "code")
     assert main(["--sha", head, "--branch", "main", "--base", base, "--repo", str(path)]) == 1
     assert "src/code.py" in capsys.readouterr().err
+
+
+def test_a_whitespace_only_path_is_refused(repo):
+    """A filename that is entirely whitespace is a path, not a blank line."""
+    path, base = repo
+    wf = path / WORKFLOW
+    wf.parent.mkdir(parents=True, exist_ok=True)
+    wf.write_text("name: authorisation\n")
+    (path / " ").write_text("outside scope\n")
+    head = _commit(path, "workflow plus whitespace path")
+    with pytest.raises(Refusal) as excinfo:
+        check(head, "main", base, DEFAULT_ALLOWED, str(path))
+    assert "carries 1 other path" in str(excinfo.value)
