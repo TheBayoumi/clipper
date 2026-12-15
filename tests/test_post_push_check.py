@@ -287,3 +287,20 @@ def test_ssh_short_form_and_relative_paths_are_destinations(tmp_path):
     repo = _repo_with_push_urls(tmp_path, [TOKEN_URL])
     assert push_destination("git@host:org/repo.git", str(repo)) == "git@host:org/repo.git"
     assert push_destination("backups/repo.git", str(repo)) == "backups/repo.git"
+
+
+def test_the_store_never_carries_the_destination_url(tmp_path):
+    """The store is tracked, and a push URL can carry a token.
+
+    Storing the resolved URL verbatim put a credential into a committed file; the
+    identity is a digest instead.
+    """
+    from scripts.post_push_check import confirmation
+
+    sha = "a" * 40
+    store = tmp_path / "verdicts.json"
+    confirmation(store, sha, sha, ref="refs/heads/main", destination=TOKEN_URL)
+    written = store.read_text()
+    assert "SEKRET-TOKEN" not in written
+    assert "x-access-token" not in written
+    assert "destination_sha256" in written

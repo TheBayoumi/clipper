@@ -9,6 +9,7 @@ branch and refuses unless that exact SHA carries a CLEAR `post_push` verdict.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import re
 import subprocess
 import sys
@@ -166,6 +167,19 @@ def remote_tip(remote: str, branch: str, repo: str | None = None) -> str | None:
     return None
 
 
+def _destination_digest(destination: str | None) -> str:
+    """A stable name for a destination that does not carry its URL.
+
+    The store is a tracked file, and a push URL can carry a token in its userinfo
+    or its query. The identity has to survive the difference between two
+    destinations without the URL itself reaching a file that gets committed, so the
+    digest is what is stored and what the key is built from.
+    """
+    if not destination:
+        return ""
+    return hashlib.sha256(destination.encode("utf-8")).hexdigest()
+
+
 def _observation_key(sha: str, ref: str | None, destination: str | None) -> str:
     """The identity of one push: where it landed, which ref, which commit.
 
@@ -173,7 +187,7 @@ def _observation_key(sha: str, ref: str | None, destination: str | None) -> str:
     reused at another: a commit that cleared on the review branch could pass on
     main the moment it was pushed there, on verdicts that predate that push.
     """
-    return "\n".join([destination or "", ref or "", sha])
+    return "\n".join([_destination_digest(destination), ref or "", sha])
 
 
 def confirmation(
@@ -214,7 +228,7 @@ def confirmation(
     row = {
         "sha": sha,
         "ref": ref,
-        "destination": destination,
+        "destination_sha256": _destination_digest(destination) or None,
         "tip": tip,
         "observed_at": datetime.now(UTC).isoformat(timespec="microseconds"),
     }
