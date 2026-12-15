@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 
@@ -28,7 +29,7 @@ def _write_live_run(
         plan_id = f"plan-{index}"
         concept_id = f"concept-{index}"
         clip = root / "clips" / f"{index:02d}.mp4"
-        clip.write_bytes(b"mp4")
+        clip.write_bytes(b"mp4" + bytes([index]))
         (root / "captions" / f"{index:02d}.ass").write_text("captions")
         (root / "captions" / f"{index:02d}.caption-audit.json").write_text(
             json.dumps(
@@ -47,10 +48,19 @@ def _write_live_run(
         (root / "policy" / f"{index:02d}.policy-audit.json").write_text(
             json.dumps({"plan_id": plan_id, "decision": "PASS"})
         )
-        rendered.append({"plan_id": plan_id, "concept_id": concept_id, "output_path": str(clip)})
+        digest = hashlib.sha256(clip.read_bytes()).hexdigest()
+        rendered.append(
+            {
+                "plan_id": plan_id,
+                "concept_id": concept_id,
+                "output_path": str(clip),
+                "render_sha256": digest,
+            }
+        )
         qc.append(
             {
                 "plan_id": plan_id,
+                "render_sha256": digest,
                 "status": "PASS",
                 "captions": {
                     "alignment": "PASS",
@@ -64,6 +74,7 @@ def _write_live_run(
         boundary_qc.append(
             {
                 "plan_id": plan_id,
+                "render_sha256": digest,
                 "decision": "PASS",
                 "multimodal_editorial_review_decision": "PASS",
             }
@@ -71,11 +82,12 @@ def _write_live_run(
         campaign_policy_qc.append(
             {
                 "plan_id": plan_id,
+                "render_sha256": digest,
                 "decision": "PASS",
                 "multimodal_policy_review_decision": "PASS",
             }
         )
-        editorial_qc.append({"plan_id": plan_id, "decision": "PASS"})
+        editorial_qc.append({"plan_id": plan_id, "render_sha256": digest, "decision": "PASS"})
 
     if status is None:
         status = "SUCCESS" if accepted == eligible else "DEGRADED"
@@ -415,3 +427,28 @@ def test_production_workflow_is_dynamic_yield_and_reviews_every_mp4() -> None:
     assert "PENDING_ACTUAL_REVIEW" in workflow
     assert '"automated_hilp_allowed": False' in workflow
     assert "production-review-${{ github.sha }}" in workflow
+
+
+def test_reports_swapped_between_two_plans_are_refused(tmp_path: Path) -> None:
+    """FP-38: a PASS report names the bytes it judged, so a swap is visible."""
+    _write_live_run(tmp_path, eligible=2)
+    manifest = _manifest(tmp_path)
+    first, second = manifest["technical_qc"][0], manifest["technical_qc"][1]
+    first["render_sha256"], second["render_sha256"] = (
+        second["render_sha256"],
+        first["render_sha256"],
+    )
+    _save_manifest(tmp_path, manifest)
+
+    with pytest.raises(ValueError, match="exactly one PASS technical-QC"):
+        validate_live_run(tmp_path)
+
+
+def test_a_substituted_clip_is_refused(tmp_path: Path) -> None:
+    """FP-38: the accepted MP4 must be the bytes its plan recorded."""
+    _write_live_run(tmp_path, eligible=2)
+    clip = sorted((tmp_path / "clips").glob("*.mp4"))[0]
+    clip.write_bytes(b"an unrelated mp4")
+
+    with pytest.raises(ValueError, match="does not match the digest its plan recorded"):
+        validate_live_run(tmp_path)

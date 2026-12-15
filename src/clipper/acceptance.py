@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any
+
+DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
 def _load_object(path: Path) -> dict[str, Any]:
@@ -116,6 +120,25 @@ def validate_live_run(
     }
     if len(rendered_plans) != rendered_count:
         raise ValueError("every accepted MP4 must have one unique plan_id")
+    # FP-38: an accepted clip is the bytes its plan recorded, and every report
+    # about it names those same bytes. Counting files is not binding them.
+    rendered_digests: dict[str, str] = {}
+    for item in rendered:
+        plan_id = str(item.get("plan_id"))
+        digest = item.get("render_sha256")
+        output = item.get("output_path")
+        if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
+            raise ValueError(f"accepted MP4 has no recorded digest: {plan_id}")
+        if not isinstance(output, str) or not output:
+            raise ValueError(f"accepted MP4 has no recorded path: {plan_id}")
+        clip = Path(output)
+        if not clip.is_file():
+            clip = root / "clips" / clip.name
+        if not clip.is_file():
+            raise ValueError(f"accepted MP4 is missing from the run: {plan_id}")
+        if hashlib.sha256(clip.read_bytes()).hexdigest() != digest:
+            raise ValueError(f"accepted MP4 does not match the digest its plan recorded: {plan_id}")
+        rendered_digests[plan_id] = digest
     if len(rendered_concepts) != rendered_count:
         raise ValueError(
             "dynamic yield must contain at most one accepted output per quality concept"
@@ -218,6 +241,10 @@ def validate_live_run(
             len(matching) != rendered_count
             or set(report_plans) != rendered_plans
             or any(item.get(decision_field) != "PASS" for item in matching)
+            or any(
+                str(item.get("render_sha256") or "") != rendered_digests[str(item.get("plan_id"))]
+                for item in matching
+            )
         ):
             raise ValueError(
                 f"every accepted quality moment must have exactly one PASS {label} report"

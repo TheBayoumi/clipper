@@ -364,6 +364,7 @@ def _cached_transcription(
     _cache_event(manifest, stage, key, dag_cached)
     return value, metadata
 
+
 def _cached_alignment(
     cache: FileCache,
     manifest: PipelineManifest,
@@ -402,6 +403,7 @@ def _cached_alignment(
     _cache_event(manifest, stage, key, dag_cached)
     return value, metadata
 
+
 def _cached_diarization(
     cache: FileCache,
     manifest: PipelineManifest,
@@ -439,6 +441,7 @@ def _cached_diarization(
     metadata["cache_hit"] = dag_cached
     _cache_event(manifest, stage, key, dag_cached)
     return value, metadata
+
 
 def _normalize_asset_url(url: str) -> str:
     parsed = urlparse(url)
@@ -1129,6 +1132,9 @@ def run_pipeline(
             )
             qc["concept_id"] = plan.concept_id
             qc["plan_id"] = plan.plan_id
+            # FP-38: the report names the bytes it judged, so a swapped pair
+            # cannot pass as one plan's QC.
+            qc["render_sha256"] = file_sha256(rendered)
             manifest.technical_qc.append(qc)
             if qc.get("status") != "PASS":
                 _remove_render_attempt_files(rendered)
@@ -1183,6 +1189,9 @@ def run_pipeline(
             manifest.run_metadata["visual_inference"]["review"].append(review_payload)
             boundary["multimodal_editorial_review_decision"] = review.decision
             policy["multimodal_policy_review_decision"] = review.decision
+            boundary["render_sha256"] = file_sha256(rendered)
+            policy["render_sha256"] = file_sha256(rendered)
+            review_payload["render_sha256"] = file_sha256(rendered)
             manifest.boundary_qc.append(boundary)
             manifest.campaign_policy_qc.append(policy)
             if review.decision != "PASS" or review.issues:
