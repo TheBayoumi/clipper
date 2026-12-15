@@ -129,18 +129,30 @@ def test_an_empty_field_inside_a_four_field_record_is_refused():
         parse_hook_stdin(f"refs/heads/a {sha} refs/heads/a ")
 
 
-def test_a_deletion_only_push_does_not_bypass_an_active_freeze(tmp_path, capsys):
+def test_the_gate_no_longer_reads_a_freeze(tmp_path, capsys):
+    """The cut of 15 December 2026, asserted rather than assumed.
+
+    The gate is the verdict record plus this check. A frozen branch does not stop
+    a push through it, and the check no longer takes a freeze path at all.
+    scripts/review_freeze.py keeps its own refusal (tests/test_review_freeze.py);
+    nothing in the push path calls it.
+    """
     from scripts.review_freeze import open_freeze
 
     store = tmp_path / "verdicts.json"
     freeze = tmp_path / "freeze.json"
     open_freeze(freeze, "open-code-review reading the whole branch", "review/unified-tts-cleanup")
     code = main(
-        ["--store", str(store), "--freeze", str(freeze), "--branch", "review/unified-tts-cleanup"],
+        ["--store", str(store)],
         stdin_lines=[f"(delete) {ZERO} refs/heads/old abc123"],
     )
-    assert code == 1
-    assert "frozen" in capsys.readouterr().err
+    assert code == 0
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        main(
+            ["--store", str(store), "--freeze", str(freeze)],
+            stdin_lines=[f"(delete) {ZERO} refs/heads/old abc123"],
+        )
 
 
 def test_deleting_main_is_refused(tmp_path, capsys):

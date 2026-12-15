@@ -9,6 +9,7 @@ branch and refuses unless that exact SHA carries a CLEAR `post_push` verdict.
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -24,6 +25,21 @@ from scripts.review_verdicts import (
     require_clear_after,
     save,
 )
+
+
+def scrub(text: str) -> str:
+    """Strip anything credential-shaped out of text that is about to be printed.
+
+    A push URL can carry a token - `https://x-access-token:<token>@host/...` is
+    the usual shape - and git quotes the URL it failed on in its own stderr. This
+    file lives in a public repository, so a diagnostic that repeats a URL repeats
+    a secret into a log. Diagnostics name the remote and the ref; the URL never
+    reaches a message.
+    """
+    text = re.sub(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^/@\s]+@", r"\1***@", text)
+    return re.sub(
+        r"(?i)([?&](?:token|access_token|private_token|auth|password)=)[^&\s]+", r"\1***", text
+    )
 
 
 def push_destination(remote: str, repo: str | None = None) -> str:
@@ -44,11 +60,14 @@ def push_destination(remote: str, repo: str | None = None) -> str:
     )
     urls = [line for line in result.stdout.splitlines() if line.strip()]
     if result.returncode != 0 or not urls:
-        raise Refusal(f"cannot resolve the push URL of remote {remote!r}: {result.stderr.strip()}")
+        raise Refusal(
+            f"cannot resolve the push URL of remote {scrub(remote)!r}: "
+            f"{scrub(result.stderr.strip())}"
+        )
     if len(urls) > 1:
         raise Refusal(
-            f"remote {remote!r} has {len(urls)} push URLs, so the destination is ambiguous: "
-            + ", ".join(urls)
+            f"remote {scrub(remote)!r} has {len(urls)} push URLs, so the destination is "
+            "ambiguous; the URLs are not printed here because one of them may carry a token"
         )
     return urls[0]
 
@@ -65,7 +84,10 @@ def remote_tip(remote: str, branch: str, repo: str | None = None) -> str | None:
         cwd=repo,
     )
     if result.returncode != 0:
-        raise Refusal(f"cannot read {destination} for {branch}: {result.stderr.strip()}")
+        raise Refusal(
+            f"cannot read the destination of remote {scrub(remote)!r} for {branch}: "
+            f"{scrub(result.stderr.strip())}"
+        )
     for line in result.stdout.splitlines():
         parts = line.split("\t")
         if len(parts) == 2 and parts[1] == ref:
@@ -113,10 +135,11 @@ def require_post_push_clearance(store: Path, sha: str, tip: str) -> None:
 def check(store: Path, sha: str, remote: str, branch: str) -> None:
     tip = remote_tip(remote, branch)
     if tip is None:
-        raise Refusal(f"{remote} has no branch {branch}, so {sha} never landed there")
+        raise Refusal(f"{scrub(remote)} has no branch {branch}, so {sha} never landed there")
     if tip != sha:
         raise Refusal(
-            f"review would attach to the wrong commit: {remote} has {tip} on {branch}, not {sha}"
+            f"review would attach to the wrong commit: {scrub(remote)} has {tip} on {branch}, "
+            f"not {sha}"
         )
     require_post_push_clearance(store, sha, tip)
 

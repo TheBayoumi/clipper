@@ -8,8 +8,16 @@ As a pre-push hook git feeds it one line per ref, `<local ref> <local sha>
 <remote ref> <remote sha>`. The SHA checked is the one git says it is about to
 push, never `HEAD`: those are the same commit only when the tree is clean and the
 push is a plain fast-forward. A deletion-only push is allowed, because removing a
-ref puts no unreviewed code anywhere - but it still passes the freeze and may
-never delete main.
+ref puts no unreviewed code anywhere - but it still may never delete main.
+
+WHAT THIS GATE IS, from 15 December 2026: the verdict record plus this check, and
+nothing else. `scripts/review_freeze.py` and `scripts/push_scope_check.py` are no
+longer invoked here. They are kept, they keep their own tests, and their own CLIs
+still work, but nothing in the hook path enforces them: a freeze does not stop a
+push through this gate and a push to main is not path-checked by it. The owner's
+call, so that the branch moves on the gate that exists rather than waiting for the
+two that do not; both are the next stage's work. Do not read their absence as
+coverage.
 """
 
 from __future__ import annotations
@@ -22,11 +30,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.post_push_check import require_post_push_clearance
-from scripts.push_scope_check import DEFAULT_ALLOWED
-from scripts.push_scope_check import Refusal as ScopeRefusal
-from scripts.push_scope_check import check as scope_check
-from scripts.review_freeze import FREEZE_DEFAULT, require_not_frozen
-from scripts.review_freeze import Refusal as FreezeRefusal
 from scripts.review_verdicts import (
     REVIEWERS,
     STORE_DEFAULT,
@@ -94,23 +97,15 @@ def is_commit(sha: str) -> bool:
 def check(
     store: Path,
     shas: list[str],
-    freeze: Path | None = None,
-    branch: str | None = None,
     deletions: list[str] | None = None,
     prior_sha: str | None = None,
 ) -> list[str]:
     """Refusal texts for every commit that may not move; empty means allowed."""
     refusals: list[str] = []
 
-    # The freeze comes first and covers deletions too: a frozen branch does not
-    # move, and removing a ref is a move.
-    if freeze is not None:
-        try:
-            require_not_frozen(freeze, branch)
-        except FreezeRefusal as refusal:
-            return [str(refusal)]
-
-    # Main is never deleted, by anyone, with or without verdicts.
+    # Main is never deleted, by anyone, with or without verdicts. This is the one
+    # destination rule left in this gate; the path scope check is not enforced
+    # here (see the module docstring).
     for ref in deletions or []:
         if ref == "refs/heads/main":
             refusals.append(f"push refused: {ref} may not be deleted")
@@ -119,14 +114,23 @@ def check(
     # it. The checkpoint is the SHA git says this ref is replacing, which is the
     # destination's own value: looking the remote up by name can read a different
     # repository when a remote has a separate push URL.
-    if prior_sha and prior_sha != ZERO_SHA and prior_sha not in shas:
-        # The same observation-aware test the standalone post-push checker uses.
-        # A phase-only lookup here would let the hook advance past a checkpoint
-        # that the checker itself refuses.
-        try:
-            require_post_push_clearance(store, prior_sha, prior_sha)
-        except Refusal as refusal:
-            refusals.append(f"push refused: the checkpoint before this one. {refusal}")
+    if prior_sha and prior_sha != ZERO_SHA:
+        if len(shas) > 1 and any(sha != prior_sha for sha in shas):
+            # One checkpoint cannot describe several advancing commits: skipping
+            # the check because the checkpoint happens to be among them would let
+            # a push advance past it on the strength of its own clearance.
+            refusals.append(
+                "push refused: --prior-sha names one checkpoint but this request carries "
+                f"{len(shas)} commits, so which one it is replacing is ambiguous"
+            )
+        elif not all(sha == prior_sha for sha in shas):
+            # The same observation-aware test the standalone post-push checker uses.
+            # A phase-only lookup here would let the hook advance past a checkpoint
+            # that the checker itself refuses.
+            try:
+                require_post_push_clearance(store, prior_sha, prior_sha)
+            except Refusal as refusal:
+                refusals.append(f"push refused: the checkpoint before this one. {refusal}")
 
     for sha in shas:
         if not is_commit(sha):
@@ -147,33 +151,21 @@ def hook_mode_refusals(
     The records here are the ones git wrote: nothing was split, rebuilt or
     normalised in shell, so a malformed line is a refusal rather than a silent
     skip, and a repeated space cannot turn three fields into four.
+
+    What is checked per ref: the verdict record for the exact commit, the rule
+    that main is never deleted, and the checkpoint rule. The freeze and the main
+    path scope are not read here (see the module docstring).
     """
     refusals: list[str] = []
     for _local_ref, local_sha, remote_ref, remote_sha in records:
-        branch = (
-            remote_ref[len("refs/heads/") :] if remote_ref.startswith("refs/heads/") else remote_ref
-        )
-        try:
-            require_not_frozen(args.freeze, branch)
-        except FreezeRefusal as refusal:
-            refusals.append(str(refusal))
-            continue
         if local_sha == ZERO_SHA:
             if remote_ref == "refs/heads/main":
                 refusals.append(f"push refused: {remote_ref} may not be deleted")
             continue
-        if remote_ref == "refs/heads/main":
-            base = None if remote_sha == ZERO_SHA else remote_sha
-            try:
-                scope_check(local_sha, "main", base, DEFAULT_ALLOWED)
-            except ScopeRefusal as refusal:
-                refusals.append(str(refusal))
         refusals.extend(
             check(
                 args.store,
                 [local_sha],
-                None,
-                branch,
                 [],
                 None if remote_sha == ZERO_SHA else remote_sha,
             )
@@ -185,8 +177,6 @@ def main(argv: list[str] | None = None, stdin_lines: list[str] | None = None) ->
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--store", default=str(STORE_DEFAULT), type=Path)
     parser.add_argument("--sha", action="append", default=None)
-    parser.add_argument("--freeze", default=str(FREEZE_DEFAULT), type=Path)
-    parser.add_argument("--branch", default=None)
     parser.add_argument(
         "--prior-sha",
         default=None,
@@ -234,8 +224,8 @@ def main(argv: list[str] | None = None, stdin_lines: list[str] | None = None) ->
         shas = shas_from_hook_stdin(records)
         deletions = deletions_from_hook_stdin(records)
         if not shas:
-            # A deletion-only push still passes the freeze and the main rule.
-            refusals = check(args.store, [], args.freeze, args.branch, deletions, None)
+            # A deletion-only push still passes the main rule.
+            refusals = check(args.store, [], deletions, None)
             if refusals:
                 for refusal in refusals:
                     print(refusal, file=sys.stderr)
@@ -243,7 +233,7 @@ def main(argv: list[str] | None = None, stdin_lines: list[str] | None = None) ->
             print("nothing to check: every ref in this push is a deletion")
             return 0
 
-    refusals = check(args.store, shas, args.freeze, args.branch, deletions, args.prior_sha)
+    refusals = check(args.store, shas, deletions, args.prior_sha)
     if refusals:
         for refusal in refusals:
             print(refusal, file=sys.stderr)

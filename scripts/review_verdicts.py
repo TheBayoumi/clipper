@@ -41,9 +41,36 @@ PHASES = ("pre_push", "post_push")
 
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 
+# The one key in the store that is not a commit entry. It holds the moments a
+# pushed tip was first observed, and it is read by post_push_check, not by the
+# verdict lookup.
+CONFIRMATIONS_KEY = "push_confirmations"
+
 
 class Refusal(Exception):
     """A refusal that names what is missing."""
+
+
+def instant(value: object, *, where: str) -> datetime:
+    """One stored timestamp, read as an instant on a real timeline.
+
+    The store is a JSON file a person can edit, which is exactly the store this
+    gate has to survive. A missing timestamp becomes the string "None", and
+    "None" sorts after every ISO date, so an unvalidated comparison treats a row
+    with no time at all as the freshest one in the file. A timestamp with no UTC
+    offset is refused for the same reason: it would be compared as though its
+    offset were zero, and 10:00+02:00 would look later than 09:00+00:00 when it
+    is an hour earlier.
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise Refusal(f"{where}: recorded_at is missing, so its instant is unknown")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise Refusal(f"{where}: recorded_at {value!r} is not an ISO 8601 timestamp") from exc
+    if parsed.tzinfo is None:
+        raise Refusal(f"{where}: recorded_at {value!r} carries no UTC offset")
+    return parsed
 
 
 def load(store: Path) -> dict[str, Any]:
@@ -56,8 +83,27 @@ def load(store: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise Refusal(f"{store} is not a JSON object keyed by commit SHA")
     for sha, entry in data.items():
+        if sha == CONFIRMATIONS_KEY:
+            continue
+        # Full SHA validation, both halves: the key is a full 40-character SHA,
+        # and the entry agrees with the key it is filed under. Both gates look an
+        # entry up by its key, so an entry whose own sha names a different commit
+        # would credit the wrong commit with the other one's verdicts.
+        if not SHA_RE.fullmatch(sha):
+            raise Refusal(
+                f"{store}: {sha!r} is not a full 40-character commit SHA, so no verdict "
+                "can be filed under it"
+            )
         if not isinstance(entry, dict):
             raise Refusal(f"{store}: entry {sha} is not an object")
+        filed_as = entry.get("sha")
+        if not isinstance(filed_as, str) or not SHA_RE.fullmatch(filed_as):
+            raise Refusal(f"{store}: entry {sha} does not carry its own full commit SHA")
+        if filed_as != sha:
+            raise Refusal(
+                f"{store}: entry {sha} claims to be commit {filed_as}; a verdict belongs to "
+                "the commit it is filed under, and both gates look the entry up by its key"
+            )
         verdicts = entry.get("verdicts")
         if verdicts is None:
             continue
@@ -79,6 +125,7 @@ def load(store: Path) -> dict[str, Any]:
                         f"{store}: {sha}/{reviewer} has a row whose phase is "
                         f"{row.get('phase')!r}, which is not one of {', '.join(PHASES)}"
                     )
+                instant(row.get("recorded_at"), where=f"{store}: {sha}/{reviewer} row")
     return data
 
 
@@ -163,9 +210,10 @@ def require_clear(store: Path, sha: str, phase: str = "pre_push") -> None:
 
 
 def require_clear_after(store: Path, sha: str, phase: str, not_before: str) -> None:
-    """Like require_clear, but only verdicts recorded at or after `not_before` count."""
+    """Like require_clear, but only verdicts recorded after `not_before` count."""
     if not SHA_RE.fullmatch(sha):
         raise Refusal(f"{sha!r} is not a full 40-character commit SHA")
+    threshold = instant(not_before, where=f"the moment {sha} was observed on the remote")
     data = load(store)
     entry = data.get(sha, {})
     verdicts = entry.get("verdicts", {}) if isinstance(entry, dict) else {}
@@ -174,7 +222,8 @@ def require_clear_after(store: Path, sha: str, phase: str, not_before: str) -> N
         rows = [
             row
             for row in (verdicts.get(reviewer) or [])
-            if row["phase"] == phase and str(row.get("recorded_at", "")) > not_before
+            if row["phase"] == phase
+            and instant(row.get("recorded_at"), where=f"{store}: {sha}/{reviewer} row") > threshold
         ]
         if not rows or rows[-1]["verdict"] != "CLEAR":
             absent.append(reviewer)

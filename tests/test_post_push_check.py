@@ -100,3 +100,67 @@ def test_cli_refuses_and_permits(tmp_path, remote, capsys):
     _clear(store, head, "post_push")
     assert main(argv) == 0
     assert "cleared its post-push review" in capsys.readouterr().out
+
+
+# 15 December 2026: a token in a push URL must never reach a message. This file
+# is in a public repository, so a diagnostic that repeats the URL repeats the
+# secret into a log.
+
+# A fake credential, in a test, that must never reach a message.
+TOKEN_URL = "https://x-access-token:SEKRET-TOKEN@127.0.0.1:1/org/repo.git"  # noqa: S105
+
+
+def _repo_with_push_urls(tmp_path, urls: list[str]):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://example.invalid/fetch.git"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "remote", "set-url", "--push", "origin", urls[0]],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    for url in urls[1:]:
+        subprocess.run(
+            ["git", "remote", "set-url", "--add", "--push", "origin", url],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+    return repo
+
+
+def test_an_ambiguous_push_url_does_not_print_the_urls(tmp_path):
+    """The refusal used to list every push URL, and one of them can carry a token."""
+    from scripts.post_push_check import push_destination
+
+    repo = _repo_with_push_urls(tmp_path, [TOKEN_URL, "https://example.invalid/other.git"])
+    with pytest.raises(Refusal) as refused:
+        push_destination("origin", str(repo))
+    message = str(refused.value)
+    assert "SEKRET-TOKEN" not in message
+    assert "2 push URLs" in message
+
+
+def test_an_unreadable_destination_does_not_print_the_token(tmp_path):
+    from scripts.post_push_check import remote_tip
+
+    repo = _repo_with_push_urls(tmp_path, [TOKEN_URL])
+    with pytest.raises(Refusal) as refused:
+        remote_tip("origin", BRANCH, str(repo))
+    assert "SEKRET-TOKEN" not in str(refused.value)
+
+
+def test_scrub_removes_userinfo_and_token_parameters():
+    from scripts.post_push_check import scrub
+
+    assert "SEKRET" not in scrub(f"fatal: unable to access '{TOKEN_URL}/': refused")
+    assert scrub(f"'{TOKEN_URL}/'") == "'https://***@127.0.0.1:1/org/repo.git/'"
+    assert "abc123" not in scrub("https://host/x.git?private_token=abc123&ref=main")
+    assert scrub("nothing to hide here") == "nothing to hide here"

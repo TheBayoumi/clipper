@@ -121,3 +121,43 @@ read the batch, the verdicts are recorded against the pushed SHA, and the gate i
 switched on with its own first push already carrying them. If a reviewer is
 unavailable, the branch waits. A wait is recoverable; a verdict nobody gave is
 not.
+
+## The cut of 15 December 2026: what this push's gate is
+
+The owner's decision, taken after open-code-review's third pass returned 23
+findings against the same code the previous two passes had read (15, then 16,
+then 23). Three passes that do not converge are not a gate getting tighter; they
+are a gate whose surface is still being built. His rule for the day was that a
+round beyond the two P1s means the cut, so the cut is what happened.
+
+What the push carries, and all it carries:
+
+- `scripts/review_verdicts.py` - the verdict record: two reviewers, the exact
+  40-character SHA, both phases.
+- `scripts/pre_push_check.py` and `tools/hooks/pre-push` - the check that reads
+  git's own ref lines and refuses a commit with no CLEAR verdict, a deletion of
+  main, and a push that would overtake an uncleared checkpoint.
+
+What is kept and is **not** enforced by that gate:
+
+- `scripts/review_freeze.py` - an open freeze does not stop a push. The gate no
+  longer takes `--freeze`, and `pre_push_check.py` does not import the module.
+- `scripts/push_scope_check.py` - a push to main is not path-checked by the gate.
+  `pre_push_check.py` does not import the module.
+
+Both files, their CLIs and their tests stay in the tree. Neither is deleted,
+neither is silently absent, and neither is coverage: their module docstrings say
+so at the top, `tests/test_pre_push_check.py`, `tests/test_pre_push_hook.py` and
+`tests/test_review_freeze.py` assert the gap rather than the old refusal, and this
+section is the record. They are the next stage's work, after the branch is
+moving.
+
+Deleting main is still refused, by `pre_push_check.py` itself. The main scope
+rule and the freeze are the two things this push does not guard.
+
+The findings the third pass raised outside these two modules are not fixed in
+this round either. The four that were fixed first are the ones with consequences
+outside the repository: a push URL carrying a token printed into a log, a store
+entry keyed by one commit and claiming another, timestamps compared as strings
+(so a missing one became "None" and sorted freshest), and full-SHA validation in
+the store. The rest are recorded here as open and are the next round's work.

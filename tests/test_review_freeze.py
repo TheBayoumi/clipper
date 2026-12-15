@@ -65,19 +65,25 @@ def test_a_freeze_needs_a_reason(tmp_path):
         open_freeze(tmp_path / "freeze.json", "  ", BRANCH)
 
 
-def test_the_pre_push_check_refuses_while_the_branch_is_frozen(tmp_path, capsys):
+def test_the_pre_push_gate_no_longer_reads_a_freeze(tmp_path, capsys):
+    """The cut of 15 December 2026: the gate is the verdict record, nothing else.
+
+    The module still refuses on its own, which the tests above cover. This one
+    records the other half: nothing in the push path calls it, so an open freeze
+    does not change a push through the gate, and the gate no longer accepts a
+    freeze path to read.
+    """
     sha = _head()
     store = tmp_path / "verdicts.json"
     freeze = tmp_path / "freeze.json"
     _clear(store, sha)
-    argv = ["--store", str(store), "--sha", sha, "--freeze", str(freeze)]
-    assert pre_push_main(argv) == 0
-    capsys.readouterr()
     open_freeze(freeze, "open-code-review reading the whole branch", BRANCH)
-    assert pre_push_main(argv) == 1
-    err = capsys.readouterr().err
-    assert "frozen" in err
-    assert "open-code-review reading the whole branch" in err
+    with pytest.raises(Refusal):
+        require_not_frozen(freeze, BRANCH)
+    assert pre_push_main(["--store", str(store), "--sha", sha]) == 0
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        pre_push_main(["--store", str(store), "--sha", sha, "--freeze", str(freeze)])
 
 
 def test_the_branch_base_is_where_the_branch_forked():

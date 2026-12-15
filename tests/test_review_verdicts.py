@@ -103,3 +103,127 @@ def test_cli_check_exits_nonzero_and_names_the_missing_reviewer(tmp_path, capsys
     record(store, SHA, "open_code_review", "CLEAR", source="run")
     assert main(["--store", str(store), "check", "--sha", SHA]) == 0
     assert "every required reviewer" in capsys.readouterr().out
+
+
+# The four corrections of 15 December 2026. Each one is a store a person can
+# write by hand, which is the store this gate has to survive.
+
+
+def test_an_entry_that_claims_another_commit_is_refused(tmp_path):
+    """A verdict belongs to the commit it is filed under, and the key is the lookup.
+
+    An entry keyed by A whose own sha says B would credit A with B's verdicts:
+    both gates look the entry up by the key and never read the nested field.
+    """
+    store = tmp_path / "verdicts.json"
+    store.write_text(
+        json.dumps(
+            {
+                SHA: {
+                    "sha": OTHER,
+                    "verdicts": {
+                        reviewer: [
+                            {
+                                "phase": "pre_push",
+                                "verdict": "CLEAR",
+                                "source": "review thread",
+                                "recorded_at": "2026-12-15T06:00:00+00:00",
+                            }
+                        ]
+                        for reviewer in REVIEWERS
+                    },
+                }
+            }
+        )
+    )
+    with pytest.raises(Refusal, match="claims to be commit"):
+        missing(store, SHA)
+
+
+def test_a_store_key_that_is_not_a_full_sha_is_refused(tmp_path):
+    store = tmp_path / "verdicts.json"
+    store.write_text(json.dumps({"a1b2c3d": {"sha": "a1b2c3d", "verdicts": {}}}))
+    with pytest.raises(Refusal, match="full 40-character commit SHA"):
+        missing(store, SHA)
+
+
+def test_an_entry_without_its_own_sha_is_refused(tmp_path):
+    store = tmp_path / "verdicts.json"
+    store.write_text(json.dumps({SHA: {"verdicts": {}}}))
+    with pytest.raises(Refusal, match="does not carry its own full commit SHA"):
+        missing(store, SHA)
+
+
+def test_a_verdict_with_no_timestamp_is_refused(tmp_path):
+    """A null timestamp becomes the string "None", which sorts as the freshest.
+
+    Refused at load, so no comparison can be made against a row whose instant is
+    unknown.
+    """
+    store = tmp_path / "verdicts.json"
+    store.write_text(
+        json.dumps(
+            {
+                SHA: {
+                    "sha": SHA,
+                    "verdicts": {
+                        "chatgpt_web": [
+                            {
+                                "phase": "pre_push",
+                                "verdict": "CLEAR",
+                                "source": "review thread",
+                                "recorded_at": None,
+                            }
+                        ]
+                    },
+                }
+            }
+        )
+    )
+    with pytest.raises(Refusal, match="recorded_at is missing"):
+        missing(store, SHA)
+
+
+def test_a_timestamp_with_no_offset_is_refused(tmp_path):
+    store = tmp_path / "verdicts.json"
+    store.write_text(
+        json.dumps(
+            {
+                SHA: {
+                    "sha": SHA,
+                    "verdicts": {
+                        "chatgpt_web": [
+                            {
+                                "phase": "pre_push",
+                                "verdict": "CLEAR",
+                                "source": "review thread",
+                                "recorded_at": "2026-12-15T06:00:00",
+                            }
+                        ]
+                    },
+                }
+            }
+        )
+    )
+    with pytest.raises(Refusal, match="carries no UTC offset"):
+        missing(store, SHA)
+
+
+def test_timestamps_compare_as_instants_not_as_strings(tmp_path):
+    """10:00+02:00 is 08:00 UTC, so it is not after an observation at 09:00 UTC.
+
+    Compared as strings, "2026-12-15T10:00:00+02:00" sorts after
+    "2026-12-15T09:00:00+00:00" and would clear a verdict an hour too early.
+    """
+    from scripts.review_verdicts import require_clear_after
+
+    store = tmp_path / "verdicts.json"
+    for reviewer in REVIEWERS:
+        record(store, SHA, reviewer, "CLEAR", source="review thread", phase="post_push")
+    data = json.loads(store.read_text())
+    for reviewer in REVIEWERS:
+        data[SHA]["verdicts"][reviewer][0]["recorded_at"] = "2026-12-15T10:00:00+02:00"
+    store.write_text(json.dumps(data))
+    with pytest.raises(Refusal):
+        require_clear_after(store, SHA, "post_push", "2026-12-15T09:00:00+00:00")
+    require_clear_after(store, SHA, "post_push", "2026-12-15T07:00:00+00:00")

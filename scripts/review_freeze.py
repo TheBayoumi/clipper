@@ -1,5 +1,12 @@
 """Hold the branch still while an overall review reads it.
 
+NOT ENFORCED IN THE PUSH GATE, from 15 December 2026. The pre-push hook no longer
+calls this module: `scripts/pre_push_check.py` does not import it, and the
+`--freeze` argument is gone, so an open freeze does not stop a push through the
+gate. The module, its CLI and its tests are kept because it is the next stage's
+work, not because it guards anything today. Read the absence as a gap, not as
+coverage.
+
 From the owner's words on 12 December: "Dont change the normal gate, for this
 open code review one treat as overall as we need to freeze". A freeze is a state,
 not a habit: while one is open the pre-push check refuses every push and says

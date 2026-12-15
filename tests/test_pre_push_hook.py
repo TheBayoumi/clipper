@@ -1,8 +1,10 @@
-"""The hook itself must pass the real remote SHA to the scope check.
+"""The hook itself must pass git's own ref lines to the checks.
 
-The direct scope-check tests cannot catch a shell-level defect in the hook: the
-base it hands over is what this exercises, against a real bare remote that has a
-real main.
+The direct checks cannot catch a shell-level defect in the hook: what this
+exercises is the executable, against a real bare remote and a real verdict store.
+From 15 December 2026 the gate is the verdict record plus the checkpoint rule;
+the freeze and the main path scope are not read here, and the tests below assert
+that gap rather than a coverage it no longer has.
 """
 
 from __future__ import annotations
@@ -134,19 +136,38 @@ def test_a_permitted_main_push_still_refuses_an_uncleared_checkpoint(tmp_path):
     assert "post_push" in result.stderr
 
 
-def test_a_main_push_carrying_another_path_fails(tmp_path):
+def test_a_main_push_carrying_another_path_is_not_path_checked(tmp_path):
+    """The cut of 15 December 2026: push_scope_check is not in the gate.
+
+    A main push carrying an unrelated path is no longer refused here and the path
+    is not named. The checkpoint rule still applies, so the checkpoint is cleared
+    first to isolate the thing this test is about.
+    """
+    import time
+
+    from scripts.post_push_check import confirmation
+
     repo, base = _repo(tmp_path)
     (repo / "src").mkdir()
     (repo / "src" / "code.py").write_text("x = 1\n")
     head = _commit(repo, "code")
     store = tmp_path / "verdicts.json"
     _clear(store, head)
+    confirmation(store, base, base)
+    time.sleep(0.01)
+    _clear(store, base, phase="post_push")
     result = _hook(repo, f"refs/heads/main {head} refs/heads/main {base}\n", store)
-    assert result.returncode == 1
-    assert "src/code.py" in result.stderr
+    assert result.returncode == 0, result.stderr
+    assert "src/code.py" not in result.stderr
 
 
-def test_an_all_zero_remote_sha_is_refused_rather_than_passed_through(tmp_path):
+def test_an_all_zero_remote_sha_is_not_treated_as_a_checkpoint(tmp_path):
+    """A new ref has no checkpoint, so the all-zero SHA is skipped, not looked up.
+
+    The refusal this used to assert came from the main scope check, which is no
+    longer in the gate. What remains is that the zero SHA is never used as a prior
+    SHA, so a clear commit on a new ref passes.
+    """
     repo, _ = _repo(tmp_path)
     wf = repo / WORKFLOW
     wf.parent.mkdir(parents=True, exist_ok=True)
@@ -155,8 +176,7 @@ def test_an_all_zero_remote_sha_is_refused_rather_than_passed_through(tmp_path):
     store = tmp_path / "verdicts.json"
     _clear(store, head)
     result = _hook(repo, f"refs/heads/main {head} refs/heads/main {ZERO}\n", store)
-    assert result.returncode == 1
-    assert "cannot be established" in result.stderr
+    assert result.returncode == 0, result.stderr
 
 
 def test_a_second_ref_cannot_lend_its_sha_to_the_checkpoint_check(tmp_path):

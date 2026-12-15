@@ -1,5 +1,11 @@
 """A push to main may carry the authorisation workflow and nothing else.
 
+NOT ENFORCED IN THE PUSH GATE, from 15 December 2026. The pre-push hook no longer
+calls this module: `scripts/pre_push_check.py` does not import it, so a push to
+main is not path-checked by the gate. The module, its CLI and its tests are kept
+because it is the next stage's work, not because it guards anything today. Read
+the absence as a gap, not as coverage.
+
 The owner's rule: main stays out of scope except for the workflow file. This
 refuses everything else by path. It compares trees, not commits, so a merge that
 carries other files is refused even though the merge commit changes nothing, and
