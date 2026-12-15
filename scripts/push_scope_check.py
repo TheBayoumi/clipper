@@ -1,0 +1,81 @@
+"""A push to main may carry the authorisation workflow and nothing else.
+
+The owner's rule: main stays out of scope except for the workflow file. This
+refuses everything else by path. It compares trees, not commits, so a merge that
+carries other files is refused even though the merge commit changes nothing, and
+rename detection is off, so a rename arrives as a delete plus an add.
+"""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+
+DEFAULT_ALLOWED: tuple[str, ...] = (".github/workflows/production-authorisation.yml",)
+
+
+class Refusal(Exception):
+    """A refusal that names what is out of scope."""
+
+
+def _git(repo: str | None, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", *args], capture_output=True, text=True, check=False, cwd=repo)
+
+
+def changed_paths(base: str, sha: str, repo: str | None = None) -> list[str]:
+    result = _git(repo, "diff", "--name-only", "--no-renames", base, sha)
+    if result.returncode != 0:
+        raise Refusal(f"cannot read the range {base}..{sha}: {result.stderr.strip()}")
+    return [line for line in result.stdout.splitlines() if line.strip()]
+
+
+def check(
+    sha: str,
+    branch: str,
+    base: str | None,
+    allowed: tuple[str, ...],
+    repo: str | None = None,
+) -> None:
+    if branch != "main":
+        return
+    if not base:
+        raise Refusal(
+            "push refused: main has no readable base here, so the scope of this push "
+            "cannot be established"
+        )
+    paths = changed_paths(base, sha, repo)
+    outside = [path for path in paths if path not in allowed]
+    if outside:
+        raise Refusal(
+            "push refused: a push to main may carry only "
+            + ", ".join(allowed)
+            + f", and this one carries {len(outside)} other path(s): "
+            + ", ".join(outside[:20])
+            + (" ..." if len(outside) > 20 else "")
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sha", required=True)
+    parser.add_argument("--branch", required=True)
+    parser.add_argument("--base", default=None, help="the remote main this push builds on")
+    parser.add_argument("--allow", action="append", default=None)
+    parser.add_argument("--repo", default=None, help="the repository to read; default is the cwd")
+    args = parser.parse_args(argv)
+    allowed = tuple(args.allow) if args.allow else DEFAULT_ALLOWED
+    try:
+        check(args.sha, args.branch, args.base, allowed, args.repo)
+    except Refusal as refusal:
+        print(str(refusal), file=sys.stderr)
+        return 1
+    if args.branch != "main":
+        print(f"{args.branch} is not main, so the main scope check does not apply")
+        return 0
+    print(f"{args.sha} carries only {', '.join(allowed)} for main")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

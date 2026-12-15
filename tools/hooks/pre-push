@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Stage 7's pre-push gate. Enable it in a clone with:
+#   git config core.hooksPath tools/hooks
+# It reads the refs git is about to push from stdin and refuses any commit with
+# no CLEAR pre-push verdict, any commit while the branch is frozen, any deletion
+# of main, any main push carrying another path, and any push that would overtake
+# the post-push review of the checkpoint before it. It never reads HEAD.
+set -uo pipefail
+repo_root="$(git rev-parse --show-toplevel)"
+
+# Prefer the repository's own interpreter: the checks use 3.11+ syntax, and a
+# bare python3 on a machine with 3.10 fails on an import rather than a verdict.
+if [ -n "${CLIPPER_PYTHON:-}" ]; then
+    python_bin="$CLIPPER_PYTHON"
+elif [ -x "$repo_root/.venv312/bin/python" ]; then
+    python_bin="$repo_root/.venv312/bin/python"
+else
+    python_bin="python3"
+fi
+
+store_args=()
+if [ -n "${CLIPPER_VERDICT_STORE:-}" ]; then
+    store_args=(--store "$CLIPPER_VERDICT_STORE")
+fi
+
+input="$(cat)"
+
+if ! printf '%s\n' "$input" | "$python_bin" "$repo_root/scripts/pre_push_check.py" "${store_args[@]}"; then
+    exit 1
+fi
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+    [ -z "${local_sha:-}" ] && continue
+    case "$remote_ref" in
+        refs/heads/main)
+            if ! "$python_bin" "$repo_root/scripts/push_scope_check.py" \
+                --sha "$local_sha" --branch main --base "${remote_sha%%[!0]*}" \
+                --repo "$repo_root"; then
+                exit 1
+            fi
+            ;;
+        refs/heads/*)
+            branch="${remote_ref#refs/heads/}"
+            if ! printf '%s\n' "$input" | "$python_bin" "$repo_root/scripts/pre_push_check.py" \
+                "${store_args[@]}" --prior "$1:$branch"; then
+                exit 1
+            fi
+            ;;
+    esac
+done <<< "$input"
+
+exit 0
