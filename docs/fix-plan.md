@@ -171,3 +171,18 @@ Run on the reconstructed tree at 0d38177e with those installed:
 3939 tests passed, 0 failed, 10 skipped, plus the known pre-existing failure in
 `tests/test_book_modal_cpu_launcher.py::test_real_child_cli_proves_source_pin_before_remote_compaction`,
 which reproduces at the Stage 0 tip.
+
+## Checkpoint destination
+
+Owner-only Google Drive folder **Clipper private output checkpoints**,
+id `1K1Jbn9r48xMRcb-zd_8D1XeomMLBdQnV`, on the default Workspace account
+(mahmoud.bayoumi.mb@gmail.com). Both the folder and the uploaded bundles carry a
+single owner permission and are not shared.
+
+Standing step: after every accepted batch, upload the current git bundle there
+with a timestamped name, `clipper-<tip>-<UTC timestamp>.bundle`, then list the
+folder back and confirm the file and its byte size. A backup nobody has read
+back is the same category as a gate nobody measured.
+
+First upload: `clipper-069db34f-20261215T004327Z.bundle`, 6977083 bytes,
+verified present with the same size after upload.
