@@ -435,3 +435,97 @@ tests/test_book_public_rehearsal.py, were run at 73e7deb, at c766dc1 and at the
 last accepted Stage 6 tip 45ba27df: the first fails identically at all three, so it
 predates this work, and the second passes at all three (its earlier failure was not
 reproducible and is recorded as such, not as fixed).
+
+## Two live defects at HEAD, reproduced
+
+The whole-tree review of the bounded set at a100326 (scripts/push_gate.py,
+scripts/review_verdicts.py, scripts/store_schema.py, tools/hooks/pre-push, the
+five gate test files and this repository's design document) came back NOT CLEAR
+on seven findings, H01 to H07. Two of them are not claims: I built the case for
+each and watched the gate. The rest (H03 raw values escaping in diagnostics, H04
+transports canonicalising to one identity, H05 the store-only exemption's
+breadth, H06 a refusal reported after the write succeeded, H07 tests that do not
+pin what they name) are recorded as the reviewer's findings, unreproduced here.
+
+### H02, reproduced: a destination alias reuses an obsolete clearance
+
+The case: a fixture repository at A with B and C on the review branch, a real
+bare destination repository, and the same repository named two ways - by its
+absolute path, then by its file URL. The gate derives two different identities,
+which is the defect:
+
+- path identity `cdcd49aa951d5c1b804242b8297a8543d9704ba7aa8bed0ef96f9ec61057d857`
+- file identity `5cd4e27da956b6832bc8de26a4b16117c4299472c3cd0494847d1aa287535ae2`
+
+Both are digests of that fixture's path and URL, not stable values.
+
+The sequence, with verdicts recorded so that no refusal below could be a
+missing-verdict refusal:
+
+1. Push B with remote tip A, destination as the path. Refused: "the checkpoint
+   before this one ... no CLEAR post_push verdict recorded after
+   2026-12-15T14:21:04.451679+00:00 for A". A was observed under the path identity.
+2. Record A's post-push CLEAR. Retry the same push. Allowed: "P2 checkpoint".
+3. Push C with remote tip B, destination as the file URL. Refused, the same
+   checkpoint reason, now for B and under the second identity.
+4. Record B's post-push CLEAR. The remote now returns to A.
+5. Push B with remote tip A again, destination as the path. **Allowed**, exit 0,
+   "P2 checkpoint", empty stderr.
+
+Step 5 is the defect. A's post-push clearance predates the remote moving to B and
+back, and the gate accepted it, because the move happened in the other identity's
+history and the path identity's generation for A never saw it. The store ends
+holding two open generations for one physical ref, one per identity, each with
+its own receipt.
+
+### H01, reproduced: a refused push closes a generation and opens its replacement
+
+Two refused pushes against the same destination, with no verdicts recorded:
+
+1. First refusal, remote tip A: exit 1, and the store is created with generation
+   1, open, one receipt for A.
+2. Second refusal, remote tip B: exit 1 again, and the store now shows generation
+   1 with `closed: true` and generation 2 open with a receipt for B.
+
+So the authorisation state moved on a refusal, and specifically by the
+close-and-replace operation that the generation model uses to say "the tip
+moved, review it again".
+
+### What a fix would have to do, in prose
+
+**H02, identity.** The identity has to be computed from what git resolves the
+destination to, not from how it was spelled: a filesystem path and its `file://`
+URL reduce to one canonical path, and the same reduction has to cover `ssh://`,
+`https://` and a named remote for one repository, or the defect simply reappears
+in a different pair. The harder half is migration. The store keeps digests only,
+never the destination text, so existing generations cannot be re-keyed to a new
+identity - there is nothing left to recompute them from. That leaves two honest
+options and no third: treat generations recorded under the old rule as readable
+history that can never satisfy P2 under the new identity, so the first push after
+the change re-observes; or refuse to read a store whose generations predate the
+change and require an explicit migration step that re-observes every live ref.
+Either way the fix must say what happens to the two open generations a store
+built under the old rule already holds, and neither option may silently drop
+them.
+
+**H01, append-only on refusal.** A refusal may append what git reported, but must
+not close a generation or open a replacement. That changes what a generation
+means: a generation is currently "a period in which the ref's tip was constant",
+and the gate infers a tip change from two observations. Append-only turns the
+observations into a receipt log, and the checkpoint question becomes "is there a
+CLEAR post_push verdict after the latest receipt for this tip" rather than "after
+this generation's observed_at". The four tests that currently require a refused
+push to write - test_a_retry_after_a_refusal_keeps_the_checkpoint_observation,
+test_a_frozen_ref_still_records_what_git_reported,
+test_an_observation_survives_a_refusal_raised_while_deciding and
+test_a_shallow_refusal_still_records_what_git_reported - all survive unchanged,
+because each asserts that what git reported survives a refusal, not that a
+generation closed. What does need rewriting is
+test_a_returning_tip_opens_a_new_generation_and_needs_fresh_reviews, which
+encodes the close-and-replace model directly: under a receipt log the returning
+tip is a new receipt, and the test has to assert the fresh-review requirement
+from the receipt timestamps instead of from generation ordinals.
+
+Neither fix is written here. Both wait on his answer to the two questions: whether
+a refusal may change authorisation state or only append what it saw, and whether
+destination identity must unify the transports git treats as one repository.
