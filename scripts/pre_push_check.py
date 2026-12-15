@@ -99,6 +99,7 @@ def check(
     shas: list[str],
     deletions: list[str] | None = None,
     prior_sha: str | None = None,
+    prior_from_git: bool = True,
 ) -> list[str]:
     """Refusal texts for every commit that may not move; empty means allowed."""
     refusals: list[str] = []
@@ -128,7 +129,7 @@ def check(
             # A phase-only lookup here would let the hook advance past a checkpoint
             # that the checker itself refuses.
             try:
-                require_post_push_clearance(store, prior_sha, prior_sha)
+                require_post_push_clearance(store, prior_sha, prior_sha, record=prior_from_git)
             except Refusal as refusal:
                 refusals.append(f"push refused: the checkpoint before this one. {refusal}")
 
@@ -161,6 +162,19 @@ def hook_mode_refusals(
         if local_sha == ZERO_SHA:
             if remote_ref == "refs/heads/main":
                 refusals.append(f"push refused: {remote_ref} may not be deleted")
+                continue
+            # Deleting a branch must not drop a checkpoint that has not cleared its
+            # own post-push review. Otherwise delete-and-recreate bypasses it: the
+            # recreated ref arrives with an all-zero remote SHA, which is no
+            # checkpoint at all, and the review the old tip owed is never asked for.
+            if remote_sha and remote_sha != ZERO_SHA:
+                try:
+                    require_post_push_clearance(args.store, remote_sha, remote_sha)
+                except Refusal as refusal:
+                    refusals.append(
+                        f"push refused: deleting {remote_ref} would drop a checkpoint whose "
+                        f"post-push review has not cleared. {refusal}"
+                    )
             continue
         refusals.extend(
             check(
@@ -206,7 +220,7 @@ def main(argv: list[str] | None = None, stdin_lines: list[str] | None = None) ->
                 file=sys.stderr,
             )
             return 1
-        print(f"{len(records)} ref(s) checked: verdicts, freeze, destination scope and checkpoint")
+        print(f"{len(records)} ref(s) checked: verdicts, main deletion and the checkpoint")
         return 0
 
     if args.sha:
@@ -233,7 +247,9 @@ def main(argv: list[str] | None = None, stdin_lines: list[str] | None = None) ->
             print("nothing to check: every ref in this push is a deletion")
             return 0
 
-    refusals = check(args.store, shas, deletions, args.prior_sha)
+    # A prior SHA typed into this CLI is not evidence from git, so this path may
+    # read an observation but never create one.
+    refusals = check(args.store, shas, deletions, args.prior_sha, False)
     if refusals:
         for refusal in refusals:
             print(refusal, file=sys.stderr)

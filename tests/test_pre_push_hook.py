@@ -16,6 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "tools" / "hooks" / "pre-push"
 WORKFLOW = ".github/workflows/production-authorisation.yml"
+BRANCH = "review/unified-tts-cleanup"
 ZERO = "0" * 40
 
 
@@ -240,3 +241,18 @@ def test_the_hook_refuses_a_checkpoint_cleared_only_before_observation(tmp_path)
 
     allowed = _hook(repo, f"refs/heads/main {head} refs/heads/main {base}\n", store)
     assert allowed.returncode == 0, allowed.stderr
+
+
+def test_deleting_a_branch_whose_checkpoint_has_not_cleared_is_refused(tmp_path):
+    """B02, 15 December 2026: delete-and-recreate must not shed a checkpoint.
+
+    A non-main branch could be deleted while its tip still owed a post-push
+    review, and recreating it arrived with an all-zero remote SHA, which is no
+    checkpoint at all. The deletion itself is now what has to be cleared.
+    """
+    repo, base = _repo(tmp_path)
+    store = tmp_path / "verdicts.json"
+    _clear(store, base)  # pre-push clear, never post-push cleared
+    result = _hook(repo, f"(delete) {ZERO} refs/heads/{BRANCH} {base}\n", store)
+    assert result.returncode == 1
+    assert "post-push" in result.stderr

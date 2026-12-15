@@ -344,8 +344,10 @@ bootstrap exemption, no owner-acceptance line to fill in later, and no path that
 lets a commit move on fewer verdicts than the set requires.
 
 Two reviewers is a smaller set, not a weaker gate. Both verdicts are still
-required, on the exact pushed SHA, in both phases; the freeze, the destination
-scope check and the no-overtaking rule are unchanged.
+required, on the exact pushed SHA, in both phases; the no-overtaking rule is
+unchanged. The freeze and the destination scope check were cut from the enforced
+gate on 15 December 2026 and are kept for the next stage - see
+docs/stage7-review-gate.md, "The cut of 15 December 2026".
 
 Three commits reached review/unified-tts-cleanup before this gate existed:
 76995af1, 1470d256 and 7a0ecea1, all on 15 December before the gate came into

@@ -95,7 +95,7 @@ def remote_tip(remote: str, branch: str, repo: str | None = None) -> str | None:
     return None
 
 
-def confirmation(store: Path, sha: str, tip: str) -> dict[str, object]:
+def confirmation(store: Path, sha: str, tip: str, *, record: bool = True) -> dict[str, object]:
     """When this exact tip was first observed as pushed, recorded once.
 
     A `post_push` verdict is only evidence if it was given after the commit was
@@ -111,6 +111,16 @@ def confirmation(store: Path, sha: str, tip: str) -> dict[str, object]:
     existing = confirmations.get(sha)
     if isinstance(existing, dict) and existing.get("tip") == tip:
         return existing
+    if not record:
+        # A caller that has not read the remote must not be able to manufacture
+        # the observation its own clearance is measured against. A prior SHA typed
+        # into a CLI is a claim, not evidence that the commit ever landed, and an
+        # observation made from it would let post-push verdicts recorded while the
+        # commit was still local count as reviews of a push that had not happened.
+        raise Refusal(
+            f"no observation of {sha} with tip {tip}: this tip has not been seen landing on "
+            "any remote, so a post-push review cannot be shown to follow its push"
+        )
     row = {
         "tip": tip,
         "observed_at": datetime.now(UTC).isoformat(timespec="microseconds"),
@@ -120,7 +130,7 @@ def confirmation(store: Path, sha: str, tip: str) -> dict[str, object]:
     return row
 
 
-def require_post_push_clearance(store: Path, sha: str, tip: str) -> None:
+def require_post_push_clearance(store: Path, sha: str, tip: str, *, record: bool = True) -> None:
     """The one post-push test both enforcement paths use.
 
     `tip` is the SHA the remote holds for this commit. The observation is
@@ -128,7 +138,7 @@ def require_post_push_clearance(store: Path, sha: str, tip: str) -> None:
     after it count. An absent observation therefore refuses: a review cannot be
     shown to have happened after a push nobody saw.
     """
-    row = confirmation(store, sha, tip)
+    row = confirmation(store, sha, tip, record=record)
     require_clear_after(store, sha, "post_push", str(row["observed_at"]))
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 
 import pytest
@@ -174,7 +175,7 @@ def test_a_new_push_cannot_overtake_the_post_push_review_of_the_checkpoint(
     code = main(["--store", str(store), "--sha", head, "--prior-sha", parent])
     assert code == 1
     err = capsys.readouterr().err
-    assert parent in err and "post_push" in err
+    assert parent in err and "post-push" in err
 
 
 def test_the_checkpoint_comes_from_the_destination_sha_git_supplies(
@@ -199,4 +200,26 @@ def test_the_checkpoint_comes_from_the_destination_sha_git_supplies(
     capsys.readouterr()
     # The other ref in the same push names a checkpoint that has not cleared.
     assert main(["--store", str(store), "--sha", head, "--prior-sha", "e" * 40]) == 1
-    assert "post_push" in capsys.readouterr().err
+    assert "post-push" in capsys.readouterr().err
+
+
+def test_a_standalone_prior_sha_cannot_manufacture_an_observation(
+    tmp_path, head_and_parent, capsys
+):
+    """B01, 15 December 2026: a typed prior SHA is a claim, not evidence.
+
+    The CLI used to create a push confirmation for whatever --prior-sha named,
+    even for a commit that had never landed anywhere. Post-push verdicts recorded
+    while that commit was still local then counted as reviews of a push that had
+    not happened, and the next push advanced past it. The observation may only be
+    created by a path that actually read the remote, so this one refuses and
+    writes nothing.
+    """
+    head, parent = head_and_parent
+    store = tmp_path / "verdicts.json"
+    _clear(store, head)
+    code = main(["--store", str(store), "--sha", head, "--prior-sha", parent])
+    assert code == 1
+    assert "not been seen landing" in capsys.readouterr().err
+    data = json.loads(store.read_text())
+    assert parent not in data.get("push_confirmations", {})

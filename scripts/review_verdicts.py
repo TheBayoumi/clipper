@@ -8,8 +8,13 @@ ChatGPT web. His words, 15 December 2026, message
 phonemsg-01M9W3ZMZ8S6HMNSR4EM6XJZZW: "So update the hardcoded rule for 2
 reviewer instead of 3, and no exceptions". Codex is no longer in the required
 set. Two reviewers is a smaller set, not a weaker gate: both verdicts, on the
-exact pushed SHA, in both phases, with the freeze, the scope check and the
-no-overtaking rule unchanged.
+exact pushed SHA, in both phases, with the no-overtaking rule unchanged.
+
+From 15 December 2026 the push gate is this record plus
+`scripts/pre_push_check.py`, and nothing else: the freeze
+(`scripts/review_freeze.py`) and the main path scope
+(`scripts/push_scope_check.py`) are no longer enforced by it. Both are kept for
+the next stage. docs/stage7-review-gate.md carries the decision.
 
 A verdict is stored against the full 40-character commit SHA. An abbreviated SHA
 is refused: the owner's objection was that no verdict pointed at a commit that

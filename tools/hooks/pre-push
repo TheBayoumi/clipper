@@ -2,9 +2,14 @@
 # Stage 7's pre-push gate. Enable it in a clone with:
 #   git config core.hooksPath tools/hooks
 # It reads the refs git is about to push from stdin and refuses any commit with
-# no CLEAR pre-push verdict, any commit while the branch is frozen, any deletion
-# of main, any main push carrying another path, and any push that would overtake
-# the post-push review of the checkpoint before it. It never reads HEAD.
+# no CLEAR pre-push verdict, any deletion of main, any deletion of a branch whose
+# tip has not cleared its post-push review, and any push that would overtake the
+# post-push review of the checkpoint before it. It never reads HEAD.
+#
+# It does NOT enforce the freeze (scripts/review_freeze.py) or the main path
+# scope (scripts/push_scope_check.py): both were cut from this gate on
+# 15 December 2026 and are kept for the next stage. See
+# docs/stage7-review-gate.md before reading this hook as coverage of either.
 set -uo pipefail
 repo_root="$(git rev-parse --show-toplevel)"
 
