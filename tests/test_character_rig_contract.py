@@ -7,8 +7,8 @@ import importlib.util
 import json
 import struct
 import sys
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 import pytest
 
@@ -139,7 +139,7 @@ def test_skin_weights_cannot_be_missing_for_skinned_mesh(tmp_path: Path) -> None
 
 def test_a_skin_that_repeats_one_joint_index_is_refused(tmp_path: Path) -> None:
     """FP-19: a joint count is a count of distinct joints."""
-    repeated = list(range(15)) + [0]
+    repeated = [*list(range(15)), 0]
     path = fixture_glb(tmp_path, edit=lambda data: data["skins"][0].update(joints=repeated))
 
     with pytest.raises(rig.RigContractError, match="repeats a joint index"):
@@ -175,7 +175,7 @@ def test_an_unweighted_joint_is_legitimate(tmp_path: Path) -> None:
 
 def test_a_joint_index_at_the_node_bound_is_refused(tmp_path: Path) -> None:
     """FP-19: the upper bound of the collection a reference names."""
-    beyond = list(range(15)) + [17]  # the fixture has sixteen joints plus the actor node
+    beyond = [*list(range(15)), 17]  # the fixture has sixteen joints plus the actor node
     path = fixture_glb(tmp_path, edit=lambda data: data["skins"][0].update(joints=beyond))
 
     with pytest.raises(rig.RigContractError, match="essential body joints"):

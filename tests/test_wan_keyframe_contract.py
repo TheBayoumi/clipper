@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import importlib.util
 import hashlib
+import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -250,7 +250,7 @@ def test_a_mutated_field_with_a_retained_key_is_refused(source_image, field: str
 def test_a_reference_mutation_with_a_retained_key_is_refused(source_image) -> None:
     worker = _worker()
     request = _genuine_request(source_image)
-    with pytest.raises(ValueError, match="source bytes changed|cache identity"):
+    with pytest.raises(ValueError, match=r"source bytes changed|cache identity"):
         worker.validate_request(b"different reference bytes", request)
 
 

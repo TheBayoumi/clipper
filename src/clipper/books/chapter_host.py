@@ -1462,7 +1462,9 @@ def verified_review_bytes(review_obj: object, review_id: str) -> str:
     would keep its identity. Recomputing over the bytes the record carries is the
     check; the copy is only a claim.
     """
-    stored = review_obj.get("review_bytes") if isinstance(review_obj, dict) else None
+    if not isinstance(review_obj, dict):
+        raise PrivateHostStop("hybrid final human approval record is not an object")
+    stored = review_obj.get("review_bytes")
     if not isinstance(stored, str):
         raise PrivateHostStop("hybrid final human approval record carries no review bytes")
     if hashlib.sha256(stored.encode("utf-8")).hexdigest() != review_id:

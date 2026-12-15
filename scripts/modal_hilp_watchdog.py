@@ -16,7 +16,6 @@ import yaml
 from modal_execution_spy import ModalExecutionSpy
 
 from clipper import producer_inventory
-
 from clipper.modal_execution import (
     ProductionCallNotTerminated,
     UsageCeilingExceeded,

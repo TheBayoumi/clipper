@@ -81,7 +81,7 @@ def test_the_render_records_what_produced_each_scored_image(tmp_path: Path) -> N
 
 
 def test_an_image_from_a_different_render_is_refused(tmp_path: Path) -> None:
-    pdf, out, manifest = _rendered(tmp_path)
+    _pdf_path, out, manifest = _rendered(tmp_path)
     page = out / "page-1.png"
     page.write_bytes(page.read_bytes() + b"stale")
 

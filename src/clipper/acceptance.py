@@ -180,7 +180,6 @@ def validate_live_run(
     if set(attempt_concepts) != rendered_plans:
         raise ValueError("render attempt ledger does not cover every accepted plan")
 
-
     run_metadata = manifest.get("run_metadata") or {}
     if not isinstance(run_metadata, dict):
         raise ValueError("run_metadata must be an object")

@@ -32,7 +32,7 @@ class GitHubRefs:
         self, path: str, payload: dict[str, str] | None = None, *, missing_ok: bool = False
     ) -> dict[str, object] | None:
         data = None if payload is None else json.dumps(payload).encode()
-        request = Request(
+        request = Request(  # noqa: S310 - the base is checked to be https above
             self._base + path,
             data=data,
             headers={
@@ -41,6 +41,9 @@ class GitHubRefs:
                 "Content-Type": "application/json",
             },
         )
+        # The base is a fixed https API root; refuse anything else before opening.
+        if not self._base.startswith("https://"):
+            raise IdentityError("GitHub API base is not https")
         try:
             with self._opener.open(request, timeout=15) as response:
                 raw = response.read(_MAX_BODY_BYTES + 1)

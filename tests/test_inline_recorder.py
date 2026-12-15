@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -122,7 +123,7 @@ def run_inline(
     job: str = "record-invalidations",
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    script = Path(tmp_path or "/tmp") / f"inline-{job}-under-test.py"
+    script = Path(tmp_path or tempfile.gettempdir()) / f"inline-{job}-under-test.py"
     script.write_text(inline_script(job))
     env = {
         "GITHUB_API_URL": url,

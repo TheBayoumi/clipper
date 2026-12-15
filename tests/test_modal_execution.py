@@ -2379,15 +2379,17 @@ def test_an_over_budget_answer_is_refused_before_the_run_is_materialized(
         "run_volume": "clipper-artifacts",
     }
 
-    with patch.object(modal_execution, "_materialize_remote_run") as materialize:
-        with pytest.raises(RuntimeError, match="aggregate usage exceeds"):
-            modal_execution._complete_remote_run(
-                response,
-                execution_id="e" * 32,
-                verified_git_sha="a" * 40,
-                identity=AUTHENTICATED_IDENTITIES["pipeline"],
-                budget=budget,
-                ceilings_path=request,
-                artifact_root=tmp_path,
-            )
+    with (
+        patch.object(modal_execution, "_materialize_remote_run") as materialize,
+        pytest.raises(RuntimeError, match="aggregate usage exceeds"),
+    ):
+        modal_execution._complete_remote_run(
+            response,
+            execution_id="e" * 32,
+            verified_git_sha="a" * 40,
+            identity=AUTHENTICATED_IDENTITIES["pipeline"],
+            budget=budget,
+            ceilings_path=request,
+            artifact_root=tmp_path,
+        )
     materialize.assert_not_called()
