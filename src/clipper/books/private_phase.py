@@ -146,6 +146,18 @@ RESOURCE_APPROVALS = (
 ZERO_OVERAGE_FIELD = "merchant_zero_overage"
 
 
+def require_resource_approval(manifest: dict[str, Any]) -> None:
+    """The accelerator and its approval are one pair, checked in one place (FP-40).
+
+    Both the manifest contract and the live-execution guard call this, so there
+    is a single definition of the pair and two call sites that cannot drift.
+    """
+    require(
+        (manifest.get("accelerator"), manifest.get("resource_approval")) in RESOURCE_APPROVALS,
+        "manifest resource approval",
+    )
+
+
 def require_live_qualification(manifest: dict[str, Any]) -> None:
     """A live phase needs the owner's resource approval and zero-overage terms (FP-40).
 
@@ -153,10 +165,7 @@ def require_live_qualification(manifest: dict[str, Any]) -> None:
     detached start cannot reach Modal with less qualification than the public
     one, and neither can create a Volume or upload private inputs first.
     """
-    require(
-        (manifest.get("accelerator"), manifest.get("resource_approval")) in RESOURCE_APPROVALS,
-        "manifest resource approval",
-    )
+    require_resource_approval(manifest)
     require(
         manifest.get(ZERO_OVERAGE_FIELD) is True,
         "live phase blocked pending merchant zero-overage and owner resource approval",
@@ -209,6 +218,7 @@ def validate_manifest(raw: object) -> dict[str, Any]:
         and (raw["accelerator"], raw["resource_approval"]) in RESOURCE_APPROVALS,
         "manifest resource bounds or approval",
     )
+    require_resource_approval(raw)
     require(raw["phase"] in ("brief", "script"), "manifest phase")
     for key in ("review_sha256", "expected_brief_identity", "checkpoint_sha256"):
         require(

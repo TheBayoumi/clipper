@@ -523,3 +523,42 @@ def test_a_detached_start_with_the_record_proceeds_to_create_the_volume(
     result = _start(tmp_path, ctx)
     assert result["status"] == "DETACHED_RUNNING"
     assert ctx["factory_calls"]
+
+
+def test_the_shared_guard_enforces_the_accelerator_and_approval_pair() -> None:
+    """FP-40: the guard itself rejects a mismatched pair, not only the manifest contract."""
+    qualified = {
+        "accelerator": "none",
+        "resource_approval": "EXPLICIT_PRIVATE_CPU_PHASE",
+        "merchant_zero_overage": True,
+    }
+    private_phase.require_live_qualification(qualified)
+
+    for accelerator, approval in (
+        ("L4", "EXPLICIT_PRIVATE_CPU_PHASE"),
+        ("A100", "EXPLICIT_PRIVATE_L4_PHASE"),
+        ("none", None),
+    ):
+        with pytest.raises(private_phase.PrivatePhaseError, match="resource approval"):
+            private_phase.require_live_qualification(
+                {
+                    "accelerator": accelerator,
+                    "resource_approval": approval,
+                    "merchant_zero_overage": True,
+                }
+            )
+
+
+def test_a_live_start_with_a_mismatched_pair_never_reaches_the_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _setup(tmp_path, monkeypatch)
+    ctx["manifest"]["accelerator"] = "L4"
+    ctx["manifest"]["resource_approval"] = "EXPLICIT_PRIVATE_CPU_PHASE"
+    ctx["identity"] = content_fingerprint(ctx["manifest"])
+    identify = Mock(side_effect=AssertionError("provider opened before qualification"))
+    monkeypatch.setattr(private_modal, "identify", identify)
+
+    with pytest.raises(private_phase.PrivatePhaseError):
+        _start(tmp_path, ctx)
+    identify.assert_not_called()
