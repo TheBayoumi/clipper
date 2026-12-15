@@ -49,14 +49,21 @@ def main(argv: list[str]) -> int:
             next(base.glob("chapter-evaluations/*/source-ledger.json")).read_bytes()
         )
         decisions = ordered_audit_rows(base, ledger)
+        expected = [str(window["audit_id"]) for window in hybrid.audit_windows(ledger)]
         entries = hybrid.validate_ledger(ledger)
         with model_profile.use("qwen3.5-4b-constrained-audit"):
             groups, _ = hybrid._build_beats(
                 entries, hybrid._effective_decisions(entries, decisions), MAX_BEATS
             )
         rows = variant_comparison.compare(groups, entries)
+    # FP-20: the report names the attempt whose audit windows it used, so a
+    # comparison can be traced to one attempt rather than to a merged pool.
+    report = {
+        "audit_ids": expected,
+        "variants": [dataclasses.asdict(r) for r in rows],
+    }
     if "--json" in argv:
-        print(json.dumps([dataclasses.asdict(r) for r in rows], indent=2))
+        print(json.dumps(report, indent=2))
     else:
         print(variant_comparison.table(rows))
     return 0

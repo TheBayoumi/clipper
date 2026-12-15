@@ -473,3 +473,14 @@ def test_a_report_for_the_right_plan_but_the_wrong_concept_is_refused(tmp_path: 
 
     with pytest.raises(ValueError, match="exactly one PASS boundary-QC"):
         validate_live_run(tmp_path)
+
+
+def test_a_report_naming_another_plan_keeps_no_valid_digest(tmp_path: Path) -> None:
+    """FP-38: the report's plan is checked against plan authority, not against itself."""
+    _write_live_run(tmp_path, eligible=2)
+    manifest = _manifest(tmp_path)
+    manifest["editorial_qc"][0]["plan_id"] = manifest["editorial_qc"][1]["plan_id"]
+    _save_manifest(tmp_path, manifest)
+
+    with pytest.raises(ValueError, match="exactly one PASS multimodal-editorial-QC"):
+        validate_live_run(tmp_path)

@@ -63,3 +63,13 @@ def test_a_missing_window_is_refused(tmp_path: Path, monkeypatch) -> None:
 
     with pytest.raises(SystemExit, match="missing audit windows"):
         variants.ordered_audit_rows(tmp_path, ledger)
+
+
+def test_the_report_names_the_attempt_it_used(tmp_path: Path, monkeypatch) -> None:
+    ledger = _ledger(monkeypatch, ["b002", "a001"])
+    _write(tmp_path, "b002", [{"id": "u1", "decision": "from-b"}])
+    _write(tmp_path, "a001", [{"id": "u1", "decision": "from-a"}])
+    rows = variants.ordered_audit_rows(tmp_path, ledger)
+    expected = [str(window["audit_id"]) for window in variants.hybrid.audit_windows(ledger)]
+    assert expected == ["b002", "a001"]
+    assert set(rows) == {"u1"}

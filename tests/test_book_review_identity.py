@@ -57,3 +57,17 @@ def test_a_record_whose_parsed_review_disagrees_with_its_bytes_is_refused() -> N
 def test_a_matching_record_is_accepted() -> None:
     record, review_id = _record({"reviewer": "Synthetic", "decisions": ["a"]})
     assert host.verified_review_bytes(record, review_id) == record["review_bytes"]
+
+
+def test_an_independently_valid_replacement_review_is_refused() -> None:
+    """FP-39: a valid review B cannot stand in for the review A that generated the run."""
+    review_a = {"reviewer": "Synthetic", "decisions": ["a"], "brief_sha256": "b" * 64}
+    record_a, identity_a = _record(review_a)
+    review_b = {"reviewer": "Synthetic", "decisions": ["b"], "brief_sha256": "b" * 64}
+    body_b = json.dumps(review_b, separators=(",", ":"))
+    record_a["review"] = review_b
+    record_a["review_bytes"] = body_b
+    record_a["review_sha256"] = hashlib.sha256(body_b.encode("utf-8")).hexdigest()
+
+    with pytest.raises(host.PrivateHostStop, match="do not match their identity"):
+        host.verified_review_bytes(record_a, identity_a)

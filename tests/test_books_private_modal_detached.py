@@ -562,3 +562,18 @@ def test_a_live_start_with_a_mismatched_pair_never_reaches_the_provider(
     with pytest.raises(private_phase.PrivatePhaseError):
         _start(tmp_path, ctx)
     identify.assert_not_called()
+
+
+def test_a_valid_resource_approval_cannot_compensate_for_missing_qualification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FP-40: approval of resources is not approval of the merchant terms."""
+    ctx = _setup(tmp_path, monkeypatch)
+    assert (ctx["manifest"]["accelerator"], ctx["manifest"]["resource_approval"]) in (
+        private_phase.RESOURCE_APPROVALS
+    )
+    ctx["manifest"]["merchant_zero_overage"] = False
+    ctx["identity"] = content_fingerprint(ctx["manifest"])
+
+    with pytest.raises(private_phase.PrivatePhaseError, match="zero-overage"):
+        _start(tmp_path, ctx)
