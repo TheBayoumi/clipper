@@ -736,3 +736,45 @@ def test_a_ref_needs_the_refs_prefix_and_no_nul(tmp_path):
     _write(store, data)
     with pytest.raises(Refusal, match="is not a ref git accepts"):
         load(store)
+
+
+def test_a_credential_in_a_rejected_sha_never_reaches_a_message(tmp_path):
+    """The counterexample the review used: a sha-shaped field carrying a token."""
+    from scripts.review_verdicts import record
+
+    token_like = "sekrit-token-0123456789abcdef01234567"  # noqa: S105 - a test value, not a secret
+    with pytest.raises(Refusal) as refused:
+        record(tmp_path / "v.json", token_like, sorted(REVIEWERS)[0], "CLEAR", "thread")
+    assert token_like not in str(refused.value)
+    assert "sekrit" not in str(refused.value)
+
+
+def test_a_credential_in_a_malformed_record_never_reaches_stderr(tmp_path):
+    """The second counterexample: a record line carrying a token."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    (repo / "scripts").symlink_to(Path(__file__).resolve().parents[1] / "scripts")
+    (repo / "tools").symlink_to(Path(__file__).resolve().parents[1] / "tools")
+    (repo / ".gitignore").write_text("scripts/\ntools/\n")
+    token_like = "sekrit-token-0123456789abcdef01234567"  # noqa: S105 - a test value, not a secret
+    result = subprocess.run(
+        [
+            "bash",
+            str(Path(__file__).resolve().parents[1] / "tools" / "hooks" / "pre-push"),
+            "origin",
+            "https://example.invalid/r.git",
+        ],
+        cwd=repo,
+        input=f"HEAD {token_like} refs/heads/main {'0' * 40}\n",
+        capture_output=True,
+        text=True,
+        check=False,
+        env={
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "CLIPPER_PYTHON": sys.executable,
+            "CLIPPER_VERDICT_STORE": str(tmp_path / "v.json"),
+        },
+    )
+    assert result.returncode == 1
+    assert "sekrit" not in result.stdout and "sekrit" not in result.stderr

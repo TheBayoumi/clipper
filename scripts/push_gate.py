@@ -111,7 +111,10 @@ def parse_records(text: str) -> list[Record]:
         for label, sha in (("local", local_sha), ("remote", remote_sha)):
             if sha != ZERO_SHA and not SHA_RE.fullmatch(sha):
                 raise Refusal(
-                    f"pre-push record has a {label} sha that is not 40 hex characters: {sha}"
+                    describe(
+                        f"pre-push record has a {label} sha that is not 40 hex characters",
+                        sha=sha,
+                    )
                 )
         deletion_marker = local_ref == "(delete)"
         if deletion_marker and local_sha != ZERO_SHA:
