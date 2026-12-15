@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import re
 import subprocess
 import sys
@@ -271,6 +272,11 @@ def destination_identifier(
 # git, read-only
 
 
+def _git_env() -> dict[str, str]:
+    """Keep lazy fetching disabled for gate children, not the parent process."""
+    return {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
+
+
 def _git(repo: str | None, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "--no-replace-objects", *args],
@@ -278,6 +284,7 @@ def _git(repo: str | None, *args: str) -> subprocess.CompletedProcess[str]:
         text=True,
         check=False,
         cwd=repo,
+        env=_git_env(),
     )
 
 
@@ -450,6 +457,7 @@ def changed_paths(base: str, sha: str, repo: str | None) -> list[str]:
         capture_output=True,
         check=False,
         cwd=repo,
+        env=_git_env(),
     )
     if result.returncode != 0:
         # P5: git's own diagnostics are never forwarded. They can carry a URL, and
@@ -501,6 +509,7 @@ def _store_clears_parent(sha: str, store_path: str, parent: str, repo: str | Non
         capture_output=True,
         check=False,
         cwd=repo,
+        env=_git_env(),
     )
     if result.returncode != 0:
         raise Refusal(

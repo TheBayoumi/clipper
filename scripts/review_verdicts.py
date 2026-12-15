@@ -374,9 +374,8 @@ def decode_store(raw: str, store: Path) -> dict[str, Any]:
 
 def _validate_verdicts(store: Path, verdicts: dict[str, Any]) -> None:
     """The shape comes from the declaration; only the relations are written here."""
-    for entry in verdicts.values():
-        if isinstance(entry, dict) and entry.get("verdicts") is None:
-            entry["verdicts"] = {}
+    # Missing or null history is damage, not an empty history, even during
+    # migration. Only an explicit empty mapping means no reviews were recorded.
     _schema(store, verdicts, mapping(text(SHA_RE), ENTRY_SPEC), "verdicts")
     for sha, entry in verdicts.items():
         if entry["sha"] != sha:

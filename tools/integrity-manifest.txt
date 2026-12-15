@@ -408,6 +408,7 @@ tests/test_production_workflow_contract.py
 tests/test_provider_capacity_edges.py
 tests/test_provider_runtime_contract.py
 tests/test_push_gate.py
+tests/test_push_gate_no_lazy_fetch.py
 tests/test_qc.py
 tests/test_quality_batch.py
 tests/test_quality_moments.py
@@ -417,6 +418,7 @@ tests/test_repository_integrity.py
 tests/test_response_identity.py
 tests/test_resume.py
 tests/test_review_verdicts.py
+tests/test_review_verdicts_history_integrity.py
 tests/test_rigged_character_proof.py
 tests/test_rights.py
 tests/test_run_identity.py
