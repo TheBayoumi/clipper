@@ -24,10 +24,13 @@ def _git(repo: str | None, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def changed_paths(base: str, sha: str, repo: str | None = None) -> list[str]:
-    result = _git(repo, "diff", "--name-only", "--no-renames", base, sha)
+    # NUL-delimited, so a path that is entirely whitespace is a path and not a
+    # blank line. Filtering on strip() would silently drop it from the scope
+    # decision, which is a path nobody checked.
+    result = _git(repo, "diff", "--name-only", "--no-renames", "-z", base, sha)
     if result.returncode != 0:
         raise Refusal(f"cannot read the range {base}..{sha}: {result.stderr.strip()}")
-    return [line for line in result.stdout.splitlines() if line.strip()]
+    return [part for part in result.stdout.split("\0") if part]
 
 
 def check(

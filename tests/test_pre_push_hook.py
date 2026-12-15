@@ -151,3 +151,29 @@ def test_an_all_zero_remote_sha_is_refused_rather_than_passed_through(tmp_path):
     result = _hook(repo, f"refs/heads/main {head} refs/heads/main {ZERO}\n", store)
     assert result.returncode == 1
     assert "cannot be established" in result.stderr
+
+
+def test_a_second_ref_cannot_lend_its_sha_to_the_checkpoint_check(tmp_path):
+    """The multi-ref counterexample: one ref's SHA must not stand in for another's.
+
+    The review branch's own checkpoint A has not cleared post-push. Another ref in
+    the same push proposes A as its tip. If the hook evaluated the whole push's SHA
+    list, A would appear there and the review branch's push would be allowed to
+    overtake it.
+    """
+    repo, base = _repo(tmp_path)
+    wf = repo / WORKFLOW
+    wf.parent.mkdir(parents=True, exist_ok=True)
+    wf.write_text("name: authorisation\n")
+    head = _commit(repo, "workflow")
+    store = tmp_path / "verdicts.json"
+    _clear(store, head)
+    _clear(store, base)  # pre-push clear, but never post-push cleared
+    stdin = (
+        f"refs/heads/main {head} refs/heads/main {base}\n"
+        f"refs/heads/other {base} refs/heads/other {'0' * 40}\n"
+    )
+    result = _hook(repo, stdin, store)
+    assert result.returncode == 1
+    assert base in result.stderr
+    assert "post_push" in result.stderr

@@ -21,7 +21,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.post_push_check import remote_tip
 from scripts.review_freeze import FREEZE_DEFAULT, require_not_frozen
 from scripts.review_freeze import Refusal as FreezeRefusal
 from scripts.review_verdicts import (
@@ -77,7 +76,7 @@ def check(
     freeze: Path | None = None,
     branch: str | None = None,
     deletions: list[str] | None = None,
-    prior: tuple[str, str] | None = None,
+    prior_sha: str | None = None,
 ) -> list[str]:
     """Refusal texts for every commit that may not move; empty means allowed."""
     refusals: list[str] = []
@@ -95,24 +94,20 @@ def check(
         if ref == "refs/heads/main":
             refusals.append(f"push refused: {ref} may not be deleted")
 
-    # A new push may not overtake the post-push review of the checkpoint before it.
-    if prior is not None:
-        remote, prior_branch = prior
-        try:
-            tip = remote_tip(remote, prior_branch)
-        except Exception as refusal:
-            refusals.append(str(refusal))
-            tip = None
-        if tip and tip not in shas:
-            absent = missing(store, tip, phase="post_push")
-            if absent:
-                refusals.append(
-                    f"push refused: the checkpoint before this one ({tip}) has no CLEAR "
-                    "post_push verdict from "
-                    + str(len(absent))
-                    + " reviewer(s): "
-                    + ", ".join(REVIEWERS[r] for r in absent)
-                )
+    # A new push may not overtake the post-push review of the checkpoint before
+    # it. The checkpoint is the SHA git says this ref is replacing, which is the
+    # destination's own value: looking the remote up by name can read a different
+    # repository when a remote has a separate push URL.
+    if prior_sha and prior_sha != ZERO_SHA and prior_sha not in shas:
+        absent = missing(store, prior_sha, phase="post_push")
+        if absent:
+            refusals.append(
+                f"push refused: the checkpoint before this one ({prior_sha}) has no CLEAR "
+                "post_push verdict from "
+                + str(len(absent))
+                + " reviewer(s): "
+                + ", ".join(REVIEWERS[r] for r in absent)
+            )
 
     for sha in shas:
         if not is_commit(sha):
@@ -132,9 +127,9 @@ def main(argv: list[str] | None = None, stdin_lines: list[str] | None = None) ->
     parser.add_argument("--freeze", default=str(FREEZE_DEFAULT), type=Path)
     parser.add_argument("--branch", default=None)
     parser.add_argument(
-        "--prior",
+        "--prior-sha",
         default=None,
-        help="REMOTE:BRANCH whose current tip must have cleared its post-push review",
+        help="the SHA this ref is replacing, which must have cleared its post-push review",
     )
     args = parser.parse_args(argv)
 
@@ -158,11 +153,7 @@ def main(argv: list[str] | None = None, stdin_lines: list[str] | None = None) ->
             print("nothing to check: every ref in this push is a deletion")
             return 0
 
-    prior = None
-    if args.prior:
-        remote, _, prior_branch = args.prior.partition(":")
-        prior = (remote, prior_branch)
-    refusals = check(args.store, shas, args.freeze, args.branch, deletions, prior)
+    refusals = check(args.store, shas, args.freeze, args.branch, deletions, args.prior_sha)
     if refusals:
         for refusal in refusals:
             print(refusal, file=sys.stderr)

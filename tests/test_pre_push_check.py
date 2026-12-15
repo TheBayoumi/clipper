@@ -24,9 +24,9 @@ def head_and_parent() -> tuple[str, str]:
     return head, parent
 
 
-def _clear(store, sha: str) -> None:
+def _clear(store, sha: str, phase: str = "pre_push") -> None:
     for reviewer in REVIEWERS:
-        record(store, sha, reviewer, "CLEAR", source="review thread")
+        record(store, sha, reviewer, "CLEAR", source="review thread", phase=phase)
 
 
 def test_hook_checks_the_pushed_sha_not_head(tmp_path, head_and_parent, capsys):
@@ -128,26 +128,28 @@ def test_a_new_push_cannot_overtake_the_post_push_review_of_the_checkpoint(
     tmp_path, head_and_parent, capsys
 ):
     head, parent = head_and_parent
-    bare = tmp_path / "remote.git"
-    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "push",
-            "-q",
-            str(bare),
-            f"{parent}:refs/heads/review/unified-tts-cleanup",
-        ],
-        check=True,
-        capture_output=True,
-    )
     store = tmp_path / "verdicts.json"
-    _clear(store, head)
-    code = main(
-        ["--store", str(store), "--sha", head, "--prior", f"{bare}:review/unified-tts-cleanup"]
-    )
+    _clear(store, head)  # the new commit is clear, the checkpoint behind it is not
+    code = main(["--store", str(store), "--sha", head, "--prior-sha", parent])
     assert code == 1
     err = capsys.readouterr().err
     assert parent in err and "post_push" in err
+
+
+def test_the_checkpoint_comes_from_the_destination_sha_git_supplies(
+    tmp_path, head_and_parent, capsys
+):
+    """A remote name can resolve to a different repository than the push target.
+
+    The prior SHA is therefore taken from the ref line git supplies, never looked
+    up by remote name: two refs in one push must not borrow each other's value.
+    """
+    head, parent = head_and_parent
+    store = tmp_path / "verdicts.json"
+    _clear(store, head)
+    _clear(store, parent, phase="post_push")
+    assert main(["--store", str(store), "--sha", head, "--prior-sha", parent]) == 0
+    capsys.readouterr()
+    # The other ref in the same push names a checkpoint that has not cleared.
+    assert main(["--store", str(store), "--sha", head, "--prior-sha", "e" * 40]) == 1
+    assert "post_push" in capsys.readouterr().err
