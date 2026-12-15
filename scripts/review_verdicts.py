@@ -859,8 +859,9 @@ def _migrate_locked(store: Path) -> dict[str, int]:
             # rather than discard: a migration that drops what it does not recognise
             # can empty a store and report success.
             raise Refusal(
-                f"{store} carries an entry this migration does not recognise "
-                f"({sha}); refusing rather than discarding it"
+                "the migration does not recognise an entry; refusing rather than discarding it",
+                store=store,
+                key=sha,
             )
         verdicts[sha] = entry
     migrated = {"schema": SCHEMA, "verdicts": verdicts, "observations": {"generations": []}}
@@ -879,20 +880,30 @@ def _commits_in_range(base: str, tip: str, repo: str | None) -> list[str]:
 
     if not SHA_RE.fullmatch(base) or not SHA_RE.fullmatch(tip):
         raise Refusal("a range needs two full 40-character commit SHAs")
+    # The same probe the push gate runs, before anything is enumerated: a shallow
+    # clone, a promisor remote, grafts or replacement refs make a range that looks
+    # complete and is not. Deferred import: the gate imports this module.
+    from scripts.push_gate import prove_ancestry
+
+    prove_ancestry(repo)
     # Eligibility before enumeration: both endpoints must be commits here, and the
     # base must be an ancestor of the tip. A tag object peels to a commit and a
     # detached range would otherwise record verdicts against commits the reviewer
     # never saw.
     for label, sha in (("base", base), ("tip", tip)):
         kind = subprocess.run(
-            ["git", "cat-file", "-t", sha], capture_output=True, text=True, check=False, cwd=repo
+            ["git", "--no-replace-objects", "cat-file", "-t", sha],
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=repo,
         )
         if kind.returncode != 0 or kind.stdout.strip() != "commit":
             raise Refusal(
                 "a range endpoint is not a commit in this repository", range=f"{label} {sha}"
             )
     ancestry = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", base, tip],
+        ["git", "--no-replace-objects", "merge-base", "--is-ancestor", base, tip],
         capture_output=True,
         text=True,
         check=False,
