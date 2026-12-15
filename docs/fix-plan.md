@@ -637,3 +637,151 @@ Both mutations now fail, so the rule is pinned where it is actually used.
 Two tests were added by the reviewer for this: a hook-level test that puts a
 password-shaped token inside a destination and asserts it never reaches stdout or
 stderr while the refusal still happens, and a unit test on the helper itself.
+
+## Two designs that touch the same part of the store
+
+Both come out of the same afternoon and they are written together because they
+change the same file, not because they depend on each other. Whether they can land
+separately is answered at the end.
+
+### A. The checkpoint anchor becomes commit-addressed
+
+What the code does now. `decide()` asks two questions and only one of them is about
+destinations. P1, "were the commits being pushed reviewed", is already keyed by sha:
+`require_clear_in(data, reviewed)` over the exact commits in the range. P2, the
+checkpoint, looks its timestamp up through three keys at once -
+`receipt_time(data, destination, record.remote_ref, remote_sha)` - and then requires
+a CLEAR for the checkpoint commit recorded after that instant. The verdict is
+commit-keyed; the anchor is not. That asymmetry is the whole of H02: the excursion
+to another identity hid the fact that the checkpoint had moved and come back.
+
+**Schema delta.** One new top-level key:
+
+```
+"tips": { "<40-hex commit>": "<ISO instant>" }
+```
+
+"Last time this commit was reported as a ref's tip, anywhere." It is written
+whenever a report changes the current tip of a ref - that is, when the reported tip
+differs from the last one reported for that ref - and it is *not* rewritten when a
+report repeats the same tip. That second half is what keeps
+`test_a_retry_after_a_refusal_keeps_the_checkpoint_observation` true: a refused push
+that is retried must not reset the clock on the checkpoint it just observed. The
+return to a previously seen tip does change the current tip, so it does update the
+entry, and that is what closes H02.
+
+**P2 after the change.** `observed_at = data["tips"].get(remote_sha)`. The
+destination and the ref drop out of the security path entirely. Generations stay
+exactly as they are and keep being written; nothing security-relevant reads them.
+
+**Refusal messages.** The two that exist keep their shape, with the anchor now
+coming from the tips map:
+- no entry: "push refused: <sha> is the tip <ref> replaces, and this gate has no
+  observation of it; a post-push review cannot be ordered against a push nobody saw"
+- stale clearance: "push refused: the checkpoint before this one. <sha> has no CLEAR
+  post_push verdict recorded after <instant> from <n> required reviewer(s)", with the
+  per-reviewer lines it already prints.
+
+**Tests that encode the old behaviour.**
+- `test_a_retry_after_a_refusal_keeps_the_checkpoint_observation`: survives, and it
+  is now the test that pins the "a repeated report does not rewrite the entry" rule.
+  It needs no edit, but it changes meaning from an implementation detail to a
+  stated property.
+- `test_a_checkpoint_cleared_only_before_its_observation_is_refused`: survives
+  unchanged; the anchor is still a time.
+- `test_a_new_destination_key_does_not_reuse_old_observations`: this one is about
+  destination keys, and after this change a new destination key cannot reuse an old
+  observation because destination keys no longer grant anything. It should be
+  rewritten to assert the new property - a clearance recorded before the last report
+  of the checkpoint does not count, whatever destination reported it.
+- `test_a_returning_tip_opens_a_new_generation_and_needs_fresh_reviews`: survives,
+  and should gain an assertion on the tips entry, because the fresh-review
+  requirement now comes from there rather than from the generation ordinal.
+
+**New tests.**
+1. The H02 sequence, run as one test: observe A, clear it, observe B, clear it,
+   return to A, then advance from A. It must be refused. Under two identities it
+   must still be refused, because identity no longer participates.
+2. A branch-conflation test, pinning the conservative behaviour deliberately: the
+   same commit as the tip of two different refs, cleared once, then reported again
+   as the tip of the second ref, requires a fresher clearance for both.
+3. A test that fails if the protection is removed: drop the tips update on a return
+   to a previously seen tip, and test 1 must fail. That is the mutation to state in
+   the commit message, and it is the test that makes the change worth having.
+
+**What this costs.** A commit that is the tip of two branches now needs the fresher
+clearance for both, which is conservative and, on a single-branch workflow, close to
+free. A store written under the old rule has no `tips` key; it is populated by
+re-observation, which costs one refused push and nothing else, and the generations
+it already holds stay readable.
+
+### B. A store-only commit may record its parent's clearance and nothing else
+
+What the code does now. `classify_commit()` treats a commit as exempt when it
+changes exactly one path, `docs/review-verdicts.json`, and the store it carries
+contains a CLEAR for its parent. It does not look at anything else the store says.
+Reproduced: a store-only commit carrying a CLEAR for an unrelated commit, with the
+source "unrelated row, no review of it", was accepted as "P1 1 store commit(s)" and
+the push was allowed.
+
+**The rule.** A store-only commit may change exactly the rows its own parent's
+clearance justifies: rows added for the parent, by a required reviewer. Any other
+addition, removal or rewrite in that commit is a refusal.
+
+**Schema delta.** None. The check is a comparison of two decoded stores - the
+parent's blob and the commit's blob - and needs no new field.
+
+**What the comparison allows, precisely.**
+- `verdicts[parent][reviewer]` may gain rows.
+- Every other key of `verdicts` must be identical.
+- `observations` must be identical.
+- Anything else the store holds must be identical.
+
+**Refusal messages.** One per kind of change, naming the commit and a digest of the
+offending key rather than the key:
+- "push refused: <sha> changes only the verdict store, and that store also adds a
+  verdict for a commit other than its parent (<digest>)"
+- "... also removes a verdict for (<digest>)"
+- "... also rewrites the observation history"
+
+**The legitimate case, which is the one that must keep working.** The ordinary way a
+verdict gets into the store: a reviewer clears a commit, `record()` appends a row, and
+that change is committed alone. That commit's parent is the commit the row names, so
+it is allowed. If a store-only commit ever needs to record verdicts for two commits
+at once, the design says split it into two commits, and that is a deliberate
+restriction rather than an oversight.
+
+**Tests that encode the old behaviour.** The five store-commit tests that exist -
+`test_a_store_commit_whose_store_does_not_clear_its_parent_is_refused`,
+`..._with_a_duplicate_key_does_not_qualify`, `..._whose_entry_disagrees_with_its_key_does_not_qualify`,
+`..._that_is_a_symlink_does_not_qualify`, `..._that_is_not_utf8_text_is_refused` - all
+survive, because they test the committed store's shape and its parent clearance, and
+neither of those changes. What none of them tests is that the *rest* of the store is
+untouched, which is the gap.
+
+**New tests.**
+1. The reproduced case as a test: a store-only commit that adds a CLEAR for an
+   unrelated commit must be refused, and the message must name it.
+2. A store-only commit that removes an unrelated NOT CLEAR row must be refused.
+3. A store-only commit that rewrites the observation history must be refused.
+4. The legitimate case as a test: a store-only commit that only adds the parent's
+   CLEAR is exempt, so the fix cannot be satisfied by refusing everything.
+5. A test that fails if the protection is removed: delete the comparison and test 1
+   must fail.
+
+**What this costs.** Nothing in the normal flow: one verdict, one commit. What it
+stops is a store-only commit carrying verdicts for commits nobody reviewed, which is
+the fail-closed rule applied to the one commit shape that could otherwise write its
+own authorisation evidence.
+
+### Are they separable?
+
+Yes, and the order is A then B. They share the store file but not a code path: A
+changes what P2 reads and adds `tips`; B changes what `classify_commit()` accepts and
+adds a comparison between two decoded stores. Neither needs the other's field, and
+either can be reviewed, mutated and tested on its own. A goes first because it is the
+one that closes a demonstrated exploit; B closes a hole that needs a store-only commit
+and is a fail-closed hardening rather than an exploit anyone has walked through.
+
+Neither is written as code here, and neither has been put to the owner. A patch waits
+for his word on H01 and H05, and for the reviewer to write it.
