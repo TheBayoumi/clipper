@@ -8,6 +8,7 @@ real main.
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,7 +31,7 @@ def _commit(repo: Path, message: str) -> str:
 
 def _hook(repo: Path, stdin: str, store: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["bash", str(HOOK), "origin", str(repo.parent / "remote.git")],
+        ["bash", str(HOOK), str(repo.parent / "remote.git"), str(repo.parent / "remote.git")],
         cwd=repo,
         input=stdin,
         capture_output=True,
@@ -38,17 +39,17 @@ def _hook(repo: Path, stdin: str, store: Path) -> subprocess.CompletedProcess[st
         check=False,
         env={
             "PATH": "/usr/local/bin:/usr/bin:/bin",
-            "CLIPPER_PYTHON": str(ROOT / ".venv312" / "bin" / "python"),
+            "CLIPPER_PYTHON": sys.executable,
             "CLIPPER_VERDICT_STORE": str(store),
         },
     )
 
 
-def _clear(store: Path, sha: str) -> None:
+def _clear(store: Path, sha: str, phase: str = "pre_push") -> None:
     for reviewer in ("chatgpt_web", "open_code_review"):
         subprocess.run(
             [
-                str(ROOT / ".venv312" / "bin" / "python"),
+                sys.executable,
                 str(ROOT / "scripts" / "review_verdicts.py"),
                 "--store",
                 str(store),
@@ -61,6 +62,8 @@ def _clear(store: Path, sha: str) -> None:
                 "CLEAR",
                 "--source",
                 "hook test",
+                "--phase",
+                phase,
             ],
             check=True,
             capture_output=True,
@@ -106,9 +109,23 @@ def test_a_workflow_only_main_push_passes_the_real_base(tmp_path):
     head = _commit(repo, "workflow")
     store = tmp_path / "verdicts.json"
     _clear(store, head)
+    _clear(store, base, phase="post_push")
     result = _hook(repo, f"refs/heads/main {head} refs/heads/main {base}\n", store)
     assert result.returncode == 0, result.stderr
     assert "carries only" in result.stdout
+
+
+def test_a_permitted_main_push_still_refuses_an_uncleared_checkpoint(tmp_path):
+    repo, base = _repo(tmp_path)
+    wf = repo / WORKFLOW
+    wf.parent.mkdir(parents=True, exist_ok=True)
+    wf.write_text("name: authorisation\n")
+    head = _commit(repo, "workflow")
+    store = tmp_path / "verdicts.json"
+    _clear(store, head)  # the new commit is clear; the checkpoint behind it is not
+    result = _hook(repo, f"refs/heads/main {head} refs/heads/main {base}\n", store)
+    assert result.returncode == 1
+    assert "post_push" in result.stderr
 
 
 def test_a_main_push_carrying_another_path_fails(tmp_path):
