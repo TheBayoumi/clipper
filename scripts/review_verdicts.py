@@ -26,6 +26,7 @@ The rules this module enforces, all of them from the design at `ff9fb25`:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -57,6 +58,7 @@ VERDICTS = ("CLEAR", "NOT CLEAR")
 PHASES = ("pre_push", "post_push")
 
 SHA_RE = re.compile(r"[0-9a-f]{40}")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
 ZERO_SHA = "0" * 40
 
 # The sections of the store. `verdicts` is keyed by commit SHA; `observations`
@@ -103,13 +105,12 @@ def _now() -> str:
 
 
 @contextlib.contextmanager
-def transaction(store: Path) -> Iterator[dict[str, Any]]:
-    """Read, validate, modify and replace the store under one exclusive lock.
+def locked(store: Path) -> Iterator[None]:
+    """The store lock on its own, for writers that cannot use `transaction`.
 
-    The lock is `flock` on a lock file that is never replaced: the kernel releases
-    it when the process exits, so a dead process cannot hold it, and there is no
-    stale-lock state to recover from. A lock that cannot be taken within the
-    bounded wait is a refusal - the gate never proceeds without it.
+    Migration reads a store whose schema `load` refuses, so it cannot go through
+    `transaction`; it takes this lock instead. There is still exactly one locking
+    mechanism.
     """
     if fcntl is None:  # pragma: no cover
         raise Refusal(
@@ -133,20 +134,53 @@ def transaction(store: Path) -> Iterator[dict[str, Any]]:
                     ) from None
                 time.sleep(LOCK_POLL_SECONDS)
         try:
-            data = load(store)
-            before = json.dumps(data, sort_keys=True)
-            yield data
-            if json.dumps(data, sort_keys=True) != before:
-                save(store, data)
+            yield
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def transaction(store: Path) -> Iterator[dict[str, Any]]:
+    """Read, validate, modify and replace the store under one exclusive lock.
+
+    Every writer uses this, or `locked` when its own loader is the point. The lock
+    is `flock` on a file that is never replaced: the kernel releases it when the
+    process exits, so a dead process cannot hold it. A lock that cannot be taken
+    within the bounded wait is a refusal - the gate never proceeds without it.
+    """
+    with locked(store):
+        data = load(store)
+        before = json.dumps(data, sort_keys=True)
+        yield data
+        validate(store, data)
+        if json.dumps(data, sort_keys=True) != before:
+            save(store, data)
+
+
+def validate(store: Path, data: dict[str, Any]) -> None:
+    """The complete schema check, for a store that is about to be written."""
+    if data.get("schema") != SCHEMA:
+        raise Refusal(f"{store}: refusing to write schema {data.get('schema')!r}")
+    verdicts = data.get("verdicts")
+    if not isinstance(verdicts, dict):
+        raise Refusal(f"{store}: verdicts is not an object")
+    _validate_verdicts(store, verdicts)
+    observations = data.get("observations")
+    if not isinstance(observations, dict):
+        raise Refusal(f"{store}: observations is not an object")
+    _validate_observations(store, observations)
+    _validate_freeze(store, data.get("freeze"))
 
 
 def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     seen: dict[str, Any] = {}
     for key, value in pairs:
         if key in seen:
-            raise Refusal(f"the store repeats the key {key!r}; a merged store must not keep one")
+            digest = hashlib.sha256(str(key).encode("utf-8")).hexdigest()[:12]
+            raise Refusal(
+                f"the store repeats a key (digest {digest}); a merged store must not keep "
+                "one, and the key itself is not printed because it can carry a destination"
+            )
         seen[key] = value
     return seen
 
@@ -243,17 +277,18 @@ def _validate_observations(store: Path, observations: object) -> None:
         raise Refusal(f"{store}: observations.generations is not a list")
     current: dict[tuple[str, str], int] = {}
     highest: dict[tuple[str, str], int] = {}
+    closed_pairs: set[tuple[str, str]] = set()
     for generation in generations:
         if not isinstance(generation, dict):
             raise Refusal(f"{store}: an observation generation is not an object")
         destination = generation.get("destination")
         ref = generation.get("ref")
         ordinal = generation.get("ordinal")
-        if not isinstance(destination, str) or not destination:
-            raise Refusal(f"{store}: a generation has no destination identifier")
+        if not isinstance(destination, str) or not SHA256_RE.fullmatch(destination):
+            raise Refusal(f"{store}: a generation's destination identifier is not a SHA-256 digest")
         if not isinstance(ref, str) or not ref.startswith("refs/"):
             raise Refusal(f"{store}: a generation has no destination ref")
-        if not isinstance(ordinal, int) or ordinal < 1:
+        if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 1:
             raise Refusal(f"{store}: {ref} has a generation ordinal that is not a positive integer")
         pair = (destination, ref)
         if ordinal <= highest.get(pair, 0):
@@ -272,13 +307,14 @@ def _validate_observations(store: Path, observations: object) -> None:
         receipts = generation.get("receipts")
         if not isinstance(receipts, dict):
             raise Refusal(f"{store}: {ref} generation {ordinal} has no receipts object")
-        for commit, observed_at in receipts.items():
-            if not SHA_RE.fullmatch(commit):
-                raise Refusal(f"{store}: {ref} generation {ordinal} has a receipt for {commit!r}")
-            instant(observed_at, where=f"{store}: {ref} generation {ordinal} receipt")
-        if tip is not None and tip not in receipts:
+        # A generation reports one tip, so it carries one receipt: for that tip, at
+        # the instant the generation was observed. Anything else would let a
+        # receipt claim a landing the generation did not record.
+        expected = {} if tip is None else {tip: generation.get("observed_at")}
+        if receipts != expected:
             raise Refusal(
-                f"{store}: {ref} generation {ordinal} reports tip {tip} without a receipt for it"
+                f"{store}: {ref} generation {ordinal} carries receipts that do not agree with "
+                "its own observed tip and instant"
             )
         if not closed:
             if pair in current:
@@ -286,6 +322,16 @@ def _validate_observations(store: Path, observations: object) -> None:
                     f"{store}: {ref} has two current generations ({current[pair]} and {ordinal})"
                 )
             current[pair] = ordinal
+        else:
+            closed_pairs.add(pair)
+    # A pair that has generations must have exactly one current one: a store that
+    # closed every generation would leave the gate with no observation to compare a
+    # post-push review against while looking perfectly well formed.
+    for pair in closed_pairs - set(current):
+        raise Refusal(
+            f"{store}: {pair[1]} has generations but none is current, so what the "
+            "destination holds is unknown"
+        )
     for (destination, ref), ordinal in current.items():
         newest = max(
             g["ordinal"]
@@ -321,7 +367,13 @@ def _validate_freeze(store: Path, freeze: object) -> None:
 
 
 def save(store: Path, data: dict[str, Any]) -> None:
-    """Replace the store atomically: a temporary file in the same directory, then a rename."""
+    """Validate, then replace the store atomically.
+
+    Validation lives here rather than at the call sites: a store object cannot be
+    persisted without passing it, so there is no path that writes an unvalidated
+    store and no call site whose correctness decides whether the schema holds.
+    """
+    validate(store, data)
     store.parent.mkdir(parents=True, exist_ok=True)
     handle, temp_name = tempfile.mkstemp(dir=str(store.parent), prefix=store.name, suffix=".tmp")
     try:
@@ -341,7 +393,16 @@ def save(store: Path, data: dict[str, Any]) -> None:
 
 
 def latest(rows: list[dict[str, Any]], *, where: str) -> dict[str, Any] | None:
-    """The latest row by its own instant. A tie between CLEAR and NOT CLEAR is NOT CLEAR."""
+    """The latest row by its own instant. A tie between CLEAR and NOT CLEAR is NOT CLEAR.
+
+    A row stamped after now is dropped before anything is selected: a fast clock
+    must not be able to approve a push before the review was given. Every caller
+    goes through here, so P1 and P2 cannot disagree about which rows count.
+    """
+    if not rows:
+        return None
+    now = datetime.now(UTC)
+    rows = [row for row in rows if instant(row.get("recorded_at"), where=where) <= now]
     if not rows:
         return None
     ordered = sorted(rows, key=lambda row: instant(row.get("recorded_at"), where=where))
@@ -690,6 +751,11 @@ def migrate(store: Path) -> dict[str, int]:
     """
     if not store.exists():
         raise Refusal(f"no store at {store} to migrate")
+    with locked(store):
+        return _migrate_locked(store)
+
+
+def _migrate_locked(store: Path) -> dict[str, int]:
     try:
         raw = json.loads(store.read_text(), object_pairs_hook=_no_duplicate_keys)
     except (OSError, UnicodeDecodeError) as exc:
@@ -698,6 +764,16 @@ def migrate(store: Path) -> dict[str, int]:
         raise Refusal(f"{store} is not valid JSON: {exc}") from exc
     if not isinstance(raw, dict):
         raise Refusal(f"{store} is not a JSON object")
+    if raw.get("schema") == SCHEMA:
+        # Already current: validate and leave it alone. An administrative command
+        # must not be able to empty a healthy store.
+        validate(store, raw)
+        return {"commits_kept": len(raw.get("verdicts", {})), "entries_dropped": 0}
+    if "schema" in raw:
+        raise Refusal(
+            f"{store} has schema {raw.get('schema')!r}, which this migration does not know; "
+            "refusing rather than guessing at its shape"
+        )
     dropped = 0
     verdicts: dict[str, Any] = {}
     for sha, entry in raw.items():

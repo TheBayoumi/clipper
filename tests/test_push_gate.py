@@ -368,7 +368,7 @@ def test_deleting_a_branch_whose_tip_has_cleared_is_allowed(tmp_path):
 
 def test_a_returning_tip_opens_a_new_generation_and_needs_fresh_reviews(tmp_path):
     store = tmp_path / "v.json"
-    identity = "dest"
+    identity = "a" * 64
     observe(store, identity, BRANCH, "a" * 40)
     observe(store, identity, BRANCH, "b" * 40)
     observe(store, identity, BRANCH, "a" * 40)
@@ -382,8 +382,8 @@ def test_a_returning_tip_opens_a_new_generation_and_needs_fresh_reviews(tmp_path
 
 def test_the_same_tip_repeated_keeps_the_generation_and_its_timestamp(tmp_path):
     store = tmp_path / "v.json"
-    first = observe(store, "dest", BRANCH, "a" * 40)
-    second = observe(store, "dest", BRANCH, "a" * 40)
+    first = observe(store, "a" * 64, BRANCH, "a" * 40)
+    second = observe(store, "a" * 64, BRANCH, "a" * 40)
     assert first["ordinal"] == second["ordinal"] == 1
     assert first["observed_at"] == second["observed_at"]
 

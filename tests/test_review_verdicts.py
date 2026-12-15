@@ -77,7 +77,7 @@ def test_a_duplicate_key_is_refused_at_any_level(tmp_path):
         f'{{"schema": {SCHEMA}, "verdicts": {{"{SHA}": {{"sha": "{SHA}", "verdicts": '
         f'{{"chatgpt_web": [], "chatgpt_web": []}}}}}}, "observations": {{"generations": []}}}}'
     )
-    with pytest.raises(Refusal, match="repeats the key"):
+    with pytest.raises(Refusal, match="repeats a key"):
         load(store)
 
 
@@ -358,3 +358,126 @@ def test_migration_keeps_verdicts_and_discards_observations_and_their_credential
     assert "SEKRET" not in written
     assert "x-access-token" not in written
     assert load(store)["verdicts"][SHA]["sha"] == SHA
+
+
+# ---------------------------------------------------------------- review findings I06-I11
+
+
+def test_a_future_dated_clear_cannot_authorise_a_push(tmp_path):
+    """I06: P1 must bound verdicts by now, exactly as P2 does."""
+    store = tmp_path / "v.json"
+    _clear_all(store)
+    data = json.loads(store.read_text())
+    for reviewer in REVIEWERS:
+        data["verdicts"][SHA]["verdicts"][reviewer] = [
+            {
+                "verdict": "NOT CLEAR",
+                "phase": "pre_push",
+                "source": "yesterday",
+                "recorded_at": "2026-12-14T09:00:00+00:00",
+            },
+            {
+                "verdict": "CLEAR",
+                "phase": "pre_push",
+                "source": "tomorrow",
+                "recorded_at": "2099-01-01T00:00:00+00:00",
+            },
+        ]
+    _write(store, data)
+    with pytest.raises(Refusal):
+        require_clear(store, SHA)
+
+
+def test_migration_takes_the_lock(tmp_path):
+    """I07: migration is a writer like any other."""
+    store = tmp_path / "v.json"
+    store.write_text(json.dumps({SHA: {"sha": SHA, "verdicts": {}}}))
+    lock_path = store.with_name(store.name + ".lock")
+    holder = (
+        "import fcntl, sys, time\n"
+        "f = open(sys.argv[1], 'a+')\n"
+        "fcntl.flock(f.fileno(), fcntl.LOCK_EX)\n"
+        "print('held', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", holder, str(lock_path)], stdout=subprocess.PIPE, text=True
+    )
+    try:
+        assert process.stdout.readline().strip() == "held"
+        before = store.read_bytes()
+        with pytest.raises(Refusal, match="held by another writer"):
+            migrate(store)
+        assert store.read_bytes() == before
+    finally:
+        process.kill()
+        process.wait()
+
+
+def test_migrating_a_current_store_changes_nothing(tmp_path):
+    """I08: an administrative command must not be able to empty a healthy store."""
+    store = tmp_path / "v.json"
+    _clear_all(store)
+    data = json.loads(store.read_text())
+    data["observations"]["generations"] = [
+        {
+            "destination": "a" * 64,
+            "ref": "refs/heads/x",
+            "ordinal": 1,
+            "tip": SHA,
+            "observed_at": _stamp(),
+            "closed": False,
+            "receipts": {SHA: None},
+        }
+    ]
+    data["observations"]["generations"][0]["receipts"][SHA] = data["observations"]["generations"][
+        0
+    ]["observed_at"]
+    data["freeze"] = {"state": "open", "scope": "*", "reason": "r", "opened_at": _stamp()}
+    _write(store, data)
+    before = store.read_bytes()
+    migrate(store)
+    assert store.read_bytes() == before
+
+
+def test_a_generation_whose_receipt_disagrees_with_its_tip_is_refused(tmp_path):
+    """I09: a receipt must belong to the generation's own tip and instant."""
+    store = tmp_path / "v.json"
+    generation = {
+        "destination": "a" * 64,
+        "ref": "refs/heads/x",
+        "ordinal": 1,
+        "tip": SHA,
+        "observed_at": _stamp(),
+        "closed": False,
+        "receipts": {SHA: "2026-12-14T09:00:00+00:00"},
+    }
+    _write(store, _minimal(observations={"generations": [generation]}))
+    with pytest.raises(Refusal, match="do not agree"):
+        load(store)
+
+
+def test_a_store_with_no_current_generation_is_refused(tmp_path):
+    store = tmp_path / "v.json"
+    generation = {
+        "destination": "a" * 64,
+        "ref": "refs/heads/x",
+        "ordinal": 1,
+        "tip": SHA,
+        "observed_at": _stamp(),
+        "closed": True,
+        "receipts": {SHA: _stamp()},
+    }
+    generation["receipts"][SHA] = generation["observed_at"]
+    _write(store, _minimal(observations={"generations": [generation]}))
+    with pytest.raises(Refusal, match="none is current"):
+        load(store)
+
+
+def test_a_write_cannot_bypass_validation(tmp_path):
+    """I10: every write goes through the same check, not just the call sites that remember."""
+    store = tmp_path / "v.json"
+    _write(store, _minimal())
+    with pytest.raises(Refusal), transaction(store) as data:
+        data["verdicts"]["not-a-sha"] = {"sha": "not-a-sha", "verdicts": {}}
+    assert load(store)["verdicts"] == {}
