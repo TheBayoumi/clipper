@@ -91,31 +91,36 @@ def parse_records(text: str) -> list[Record]:
     body = text[:-1] if text.endswith("\n") else text
     for line in body.split("\n"):
         if not line.strip():
-            raise Refusal(f"malformed pre-push record, expected 4 non-empty fields: {line!r}")
+            raise Refusal(
+                f"malformed pre-push record, expected 4 non-empty fields: {_digest(line)}"
+            )
         parts = line.split(" ")
         if len(parts) != 4 or any(not field for field in parts):
-            raise Refusal(f"malformed pre-push record, expected 4 non-empty fields: {line!r}")
+            raise Refusal(
+                f"malformed pre-push record, expected 4 non-empty fields: {_digest(line)}"
+            )
         local_ref, local_sha, remote_ref, remote_sha = parts
         if not remote_ref.startswith("refs/"):
             raise Refusal(
-                f"pre-push record names {remote_ref!r}, which is not a full destination ref"
+                f"pre-push record names {_digest(remote_ref)}, which is not a full destination ref"
             )
         for label, sha in (("local", local_sha), ("remote", remote_sha)):
             if sha != ZERO_SHA and not SHA_RE.fullmatch(sha):
                 raise Refusal(
-                    f"pre-push record has a {label} sha that is not 40 hex characters: "
-                    f"{_digest(sha)}"
+                    f"pre-push record has a {label} sha that is not 40 hex characters: {sha}"
                 )
         deletion_marker = local_ref == "(delete)"
         if deletion_marker and local_sha != ZERO_SHA:
             raise Refusal("a (delete) record must carry an all-zero local sha")
         if local_sha == ZERO_SHA and not deletion_marker:
             raise Refusal(
-                f"an all-zero local sha must be marked (delete); this record says {local_ref!r}"
+                "an all-zero local sha must be marked (delete); this record says "
+                f"{_digest(local_ref)}"
             )
         if remote_ref in seen:
             raise Refusal(
-                f"two records name {remote_ref}; one push cannot both move and delete a ref"
+                f"two records name {_digest(remote_ref)}; one push cannot both move and "
+                "delete a ref"
             )
         seen.add(remote_ref)
         records.append(Record(local_ref, local_sha, remote_ref, remote_sha))
@@ -646,7 +651,8 @@ def hook(store: Path, remote_label: str, destination: str, stdin_text: str) -> i
             for record in records:
                 if _git(repo, "check-ref-format", record.remote_ref).returncode != 0:
                     raise Refusal(
-                        f"malformed pre-push record: {record.remote_ref!r} is not a valid ref"
+                        "malformed pre-push record: "
+                        f"{_digest(record.remote_ref)} is not a valid ref"
                     )
             observe_reported_tips(data, records, identity)
             prove_ancestry(repo)

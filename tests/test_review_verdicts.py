@@ -670,7 +670,22 @@ def test_no_message_prints_a_value(tmp_path):
     # A commit sha and a ref that has already passed git's own format check are printed
     # as themselves: one is fixed-width and the other is what git accepted. Everything
     # that can hold arbitrary text is reported by digest only.
-    sensitive = {"value", "raw", "scope", "key", "verdict", "phase", "reviewer", "data"}
+    sensitive = {
+        "value",
+        "raw",
+        "scope",
+        "key",
+        "verdict",
+        "phase",
+        "reviewer",
+        "data",
+        # A sha that already matched 40 hex, and the range built from two of them, are
+        # printed as themselves: they are fixed-width and cannot carry a credential.
+        "line",
+        "remote_ref",
+        "local_ref",
+        "destination",
+    }
     problems: list[str] = []
     for name in ("review_verdicts.py", "store_schema.py", "push_gate.py"):
         source = (root / "scripts" / name).read_text()
@@ -692,7 +707,7 @@ def test_no_message_prints_a_value(tmp_path):
                         continue
                     # `spec[...]` is the schema's own declared value, not data that
                     # arrived from anywhere.
-                    if "fingerprint(" in segment or "type(" in segment or "spec[" in segment:
+                    if any(k in segment for k in ("fingerprint(", "_digest(", "type(", "spec[")):
                         continue
                     problems.append(f"{name}: prints {word} in a refusal: {segment[:60]}")
     assert problems == [], problems

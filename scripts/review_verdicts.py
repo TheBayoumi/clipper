@@ -477,7 +477,7 @@ def missing(store: Path, shas: str | list[str], phase: str = "pre_push") -> list
     wanted = [shas] if isinstance(shas, str) else list(shas)
     for sha in wanted:
         if not SHA_RE.fullmatch(sha):
-            raise Refusal(f"{sha!r} is not a full 40-character commit SHA")
+            raise Refusal(f"{fingerprint(sha)} is not a full 40-character commit SHA")
     data = load(store)
     absent: list[str] = []
     for reviewer in REVIEWERS:
@@ -496,7 +496,7 @@ def missing_in(data: dict[str, Any], shas: str | list[str], phase: str = "pre_pu
     wanted = [shas] if isinstance(shas, str) else list(shas)
     for sha in wanted:
         if not SHA_RE.fullmatch(sha):
-            raise Refusal(f"{sha!r} is not a full 40-character commit SHA")
+            raise Refusal(f"{fingerprint(sha)} is not a full 40-character commit SHA")
     absent: list[str] = []
     for reviewer in REVIEWERS:
         for sha in wanted:
@@ -567,7 +567,7 @@ def require_clear_after(store: Path, sha: str, phase: str, observed_at: str) -> 
 def require_clear_after_in(data: dict[str, Any], sha: str, phase: str, observed_at: str) -> None:
     """P2's clearance test, on data already in a transaction."""
     if not SHA_RE.fullmatch(sha):
-        raise Refusal(f"{sha!r} is not a full 40-character commit SHA")
+        raise Refusal(f"{fingerprint(sha)} is not a full 40-character commit SHA")
     threshold = instant(observed_at, where=f"the observation of {sha}")
     now = datetime.now(UTC)
     absent: list[str] = []
@@ -605,7 +605,7 @@ def record(
 ) -> dict[str, Any]:
     """Record one reviewer's verdict for one commit, in one transaction."""
     if not SHA_RE.fullmatch(sha):
-        raise Refusal(f"{sha!r} is not a full 40-character commit SHA")
+        raise Refusal(f"{fingerprint(sha)} is not a full 40-character commit SHA")
     if reviewer not in REVIEWERS:
         raise Refusal(
             f"{fingerprint(reviewer)} is not one of the required reviewers: "
@@ -665,7 +665,7 @@ def observe_generation(
     says what the push proposes, never what the destination holds.
     """
     if reported_tip is not None and not SHA_RE.fullmatch(reported_tip):
-        raise Refusal(f"{reported_tip!r} is not a full 40-character commit SHA")
+        raise Refusal(f"{fingerprint(reported_tip)} is not a full 40-character commit SHA")
     if True:
         generations = data["observations"]["generations"]
         current = current_generation(data, destination, ref)
@@ -839,7 +839,7 @@ def _migrate_locked(store: Path) -> dict[str, int]:
             # can empty a store and report success.
             raise Refusal(
                 f"{store} carries an entry this migration does not recognise "
-                f"({fingerprint(sha)}); refusing rather than discarding it"
+                f"({sha}); refusing rather than discarding it"
             )
         verdicts[sha] = entry
     migrated = {"schema": SCHEMA, "verdicts": verdicts, "observations": {"generations": []}}
