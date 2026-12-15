@@ -477,3 +477,87 @@ def test_an_observation_survives_a_refusal_raised_while_deciding(tmp_path):
     generations = [g for g in data["observations"]["generations"] if g["ref"] == BRANCH]
     assert generations and generations[-1]["tip"] == "c" * 40
     assert receipt_time(data, identity, BRANCH, "c" * 40) is not None
+
+
+# ---------------------------------------------------------------- ancestry: five ways of not knowing
+
+
+def _assert_ancestry_refused(result):
+    assert result.returncode == 1
+    assert "ancestry this push needs cannot be proved" in result.stderr
+
+
+def test_a_shallow_clone_is_refused(tmp_path):
+    repo, base = _repo(tmp_path)
+    (repo / "README.md").write_text("one\n")
+    head = _commit(repo, "one")
+    shallow = tmp_path / "shallow"
+    subprocess.run(
+        ["git", "clone", "-q", "--depth", "1", f"file://{repo}", str(shallow)], check=True
+    )
+    store = tmp_path / "v.json"
+    _clear(store, [head])
+    _assert_ancestry_refused(_hook(shallow, f"HEAD {head} {BRANCH} {base}\n", store))
+
+
+def test_grafts_are_refused(tmp_path):
+    repo, base = _repo(tmp_path)
+    (repo / "README.md").write_text("one\n")
+    head = _commit(repo, "one")
+    (repo / ".git" / "info" / "grafts").write_text(f"{head} {base}\n")
+    store = tmp_path / "v.json"
+    _clear(store, [head])
+    _assert_ancestry_refused(_hook(repo, f"HEAD {head} {BRANCH} {base}\n", store))
+
+
+def test_replacement_refs_are_refused(tmp_path):
+    repo, base = _repo(tmp_path)
+    (repo / "README.md").write_text("one\n")
+    head = _commit(repo, "one")
+    _git(repo, "replace", head, base)
+    store = tmp_path / "v.json"
+    _clear(store, [head])
+    _assert_ancestry_refused(_hook(repo, f"HEAD {head} {BRANCH} {base}\n", store))
+
+
+def test_a_partial_clone_is_refused_before_anything_is_fetched(tmp_path):
+    """The refusal names the promisor config, and the remote is unreachable: a gate that
+    fetched first would fail on the fetch instead, and say so."""
+    repo, base = _repo(tmp_path)
+    (repo / "README.md").write_text("one\n")
+    head = _commit(repo, "one")
+    _git(repo, "config", "remote.origin.promisor", "true")
+    _git(repo, "config", "extensions.partialClone", "origin")
+    _git(repo, "config", "remote.origin.url", f"file://{tmp_path / 'nowhere.git'}")
+    store = tmp_path / "v.json"
+    _clear(store, [head])
+    refused = _hook(repo, f"HEAD {head} {BRANCH} {base}\n", store)
+    _assert_ancestry_refused(refused)
+    assert "promisor remote" in refused.stderr
+    assert "nowhere.git" not in refused.stderr
+
+
+def test_a_git_that_will_not_report_shallowness_refuses(tmp_path, monkeypatch):
+    """The probe needs an answer; a git that will not give one is refused, not assumed clean."""
+    from scripts import push_gate
+
+    real = push_gate._git
+
+    def fake(repo, *args):
+        if args[:2] == ("rev-parse", "--is-shallow-repository"):
+            return subprocess.CompletedProcess(["git"], 128, "", "fatal: not a git repository")
+        return real(repo, *args)
+
+    monkeypatch.setattr(push_gate, "_git", fake)
+    repo, _ = _repo(tmp_path)
+    with pytest.raises(Refusal, match="would not report whether it is shallow"):
+        push_gate.prove_ancestry(str(repo))
+
+
+def test_a_failed_merge_probe_refuses_rather_than_guessing(tmp_path):
+    """A git that cannot answer is not a git that answered no."""
+    from scripts.push_gate import is_ancestor
+
+    repo, base = _repo(tmp_path)
+    with pytest.raises(Refusal, match="cannot be proved"):
+        is_ancestor(base, "c" * 40, str(repo))

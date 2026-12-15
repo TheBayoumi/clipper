@@ -183,24 +183,73 @@ def is_commit(sha: str, repo: str | None) -> bool:
     return result.returncode == 0 and result.stdout.strip() == "commit"
 
 
+ANCESTRY_UNPROVABLE = (
+    "push refused: the ancestry this push needs cannot be proved here ({why}). The gate "
+    "does not guess: a range it cannot enumerate is a range whose commits it cannot check."
+)
+
+
+def prove_ancestry(repo: str | None) -> None:
+    """One probe, one refusal. Every way of not knowing lands here.
+
+    The design promises the gate never contacts a network, and it promises that a
+    range it checks is the range that moves. Both need ancestry that is complete and
+    unrewritten, and there are five ways this repository might not offer that:
+    a shallow clone, a partial clone with a promisor remote, replacement refs,
+    grafts, and a git command that fails when asked. Each is checked here, before any
+    range is enumerated, so a promisor remote is refused rather than contacted.
+    """
+    promisor = _git(
+        repo,
+        "config",
+        "--get-regexp",
+        r"^(extensions\.partialclone|remote\..*\.promisor|remote\..*\.partialclonefilter)$",
+    )
+    if promisor.returncode == 0 and promisor.stdout.strip():
+        raise Refusal(
+            ANCESTRY_UNPROVABLE.format(why="this is a partial clone with a promisor remote")
+        )
+
+    shallow = _git(repo, "rev-parse", "--is-shallow-repository")
+    if shallow.returncode != 0:
+        raise Refusal(ANCESTRY_UNPROVABLE.format(why="git would not report whether it is shallow"))
+    if shallow.stdout.strip() != "false":
+        raise Refusal(ANCESTRY_UNPROVABLE.format(why="this is a shallow clone"))
+
+    graft_path = _git(repo, "rev-parse", "--git-path", "info/grafts")
+    if graft_path.returncode == 0 and graft_path.stdout.strip():
+        graft = Path(repo or ".") / graft_path.stdout.strip()
+        if graft.is_file() and graft.read_text(errors="replace").strip():
+            raise Refusal(ANCESTRY_UNPROVABLE.format(why="this repository carries grafts"))
+
+    replacements = _git(repo, "replace", "-l")
+    if replacements.returncode != 0:
+        raise Refusal(ANCESTRY_UNPROVABLE.format(why="git would not list replacement refs"))
+    if replacements.stdout.strip():
+        raise Refusal(ANCESTRY_UNPROVABLE.format(why="this repository carries replacement refs"))
+
+
 def is_ancestor(ancestor: str, descendant: str, repo: str | None) -> bool:
+    """Whether `ancestor` is an ancestor of `descendant`, or a refusal if git cannot say."""
     result = _git(repo, "merge-base", "--is-ancestor", ancestor, descendant)
-    return result.returncode == 0
-
-
-def parent_of(sha: str, repo: str | None) -> str | None:
-    result = _git(repo, "rev-list", "--parents", "-n", "1", sha)
-    if result.returncode != 0:
-        return None
-    fields = result.stdout.split()
-    return fields[1] if len(fields) > 1 else None
-
-
-def is_merge(sha: str, repo: str | None) -> bool:
-    result = _git(repo, "rev-list", "--parents", "-n", "1", sha)
-    if result.returncode != 0:
+    if result.returncode == 0:
+        return True
+    if result.returncode == 1:
         return False
-    return len(result.stdout.split()) > 2
+    raise Refusal(
+        ANCESTRY_UNPROVABLE.format(why=f"git could not answer for {ancestor}..{descendant}")
+    )
+
+
+def commit_parents(sha: str, repo: str | None) -> list[str]:
+    """The parents of one commit. A failure is a refusal, never an empty list."""
+    result = _git(repo, "rev-list", "--parents", "-n", "1", sha)
+    if result.returncode != 0:
+        raise Refusal(f"push refused: cannot read the parents of {sha}")
+    fields = result.stdout.split()
+    if not fields or fields[0] != sha:
+        raise Refusal(f"push refused: cannot read the parents of {sha}")
+    return fields[1:]
 
 
 def introduced_commits(
@@ -211,16 +260,11 @@ def introduced_commits(
 ) -> list[str]:
     """Every commit this push introduces, plus the tip itself.
 
-    A successful `rev-list` is not evidence of complete ancestry - a shallow clone
-    answers zero while enumerating only what it has - so a shallow repository is
-    refused unless the range is empty.
+    A successful `rev-list` is not evidence of complete ancestry: a shallow clone
+    answers zero while enumerating only what it has. That question is settled once,
+    in `prove_ancestry`, before any range is enumerated, so this function is only
+    reached by a repository whose ancestry was already proved.
     """
-    shallow = _git(repo, "rev-parse", "--is-shallow-repository")
-    if shallow.returncode == 0 and shallow.stdout.strip() == "true":
-        raise Refusal(
-            "push refused: this is a shallow repository, so the range a push introduces "
-            "cannot be enumerated; fetch the full history first"
-        )
     commits: list[str] = []
     if remote_sha is not None:
         result = _git(repo, "rev-list", f"{remote_sha}..{local_sha}")
@@ -328,17 +372,18 @@ def _refuse_advance(
             return checks
         outside: list[str] = []
         for commit in commits:
-            if is_merge(commit, repo):
+            parents = commit_parents(commit, repo)
+            if len(parents) > 1:
                 refusals.append(
                     f"push refused: {commit} is a merge commit and main may not carry one"
                 )
                 continue
-            parent = parent_of(commit, repo)
-            if parent is None:
+            if not parents:
                 refusals.append(
                     f"push refused: {commit} has no parent, so its path comparison cannot be made"
                 )
                 continue
+            parent = parents[0]
             for path in changed_paths(parent, commit, repo):
                 if path not in MAIN_ALLOWED:
                     outside.append(path)
@@ -436,6 +481,11 @@ def hook(store: Path, remote_label: str, destination: str, stdin_text: str) -> i
             )
             return 1
     identity = destination_identifier(destination, repo)
+    try:
+        prove_ancestry(repo)
+    except Refusal as refusal:
+        print(str(refusal), file=sys.stderr)
+        return 1
     try:
         with transaction(store) as data:
             refusals, checks = decide(data, records, identity, repo)

@@ -206,3 +206,40 @@ sha256 (`g.orig` / `g.sum`).
 
 A promise whose test could not be made to fail would be reported as unenforced
 rather than counted. None of the five had that problem.
+
+## Ancestry: one probe, one refusal, 15 December 2026
+
+P1 decides "every commit the push introduces". That sentence is only as good as
+the range it enumerates, and there are five ways a repository can hand the gate a
+range that is not the range that moves: a shallow clone, a partial clone with a
+promisor remote, replacement refs, grafts, and a git command that fails when
+asked. A successful `rev-list` is not evidence against any of them - a shallow
+clone answers zero while enumerating only what it has.
+
+They are not five checks. `prove_ancestry` in `scripts/push_gate.py` asks once,
+before any range is enumerated, and every way of not knowing lands on the same
+refusal: the ancestry cannot be proved here, and the gate does not guess. The
+promisor question is answered from configuration (`extensions.partialClone`,
+`remote.*.promisor`, `remote.*.partialCloneFilter`), so a promisor remote is
+refused rather than contacted - the design's no-network promise holds even for a
+repository that would fetch.
+
+The duplicate that this replaced: `introduced_commits` carried its own shallow
+check. Two probes for one question is how the second one drifts, and the first
+one had already been reached. It is gone; `introduced_commits` now documents that
+the question is settled upstream, and it is only reachable after the probe.
+
+| Way of not knowing | Mutation applied to the probe | Test | Result |
+| --- | --- | --- | --- |
+| shallow clone | the shallow refusal removed | `test_a_shallow_clone_is_refused` | failed (`cannot enumerate the range`) |
+| partial clone | the promisor-config refusal removed | `test_a_partial_clone_is_refused_before_anything_is_fetched` | failed (fell through to the checkpoint refusal) |
+| grafts | the grafts refusal removed | `test_grafts_are_refused` | failed (fell through to the checkpoint refusal) |
+| replacement refs | the replacement-ref refusal removed | `test_replacement_refs_are_refused` | failed (fell through to the checkpoint refusal) |
+| a git that will not answer | `is_ancestor`'s refusal replaced by `return False` | `test_a_failed_merge_probe_refuses_rather_than_guessing` | failed (`DID NOT RAISE Refusal`) |
+| a git that will not report shallowness | that refusal removed | `test_a_git_that_will_not_report_shallowness_refuses` | failed (reported "this is a shallow clone" instead) |
+
+Each line above was applied to the file, the named test was run, and the file was
+restored from a copy with the restore verified by sha256. The four "fell through"
+lines are the honest result: with its own probe removed, the gate does not become
+permissive, it refuses later and for a different reason, and the test catches that
+because it asserts the ancestry refusal rather than refusal in general.
