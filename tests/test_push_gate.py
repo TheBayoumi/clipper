@@ -968,3 +968,17 @@ def test_a_committed_store_that_is_a_symlink_does_not_qualify(tmp_path):
     result = _hook(repo, f"HEAD {store_commit} {BRANCH} {base}\n", working)
     assert result.returncode == 1
     assert "not a regular file" in result.stderr
+
+
+def test_a_committed_store_that_is_not_utf8_text_is_refused(tmp_path):
+    """A text-mode read raises before the decoder is reached; that must be a refusal."""
+    repo, base, store, identity = _store_repo(tmp_path)
+    working = _working_store(tmp_path, base, identity)
+    store.write_bytes(b"\xff" + _store_text(tmp_path, base).encode("utf-8"))
+    (store.parent / (store.name + ".lock")).unlink(missing_ok=True)
+    store_commit = _commit(repo, "record a verdict in a blob that is not text")
+
+    result = _hook(repo, f"HEAD {store_commit} {BRANCH} {base}\n", working)
+    assert result.returncode == 1
+    assert "not UTF-8 text" in result.stderr
+    assert "Traceback" not in result.stderr

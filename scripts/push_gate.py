@@ -493,13 +493,28 @@ def _store_clears_parent(sha: str, store_path: str, parent: str, repo: str | Non
             "push refused: the verdict store a store-only commit carries is not a regular file",
             sha=sha,
         )
-    result = _git(repo, "show", f"{sha}:{store_path}")
+    # The blob is read as bytes and decoded inside this boundary: a text-mode read
+    # raises UnicodeDecodeError before the decoder is reached, which is a traceback
+    # rather than the controlled refusal every other path in this gate gives.
+    result = subprocess.run(
+        ["git", "--no-replace-objects", "show", f"{sha}:{store_path}"],
+        capture_output=True,
+        check=False,
+        cwd=repo,
+    )
     if result.returncode != 0:
         raise Refusal(
             "push refused: the verdict store a store-only commit carries cannot be read",
             sha=sha,
         )
-    data = decode_store(result.stdout, Path(store_path))
+    try:
+        raw = result.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refusal(
+            "push refused: the verdict store a store-only commit carries is not UTF-8 text",
+            sha=sha,
+        ) from None
+    data = decode_store(raw, Path(store_path))
     try:
         require_clear_in(data, [parent])
     except Refusal:
