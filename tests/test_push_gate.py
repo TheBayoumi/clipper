@@ -857,3 +857,57 @@ def test_an_explicitly_empty_promisor_is_off(tmp_path):
     with open(repo / ".git" / "config", "a") as handle:
         handle.write('[remote "origin"]\n\tpromisor =\n\turl = /nowhere.git\n')
     prove_ancestry(str(repo))
+
+
+# ---------------------------------------------------------------- store commits
+
+
+def _store_repo(tmp_path: Path):
+    """A repository whose verdict store is a tracked file, as it is in the real one."""
+    repo, base = _repo(tmp_path)
+    store = repo / "docs" / "review-verdicts.json"
+    store.parent.mkdir()
+    identity = destination_identifier("https://example.invalid/r.git", str(repo))
+    return repo, base, store, identity
+
+
+def test_a_commit_that_only_records_a_verdict_moves_without_its_own(tmp_path):
+    """The commit is the record of the verdict on its parent, so it needs none itself."""
+    repo, base, store, identity = _store_repo(tmp_path)
+    _clear(store, [base])
+    _cleared_checkpoint(store, base, identity, BRANCH)
+    (store.parent / (store.name + ".lock")).unlink(missing_ok=True)
+    store_commit = _commit(repo, "record the verdict on base")
+
+    result = _hook(repo, f"HEAD {store_commit} {BRANCH} {base}\n", store)
+    assert result.returncode == 0, result.stderr
+    assert "P1 0 commit(s)" in result.stdout
+    assert "1 store commit(s)" in result.stdout
+
+
+def test_a_commit_that_records_a_verdict_and_changes_code_is_refused(tmp_path):
+    """Otherwise the exemption is a way to smuggle a change past the reviewers."""
+    repo, base, store, identity = _store_repo(tmp_path)
+    _clear(store, [base])
+    _cleared_checkpoint(store, base, identity, BRANCH)
+    (repo / "src").mkdir()
+    (repo / "src" / "x.py").write_text("x = 1\n")
+    (store.parent / (store.name + ".lock")).unlink(missing_ok=True)
+    mixed = _commit(repo, "record the verdict and change a module")
+
+    result = _hook(repo, f"HEAD {mixed} {BRANCH} {base}\n", store)
+    assert result.returncode == 1
+    assert "not clear" in result.stderr
+
+
+def test_a_store_commit_whose_store_does_not_clear_its_parent_is_refused(tmp_path):
+    """A store commit may not record a verdict for anything but the commit it sits on."""
+    repo, base, store, identity = _store_repo(tmp_path)
+    record(store, "b" * 40, "chatgpt_web", "CLEAR", source="test")
+    _cleared_checkpoint(store, base, identity, BRANCH)  # post_push only, so it cannot count
+    (store.parent / (store.name + ".lock")).unlink(missing_ok=True)
+    store_commit = _commit(repo, "record something else")
+
+    result = _hook(repo, f"HEAD {store_commit} {BRANCH} {base}\n", store)
+    assert result.returncode == 1
+    assert "carries no CLEAR for" in result.stderr

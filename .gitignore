@@ -11,3 +11,5 @@ htmlcov/
 artifacts/
 work/
 node_modules/
+# The store's lock file is a running artifact, never part of a commit.
+docs/review-verdicts.json.lock

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import re
 import subprocess
 import sys
@@ -37,11 +38,13 @@ from urllib.parse import urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.review_verdicts import (
+    REQUIRED_REVIEWERS,
     STORE_DEFAULT,
     ZERO_SHA,
     Refusal,
     close_freeze,
     freeze_status,
+    latest,
     load,
     observe_generation,
     open_freeze,
@@ -461,6 +464,65 @@ def changed_paths(base: str, sha: str, repo: str | None) -> list[str]:
 
 
 # --------------------------------------------------------------------------
+# the one commit that may move without its own verdict
+
+# A commit whose only change is the verdict store is the record of the verdict on the
+# commit it sits on top of. It may move unreviewed for that reason and no other, so
+# both halves are proved here: what the commit changes, and what the store it writes
+# says about its parent. Anything this cannot prove is a refusal, not an exemption.
+STORE_ONLY_PATH = str(STORE_DEFAULT)
+
+
+def _store_clears_parent(sha: str, store_path: str, parent: str, repo: str | None) -> bool:
+    """Whether the store this commit writes carries a CLEAR for its parent."""
+    result = _git(repo, "show", f"{sha}:{store_path}")
+    if result.returncode != 0:
+        raise Refusal(
+            "push refused: a commit that changes only the verdict store must carry one, "
+            f"and {sha} does not",
+            sha=sha,
+        )
+    try:
+        data = json.loads(result.stdout)
+    except ValueError:
+        raise Refusal(
+            "push refused: the verdict store a store-only commit carries is not readable",
+            sha=sha,
+        ) from None
+    if not isinstance(data, dict):
+        raise Refusal(
+            "push refused: the verdict store a store-only commit carries is not a store",
+            sha=sha,
+        )
+    entry = (data.get("verdicts") or {}).get(parent) or {}
+    rows_for = entry.get("verdicts") or {}
+    for reviewer in REQUIRED_REVIEWERS:
+        rows = [row for row in (rows_for.get(reviewer) or []) if row.get("phase") == "pre_push"]
+        newest = latest(rows, where=f"{sha}:{store_path} {parent}/{reviewer}")
+        if newest is None or newest["verdict"] != "CLEAR":
+            return False
+    return True
+
+
+def classify_commit(sha: str, repo: str | None) -> tuple[str, str]:
+    """'reviewed', 'exempt' or 'refused', with the reason either way."""
+    parents = commit_parents(sha, repo)
+    if len(parents) != 1:
+        return ("reviewed", "a commit with one parent is the only shape a store commit has")
+    parent = parents[0]
+    paths = changed_paths(parent, sha, repo)
+    if paths != [STORE_ONLY_PATH]:
+        return ("reviewed", "it changes more than the verdict store")
+    if not _store_clears_parent(sha, STORE_ONLY_PATH, parent, repo):
+        return (
+            "refused",
+            f"push refused: {sha} changes only the verdict store but that store carries "
+            f"no CLEAR for {parent}, the commit it sits on top of",
+        )
+    return ("exempt", f"{sha} records the verdict on {parent}")
+
+
+# --------------------------------------------------------------------------
 # the decision
 
 
@@ -482,9 +544,21 @@ def _refuse_advance(
         return checks
 
     commits = introduced_commits(remote_sha, local_sha, repo, other_tips)
+    reviewed: list[str] = []
+    exempted: list[str] = []
+    for sha in commits:
+        kind, reason = classify_commit(sha, repo)
+        if kind == "exempt":
+            exempted.append(reason)
+        elif kind == "refused":
+            refusals.append(reason)
+        else:
+            reviewed.append(sha)
     try:
-        require_clear_in(data, commits)
-        checks.append(f"P1 {len(commits)} commit(s)")
+        require_clear_in(data, reviewed)
+        checks.append(f"P1 {len(reviewed)} commit(s)")
+        if exempted:
+            checks.append(f"P1 {len(exempted)} store commit(s)")
     except Refusal as refusal:
         refusals.append(str(refusal))
 
