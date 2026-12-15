@@ -198,6 +198,14 @@
             "recorded_at": "2026-12-15T10:59:43.759468+00:00",
             "source": "Wave 1 unit 6 in the shared review thread. One finding, H06-F01: tests/test_pre_push_hook.py hardcoded .venv312/bin/python. Closed against 19c5292, the single-path rebuild that deleted that file; not waived, removed.",
             "verdict": "NOT CLEAR"
+          },
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T13:20:09.440844+00:00",
+            "source": "Fresh review of the commit's own diff, attached as 65b58f7.diff, in a new conversation; no prior findings supplied. Findings F01 (tests/test_pre_push_hook.py:39-43,51 hardcodes .venv312/bin/python instead of sys.executable) and F02 (the missing-base regression test supplies an all-zero remote SHA and pushes to a path without configuring origin, so it does not reproduce the remote state it claims to test). Both are dead with the deleted test module; F02 leaves open whether the replacement gate preserves the missing-base refusal, which the reviewer could not check. Reviewer stated GitHub returned 404 for the commit and the branch files, so HEAD dispositions rest on the deletion history it was given.",
+            "verdict": "NOT CLEAR"
           }
         ]
       }
@@ -212,6 +220,21 @@
             "recorded_at": "2026-12-15T10:59:43.810244+00:00",
             "source": "Wave 1 unit 7 in the shared review thread. No corrective commit required.",
             "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "7f70d1216ebc6b111b52ff3155bc857c06681b38": {
+      "sha": "7f70d1216ebc6b111b52ff3155bc857c06681b38",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T13:20:09.496565+00:00",
+            "source": "Fresh review of the commit's own diff, attached as 7f70d12.diff, in a new conversation; no prior findings supplied. Ten findings, R01-R10: R01 timestamp eligibility and ordering, R02 unbound push confirmation, R03 malformed confirmation accepted, R04 wrong destination verification (pushInsteadOf reproduced against real temporary repos), R05 Unicode ref fragmentation, R06 null verdict history, R07 replacement-ref object classification, R08 incomplete hook record validation, R09 filesystem and decoding failures, R10 credential exposure. HEAD dispositions given: R05 and R10's original paths dead, R01/R02/R04 reportedly resolved, R03/R07/R08/R09 replacement unverified, R06 last known live. Reviewer stated GitHub returned 404 for both the historical commit and the branch files, so it judged the diff and did not verify the replacements; the commit's claim of 64 passing tests was not independently verified.",
+            "verdict": "NOT CLEAR"
           }
         ]
       }
