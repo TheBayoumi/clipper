@@ -16,6 +16,21 @@
   },
   "schema": 2,
   "verdicts": {
+    "02bce4261e2eb1fbdcba79b9f544e0608d807d8f": {
+      "sha": "02bce4261e2eb1fbdcba79b9f544e0608d807d8f",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T14:08:52.709563+00:00",
+            "source": "Fresh review, diff attached. Fresh review of the commit's own diff, attached as <sha>.diff, in a new conversation; no prior findings supplied. Reviewer stated all five attached diffs were inspected directly, that finding ids are newly assigned, and that the complete repository and test suite were unavailable so it could not execute the suite or reproduce my mutation runs. Findings F10-F13: F10 URL canonicalization merges potentially distinct destinations (High), F11 valid IPv6 destinations rejected, F12 unvalidated references persisted before rejection (High), F13 disabled partial-clone settings cause unnecessary refusal.",
+            "verdict": "NOT CLEAR"
+          }
+        ]
+      }
+    },
     "0d8afa1bf8eb454119b42f4a13d75057b9d9ac4c": {
       "sha": "0d8afa1bf8eb454119b42f4a13d75057b9d9ac4c",
       "verdicts": {
@@ -86,6 +101,36 @@
             "recorded_at": "2026-12-15T13:10:11.759471+00:00",
             "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "3195b21396d8dc3e004d51f9815be3fdb5f5beae": {
+      "sha": "3195b21396d8dc3e004d51f9815be3fdb5f5beae",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T14:08:52.561496+00:00",
+            "source": "Fresh review, diff attached. Fresh review of the commit's own diff, attached as <sha>.diff, in a new conversation; no prior findings supplied. Reviewer stated all five attached diffs were inspected directly, that finding ids are newly assigned, and that the complete repository and test suite were unavailable so it could not execute the suite or reproduce my mutation runs. Findings F01-F04.",
+            "verdict": "NOT CLEAR"
+          }
+        ]
+      }
+    },
+    "3d346384398bff345db7edd98512f823c148b8e6": {
+      "sha": "3d346384398bff345db7edd98512f823c148b8e6",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T14:08:52.611951+00:00",
+            "source": "Fresh review, diff attached. Fresh review of the commit's own diff, attached as <sha>.diff, in a new conversation; no prior findings supplied. Reviewer stated all five attached diffs were inspected directly, that finding ids are newly assigned, and that the complete repository and test suite were unavailable so it could not execute the suite or reproduce my mutation runs. Findings F05-F07, including F07 duplicate-key hashing can raise an uncontrolled encoding exception.",
+            "verdict": "NOT CLEAR"
           }
         ]
       }
@@ -188,6 +233,21 @@
         ]
       }
     },
+    "61b59b5518a19e7e874af66de0d978ae19e10e80": {
+      "sha": "61b59b5518a19e7e874af66de0d978ae19e10e80",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T14:08:52.659959+00:00",
+            "source": "Fresh review, diff attached. Fresh review of the commit's own diff, attached as <sha>.diff, in a new conversation; no prior findings supplied. Reviewer stated all five attached diffs were inspected directly, that finding ids are newly assigned, and that the complete repository and test suite were unavailable so it could not execute the suite or reproduce my mutation runs. Findings F08-F09, both High: a refusal can still prevent observation of subsequent records; generic transactions commit arbitrary changes on refusal.",
+            "verdict": "NOT CLEAR"
+          }
+        ]
+      }
+    },
     "65b58f727c512845c1e7b13e8cd3a19634aebf8e": {
       "sha": "65b58f727c512845c1e7b13e8cd3a19634aebf8e",
       "verdicts": {
@@ -263,6 +323,21 @@
             "phase": "pre_push",
             "recorded_at": "2026-12-15T13:08:13.388840+00:00",
             "source": "Reviewer re-issued CLEAR for 99ad3dc in the wave 4 re-issue conversation on 2026-12-15, after the fix landed at 8d66ada (a damaged verdict history is damage, and GIT_NO_LAZY_FETCH in gate children). Resolution verdict, not a re-review of the diff: the diff at 99ad3dc still contains K2-F03, the normalisation of a null verdicts field to an empty dictionary. Verified at HEAD before recording: 8d66ada carries the fix, it is a descendant of 99ad3dc, and the gate suites pass (140 tests). Original NOT CLEAR row kept. Clearance basis, stated so this row is not read as more than it is: the reviewer's own fetch of 8d66ada returned nothing, which it said in its reply, so it cleared on the fix description and test evidence I supplied rather than on its own inspection of that commit.",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "a10032692da798335f27cf800807e8fa2dd6ad5c": {
+      "sha": "a10032692da798335f27cf800807e8fa2dd6ad5c",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T14:08:52.510984+00:00",
+            "source": "Fresh review of the commit's own diff, attached as a100326.diff. It is the regression test for the missing-base refusal on main, written by the reviewer earlier today and applied verbatim; the mutation evidence (refusal branch made to return success cleanly, test fails on exit 0) was supplied with it. Verdict: CLEAR.",
             "verdict": "CLEAR"
           }
         ]
