@@ -732,7 +732,12 @@ addition, removal or rewrite in that commit is a refusal.
 parent's blob and the commit's blob - and needs no new field.
 
 **What the comparison allows, precisely.**
-- `verdicts[parent][reviewer]` may gain rows.
+- `verdicts[parent][reviewer]` may gain rows, and a reviewer key may appear for the
+  parent where the parent had none - that is the ordinary first-verdict case, and it
+  is not an exception to the rule but the rule's main use.
+- Existing rows for the parent may only be appended to. Rewriting or removing one is
+  a refusal, and so is an empty reviewer entry.
+- The parent's entry must name the parent.
 - Every other key of `verdicts` must be identical.
 - `observations` must be identical.
 - Anything else the store holds must be identical.
@@ -773,6 +778,22 @@ untouched, which is the gap.
 stops is a store-only commit carrying verdicts for commits nobody reviewed, which is
 the fail-closed rule applied to the one commit shape that could otherwise write its
 own authorisation evidence.
+
+**Probe result, and the correction it forced.** I wrote the comparison as a throwaway
+script outside the repository and ran seven cases through it: the legitimate
+single-verdict commit; a CLEAR for an unrelated commit riding along; an unrelated NOT
+CLEAR removed; a rewritten observation history; a parent row plus an unrelated row;
+two rows for the parent by the same reviewer; and a parent entry naming a different
+commit.
+
+The first run refused the legitimate case. My rule as written said
+`verdicts[parent][reviewer]` may gain rows, and the implementation read that as "the
+reviewer key must already exist", so the ordinary first verdict - where the parent has
+no entry at all - was refused. That is exactly the gap reasoning does not find: the
+rule was right in prose and wrong in the only case that happens every day. With a
+reviewer key allowed to appear for the parent, and the parent's entry required to name
+the parent, all seven cases behave as designed. Both clarifications are now in the rule
+above rather than only in the probe.
 
 ### Are they separable?
 
