@@ -29,11 +29,11 @@ def ordered_audit_rows(base: Path, ledger: dict[str, object]) -> dict[str, dict[
     expected = [str(window["audit_id"]) for window in hybrid.audit_windows(ledger)]
     present = {path.parent.name: path for path in base.glob("hybrid_audit/*/validated.json")}
     missing = [ident for ident in expected if ident not in present]
-    if missing:
-        raise SystemExit(f"checkpoint is missing audit windows {missing}")
     foreign = sorted(set(present) - set(expected))
     if foreign:
         raise SystemExit(f"checkpoint carries audit rows from another attempt: {foreign}")
+    if missing:
+        raise SystemExit(f"checkpoint is missing audit windows {missing}")
     for ident in expected:
         for row in json.loads(present[ident].read_bytes())["payload"]["decisions"]:
             decisions[row["id"]] = row

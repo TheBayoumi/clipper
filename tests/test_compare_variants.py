@@ -73,3 +73,28 @@ def test_the_report_names_the_attempt_it_used(tmp_path: Path, monkeypatch) -> No
     expected = [str(window["audit_id"]) for window in variants.hybrid.audit_windows(ledger)]
     assert expected == ["b002", "a001"]
     assert set(rows) == {"u1"}
+
+
+def test_a_ledger_paired_with_another_attempts_complete_windows_is_refused(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """FP-20: a complete set of windows from a different attempt is still foreign."""
+    ledger = _ledger(monkeypatch, ["a001", "a002"])
+    _write(tmp_path, "b001", [{"id": "u1", "decision": "attempt-b"}])
+    _write(tmp_path, "b002", [{"id": "u2", "decision": "attempt-b"}])
+
+    with pytest.raises(SystemExit, match="another attempt"):
+        variants.ordered_audit_rows(tmp_path, ledger)
+
+
+def test_two_complete_attempts_select_only_the_ledgers_own_windows(
+    tmp_path: Path, monkeypatch
+) -> None:
+    ledger = _ledger(monkeypatch, ["a001", "a002"])
+    _write(tmp_path, "a001", [{"id": "u1", "decision": "attempt-a"}])
+    _write(tmp_path, "a002", [{"id": "u2", "decision": "attempt-a"}])
+    _write(tmp_path, "b001", [{"id": "u1", "decision": "attempt-b"}])
+    _write(tmp_path, "b002", [{"id": "u2", "decision": "attempt-b"}])
+
+    with pytest.raises(SystemExit, match="another attempt"):
+        variants.ordered_audit_rows(tmp_path, ledger)

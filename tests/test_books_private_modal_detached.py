@@ -577,3 +577,32 @@ def test_a_valid_resource_approval_cannot_compensate_for_missing_qualification(
 
     with pytest.raises(private_phase.PrivatePhaseError, match="zero-overage"):
         _start(tmp_path, ctx)
+
+
+def test_an_invalid_merchant_qualification_value_is_refused() -> None:
+    """FP-40: the record must be an explicit true, never a truthy stand-in."""
+    qualified = {
+        "accelerator": "none",
+        "resource_approval": "EXPLICIT_PRIVATE_CPU_PHASE",
+        "merchant_zero_overage": "yes",
+    }
+    with pytest.raises(private_phase.PrivatePhaseError, match="zero-overage"):
+        private_phase.require_live_qualification(qualified)
+
+
+def test_a_false_merchant_qualification_is_refused_by_the_guard() -> None:
+    with pytest.raises(private_phase.PrivatePhaseError, match="zero-overage"):
+        private_phase.require_live_qualification(
+            {
+                "accelerator": "none",
+                "resource_approval": "EXPLICIT_PRIVATE_CPU_PHASE",
+                "merchant_zero_overage": False,
+            }
+        )
+
+
+def test_a_non_boolean_merchant_record_fails_the_manifest_contract(tmp_path: Path) -> None:
+    manifest, _packet = _brief()
+    manifest["merchant_zero_overage"] = "true"
+    with pytest.raises(private_phase.PrivatePhaseError, match="zero-overage"):
+        private_phase.validate_manifest(manifest)
