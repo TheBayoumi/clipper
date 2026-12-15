@@ -554,3 +554,75 @@ from the receipt timestamps instead of from generation ordinals.
 Neither fix is written here. Both wait on his answer to the two questions: whether
 a refusal may change authorisation state or only append what it saw, and whether
 destination identity must unify the transports git treats as one repository.
+
+### H03 to H07, reproduced or not
+
+Each of these was run against real fixtures the same way as H02 and H01. Two
+reproduced, one reproduced in part, one did not reproduce, and the last
+reproduced as a gap in the suite rather than as a defect in the gate.
+
+**H04, reproduced as a table.** This is the same class as H02, enumerated: every
+spelling below names one repository, and the table says whether the gate gives
+the pair one identity. Digests are from one fixture run.
+
+| spelling A | spelling B | one identity? |
+| --- | --- | --- |
+| absolute path `d356e3c2b404425a…` | its `file://` URL `a714e5d100e41cb8…` | no |
+| absolute path | the same path with a trailing slash | yes |
+| relative `../dest.git` | the absolute path | yes |
+| named remote `origin` `cedbc7a60286fca3…` | the URL that remote points at `d356e3c2b404425a…` | no |
+| named remote `origin` | the `file://` URL of the same repository `a714e5d100e41cb8…` | no |
+| `https://host/repo.git` `21f2604bc720084b…` | `ssh://host/repo.git` `76f3f9d59334bfd4…` | no |
+| `ssh://host/repo.git` | the scp-style `host:repo.git` `e18022db03723a68…` | no |
+| `https://host/repo.git` | `https://host/repo` `5e6d0a6e51bddafa…` | no |
+| `https://user:pw@host/repo.git` `94d92dba783c0f93…` | `https://host/repo.git` | no, and deliberately so: userinfo is identity by design |
+| a path | the same path upper-cased `3bc40bcce4efb3ae…` | no, which is correct on a case-sensitive filesystem |
+
+Two lines in that table need their mechanism stated, because the table alone
+overstates one and understates the other.
+
+The named remote is read as a path, not resolved as a remote: `origin` contains no
+colon, so it fails the short-form test and falls through to the path form, where it
+resolves against the repository as `<repo>/origin`. That is a digest of a path that
+does not exist. The gate does not consult git's configuration to learn what
+`origin` points at, and in practice git invokes the hook with the remote's URL as
+its second argument rather than the name, so this row is a property of
+`destination_identifier` called with a name rather than something a normal push
+reaches. It is recorded because it shows the gate has no notion of a remote name at
+all: any future path that passes one will silently get a path identity.
+
+The transports are the sharper half. `https://host/repo.git`, `ssh://host/repo.git`
+and `host:repo.git` are three spellings of one repository and the gate gives them
+three identities, which is H02's defect reachable without any `file://` alias.
+
+**H03, not reproduced.** Three attempts, and no raw value reached the output:
+a destination carrying `https://user:<password>@host/repo.git` (refused on the
+checkpoint, output carried no password); a malformed record whose ref contained a
+password-shaped token (refused, no token printed); and a short sha carrying the
+same token (refused, "sha digest 310280ad1cb4"). What I ran is narrower than the
+claim - the reviewer's H03 was about the diagnostic constructor in general, and I
+did not exercise a path where git's own stderr is forwarded - but on the three
+paths I did build, the digest rule held.
+
+**H05, reproduced.** A commit changing exactly one path, `docs/review-verdicts.json`,
+was accepted as `P1 1 store commit(s)` and the push was allowed, and the store it
+carried held a CLEAR row for an unrelated commit (`bbbb…`, source "unrelated row,
+no review of it") which survived the gate untouched. So the exemption checks that
+the committed store clears the parent, and does not constrain what else that store
+says. A store-only commit can add or remove verdicts for any commit, as long as it
+also clears its parent.
+
+**H06, reproduced in part.** The refusal-after-write half is real and is the same
+finding as H01: the gate exits 1 with the store already changed. The duplicate-row
+half is not reachable through the gate, because the gate never writes verdict rows
+- `record()` is used only by the store CLI, and it validates before it saves. So
+the severity of H06 sits in the gate path, where it duplicates H01, not in a
+duplicate verdict row.
+
+**H07, reproduced as a suite gap.** I mutated `_digest` to return the raw value
+instead of a digest, which breaks the rule that the gate never prints what it
+rejected. All five gate suites stayed green - 140 passed - with the only failure
+being the integrity-manifest test, which failed because the file changed without a
+manifest update, not because any test noticed the leak. The digest-only rule is
+therefore unpinned: nothing in the suite fails if it is removed. That is one
+concrete instance of H07's claim, and it is worth a test of its own.
