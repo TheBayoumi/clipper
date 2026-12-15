@@ -963,3 +963,58 @@ The integrated real-model step therefore needs a host with at least 6 GiB free -
 Modal CPU route or a Codespace, both of which cost money or provisioning, so neither
 starts without the owner's word. What can be proven in this environment is everything
 up to the model call, and that is what the local suite covers.
+
+## Hosts for the chapter-1 script-only run, neither started
+
+**Codespaces, which is the free option.** The repository has no `.devcontainer`, so a
+Codespace would come up on GitHub's default Linux image and the environment would be
+built from the project's own metadata: `requires-python = ">=3.11,<3.14"`, then
+`uv pip install -e ".[dev]"`, then the CPU torch and the extras the smoke imports.
+Nothing in the smoke path needs a GPU.
+
+Free quota, from GitHub's billing documentation rather than memory: a GitHub Free
+personal account gets 120 core-hours and 15 GB-months of storage per month. That is
+60 hours on a 2-core machine or 30 hours on a 4-core machine, per month, before
+anything is billed.
+
+The RAM question decides the machine type, and it is not settled here. The smoke's
+preflight requires 6 GiB free. The 2-core machine type is documented at 8 GB RAM and
+32 GB storage - documented, not verified in this run, because I could not re-fetch
+GitHub's machine-type table. 8 GB clears 6 GiB with about 2 GB of headroom, and the
+pinned Qwen3-1.7B weights alone are roughly 3.4 GB, so the headroom is thin. Two
+honest options: use the 4-core machine, which is 16 GB and costs 30 hours of the same
+free quota instead of 60, or start on 2-core and watch memory before trusting it. I
+would take the 4-core and spend the hours, because a run that dies at 90% costs more
+than the hours it saves.
+
+Not run, and not to be run without the owner's word: `gh codespace create --repo
+TheBayoumi/clipper --branch review/unified-tts-cleanup --machine <type>`, then the
+extras, then `python scripts/book_local_cpu_smoke.py run` inside. One caution for
+whoever does run it: the Codespace carries its own GitHub token, and the push gate
+applies to whatever it does. The run must not push anything - it is a script-only
+test, and the evidence belongs in the workspace or the owner's checkpoint
+destination, not in a commit.
+
+**Modal, the paid backup, with the rates rather than a guess.** From modal.com/pricing:
+CPU at $0.0000131 per core-second, memory at $0.00000222 per GiB-second. A 4-core,
+8 GiB run for twenty minutes is about 4 x 1200 x 0.0000131 + 8 x 1200 x 0.00000222,
+which is roughly eight cents; an hour is about a quarter. The expensive part of Modal
+is its GPUs, and this run does not want one. So the backup is cheap enough that the
+choice between hosts should be made on which one is quicker to stand up and easier to
+audit, not on price.
+
+## The stage 6 table is stale, and the arithmetic moves with it
+
+Before starting FP-18 I checked whether its work exists, and it does. `bind_plan()`,
+`verified_master_pcm()`, `_downloaded_identity()` and `audit_rig` are all present at
+HEAD, and `tests/test_book_episode_two_prepare.py` runs 17 tests green, including the
+six that name the plan binding. RECOVERY.md describes FP-18, FP-37, FP-19, FP-21 and
+FP-44 as worked, with reviewer rulings and named regressions.
+
+So the row in this document that says 6.3-6.12 is "Not started, 10 items" is stale for
+at least those five. What I have not established is whether they are *closed* -
+implemented and tested is not the same as accepted by the review, and RECOVERY records
+FP-18 and FP-37 as "partial with narrow follow-ups". The honest state is: five items
+implemented with passing regressions, their acceptance unverified, and the plan's
+table wrong about them. That is worth correcting before anyone quotes 14 items
+remaining as if it were the plan's real position.
