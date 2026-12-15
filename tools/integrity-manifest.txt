@@ -61,6 +61,7 @@ scripts/ocr_opener_benchmark.py
 scripts/push_gate.py
 scripts/review_verdicts.py
 scripts/smoke_e2e.py
+scripts/store_schema.py
 scripts/storyboard_acceptance.py
 scripts/trellis_image_to_3d.py
 scripts/validate_editorial_lifecycle.py

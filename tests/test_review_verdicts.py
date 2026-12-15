@@ -91,7 +91,7 @@ def test_an_entry_that_claims_another_commit_is_refused(tmp_path):
 def test_a_key_that_is_not_a_full_sha_is_refused(tmp_path):
     store = tmp_path / "v.json"
     _write(store, _minimal(verdicts={"abc": {"sha": "abc", "verdicts": {}}}))
-    with pytest.raises(Refusal, match="full 40-character commit SHA"):
+    with pytest.raises(Refusal, match="does not match"):
         load(store)
 
 
@@ -481,3 +481,20 @@ def test_a_write_cannot_bypass_validation(tmp_path):
     with pytest.raises(Refusal), transaction(store) as data:
         data["verdicts"]["not-a-sha"] = {"sha": "not-a-sha", "verdicts": {}}
     assert load(store)["verdicts"] == {}
+
+
+def test_a_field_the_schema_does_not_declare_is_refused(tmp_path):
+    """The shape lives in one declaration; a new field cannot slip past it."""
+    store = tmp_path / "v.json"
+    data = _minimal(verdicts={SHA: {"sha": SHA, "verdicts": {}, "extra": "smuggled"}})
+    _write(store, data)
+    with pytest.raises(Refusal, match="does not declare"):
+        load(store)
+
+
+def test_a_declared_field_with_the_wrong_shape_is_refused(tmp_path):
+    store = tmp_path / "v.json"
+    data = _minimal(verdicts={SHA: {"sha": SHA, "verdicts": {"chatgpt_web": {}}}})
+    _write(store, data)
+    with pytest.raises(Refusal, match="expected a list"):
+        load(store)

@@ -37,6 +37,22 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from scripts.store_schema import (
+    SHA256_RE,
+    SchemaRefusal,
+    boolean,
+    choice,
+    literal,
+    mapping,
+    nullable,
+    obj,
+    seq,
+    text,
+    timestamp,
+    whole,
+)
+from scripts.store_schema import check as schema_check
+
 try:  # pragma: no cover - the platform either has it or the gate refuses to run
     import fcntl
 except ImportError:  # pragma: no cover
@@ -58,7 +74,6 @@ VERDICTS = ("CLEAR", "NOT CLEAR")
 PHASES = ("pre_push", "post_push")
 
 SHA_RE = re.compile(r"[0-9a-f]{40}")
-SHA256_RE = re.compile(r"[0-9a-f]{64}")
 ZERO_SHA = "0" * 40
 
 # The sections of the store. `verdicts` is keyed by commit SHA; `observations`
@@ -71,6 +86,67 @@ LOCK_POLL_SECONDS = 0.05
 
 class Refusal(Exception):
     """A refusal that names what is missing."""
+
+
+# --------------------------------------------------------------------------
+# the declared shape: every check below is derived from this, not hand-written
+
+
+ROW_SPEC = obj(
+    {
+        "verdict": choice(*VERDICTS),
+        "phase": choice(*PHASES),
+        "source": text(nonblank=True),
+        "recorded_at": timestamp(),
+        "model": text(),
+        "effort": text(),
+        "range": text(),
+    },
+    required=("verdict", "phase", "source", "recorded_at"),
+    optional=("model", "effort", "range"),
+)
+
+ENTRY_SPEC = obj(
+    {"sha": text(SHA_RE), "verdicts": mapping(choice(*REVIEWERS), seq(ROW_SPEC))},
+    required=("sha", "verdicts"),
+)
+
+GENERATION_SPEC = obj(
+    {
+        "destination": text(SHA256_RE),
+        "ref": text(nonblank=True),
+        "ordinal": whole(1),
+        "tip": nullable(text(SHA_RE)),
+        "observed_at": timestamp(),
+        "closed": boolean(),
+        "receipts": mapping(text(SHA_RE), timestamp()),
+    },
+    required=("destination", "ref", "ordinal", "tip", "observed_at", "closed", "receipts"),
+)
+
+FREEZE_SPEC = obj(
+    {
+        "state": choice("open", "closed"),
+        "scope": text(nonblank=True),
+        "reason": text(),
+        "opened_at": timestamp(),
+        "closed_at": timestamp(),
+        "note": text(),
+    },
+    required=("state", "scope"),
+    optional=("reason", "opened_at", "closed_at", "note"),
+)
+
+STORE_SPEC = obj(
+    {
+        "schema": literal(SCHEMA),
+        "verdicts": mapping(text(SHA_RE), ENTRY_SPEC),
+        "observations": obj({"generations": seq(GENERATION_SPEC)}, required=("generations",)),
+        "freeze": nullable(FREEZE_SPEC),
+    },
+    required=("schema", "verdicts", "observations"),
+    optional=("freeze",),
+)
 
 
 # --------------------------------------------------------------------------
@@ -229,123 +305,60 @@ def load(store: Path) -> dict[str, Any]:
 
 
 def _validate_verdicts(store: Path, verdicts: dict[str, Any]) -> None:
+    """The shape comes from the declaration; only the relations are written here."""
+    for entry in verdicts.values():
+        if isinstance(entry, dict) and entry.get("verdicts") is None:
+            entry["verdicts"] = {}
+    _schema(store, verdicts, mapping(text(SHA_RE), ENTRY_SPEC), "verdicts")
     for sha, entry in verdicts.items():
-        if not SHA_RE.fullmatch(sha):
+        if entry["sha"] != sha:
             raise Refusal(
-                f"{store}: {sha!r} is not a full 40-character commit SHA, so no verdict "
-                "can be filed under it"
+                f"{store}: entry {sha} claims to be commit {entry['sha']}; a verdict belongs "
+                "to the commit it is filed under, and the gate looks entries up by their key"
             )
-        if not isinstance(entry, dict):
-            raise Refusal(f"{store}: entry {sha} is not an object")
-        filed_as = entry.get("sha")
-        if not isinstance(filed_as, str) or not SHA_RE.fullmatch(filed_as):
-            raise Refusal(f"{store}: entry {sha} does not carry its own full commit SHA")
-        if filed_as != sha:
-            raise Refusal(
-                f"{store}: entry {sha} claims to be commit {filed_as}; a verdict belongs to "
-                "the commit it is filed under, and the gate looks entries up by their key"
-            )
-        rows_by_reviewer = entry.get("verdicts")
-        if rows_by_reviewer is None:
-            rows_by_reviewer = {}
-            entry["verdicts"] = rows_by_reviewer
-        if not isinstance(rows_by_reviewer, dict):
-            raise Refusal(f"{store}: entry {sha} has a non-object verdicts field")
-        for reviewer, rows in rows_by_reviewer.items():
-            if reviewer not in REVIEWERS:
-                raise Refusal(f"{store}: {sha} carries rows for unknown reviewer {reviewer!r}")
-            if not isinstance(rows, list):
-                raise Refusal(f"{store}: {sha}/{reviewer} history is not a list")
-            for row in rows:
-                _validate_row(store, sha, reviewer, row)
-
-
-def _validate_row(store: Path, sha: str, reviewer: str, row: object) -> None:
-    if not isinstance(row, dict):
-        raise Refusal(f"{store}: {sha}/{reviewer} has a non-object row")
-    if "verdict" not in row:
-        raise Refusal(f"{store}: {sha}/{reviewer} has a row with no verdict")
-    if row["verdict"] not in VERDICTS:
-        raise Refusal(f"{store}: {sha}/{reviewer} has verdict {row['verdict']!r}")
-    if row.get("phase") not in PHASES:
-        raise Refusal(
-            f"{store}: {sha}/{reviewer} has a row whose phase is {row.get('phase')!r}, "
-            f"which is not one of {', '.join(PHASES)}"
-        )
-    source = row.get("source")
-    if not isinstance(source, str) or not source.strip():
-        raise Refusal(f"{store}: {sha}/{reviewer} has a row with no review source")
-    instant(row.get("recorded_at"), where=f"{store}: {sha}/{reviewer} row")
 
 
 def _validate_observations(store: Path, observations: object) -> None:
     if not isinstance(observations, dict):
         raise Refusal(f"{store}: observations is not an object")
-    generations = observations.get("generations")
-    if not isinstance(generations, list):
-        raise Refusal(f"{store}: observations.generations is not a list")
+    _schema(store, observations, STORE_SPEC["fields"]["observations"], "observations")
+    generations = observations["generations"]
     current: dict[tuple[str, str], int] = {}
     highest: dict[tuple[str, str], int] = {}
     closed_pairs: set[tuple[str, str]] = set()
     for generation in generations:
-        if not isinstance(generation, dict):
-            raise Refusal(f"{store}: an observation generation is not an object")
-        destination = generation.get("destination")
-        ref = generation.get("ref")
-        ordinal = generation.get("ordinal")
-        if not isinstance(destination, str) or not SHA256_RE.fullmatch(destination):
-            raise Refusal(f"{store}: a generation's destination identifier is not a SHA-256 digest")
-        if not isinstance(ref, str) or not ref.startswith("refs/"):
-            raise Refusal(f"{store}: a generation has no destination ref")
-        if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 1:
-            raise Refusal(f"{store}: {ref} has a generation ordinal that is not a positive integer")
-        pair = (destination, ref)
+        pair = (generation["destination"], generation["ref"])
+        ordinal = generation["ordinal"]
         if ordinal <= highest.get(pair, 0):
             raise Refusal(
-                f"{store}: {ref} has generation {ordinal} after {highest.get(pair)}; ordinals "
-                "must strictly increase per destination and ref"
+                f"{store}: {pair[1]} has generation {ordinal} after {highest.get(pair)}; "
+                "ordinals must strictly increase per destination and ref"
             )
         highest[pair] = ordinal
-        tip = generation.get("tip")
-        if tip is not None and (not isinstance(tip, str) or not SHA_RE.fullmatch(tip)):
-            raise Refusal(f"{store}: {ref} generation {ordinal} has a tip that is not a full SHA")
-        instant(generation.get("observed_at"), where=f"{store}: {ref} generation {ordinal}")
-        closed = generation.get("closed")
-        if not isinstance(closed, bool):
-            raise Refusal(f"{store}: {ref} generation {ordinal} has no boolean closed flag")
-        receipts = generation.get("receipts")
-        if not isinstance(receipts, dict):
-            raise Refusal(f"{store}: {ref} generation {ordinal} has no receipts object")
-        # A generation reports one tip, so it carries one receipt: for that tip, at
-        # the instant the generation was observed. Anything else would let a
-        # receipt claim a landing the generation did not record.
-        expected = {} if tip is None else {tip: generation.get("observed_at")}
-        if receipts != expected:
+        expected = (
+            {} if generation["tip"] is None else {generation["tip"]: generation["observed_at"]}
+        )
+        if generation["receipts"] != expected:
             raise Refusal(
-                f"{store}: {ref} generation {ordinal} carries receipts that do not agree with "
-                "its own observed tip and instant"
+                f"{store}: {pair[1]} generation {ordinal} carries receipts that do not agree "
+                "with its own observed tip and instant"
             )
-        if not closed:
-            if pair in current:
-                raise Refusal(
-                    f"{store}: {ref} has two current generations ({current[pair]} and {ordinal})"
-                )
-            current[pair] = ordinal
-        else:
+        if generation["closed"]:
             closed_pairs.add(pair)
-    # A pair that has generations must have exactly one current one: a store that
-    # closed every generation would leave the gate with no observation to compare a
-    # post-push review against while looking perfectly well formed.
+        elif pair in current:
+            raise Refusal(
+                f"{store}: {pair[1]} has two current generations ({current[pair]} and {ordinal})"
+            )
+        else:
+            current[pair] = ordinal
     for pair in closed_pairs - set(current):
         raise Refusal(
-            f"{store}: {pair[1]} has generations but none is current, so what the "
-            "destination holds is unknown"
+            f"{store}: {pair[1]} has generations but none is current, so what the destination "
+            "holds is unknown"
         )
     for (destination, ref), ordinal in current.items():
         newest = max(
-            g["ordinal"]
-            for g in generations
-            if g.get("destination") == destination and g.get("ref") == ref
+            g["ordinal"] for g in generations if g["destination"] == destination and g["ref"] == ref
         )
         if ordinal != newest:
             raise Refusal(
@@ -355,24 +368,24 @@ def _validate_observations(store: Path, observations: object) -> None:
 
 
 def _validate_freeze(store: Path, freeze: object) -> None:
+    _schema(store, freeze, nullable(FREEZE_SPEC), "freeze")
     if freeze is None:
         return
-    if not isinstance(freeze, dict):
-        raise Refusal(f"{store}: freeze is not an object")
-    state = freeze.get("state")
-    if state not in ("open", "closed"):
-        raise Refusal(f"{store}: freeze state {state!r} is not open or closed")
-    scope = freeze.get("scope")
-    if not isinstance(scope, str) or not scope.strip():
-        raise Refusal(f"{store}: freeze has no scope, so what it covers is unknown")
+    scope = freeze["scope"]
     if scope != "*" and not scope.startswith("refs/"):
         raise Refusal(f"{store}: freeze scope {scope!r} is neither * nor a full ref")
-    if state == "open":
-        if not isinstance(freeze.get("reason"), str) or not freeze["reason"].strip():
-            raise Refusal(f"{store}: an open freeze has no reason")
-        instant(freeze.get("opened_at"), where=f"{store}: freeze opened_at")
-    else:
-        instant(freeze.get("closed_at"), where=f"{store}: freeze closed_at")
+    if freeze["state"] == "open":
+        if "reason" not in freeze or "opened_at" not in freeze:
+            raise Refusal(f"{store}: an open freeze has no reason or no opening instant")
+    elif "closed_at" not in freeze:
+        raise Refusal(f"{store}: a closed freeze has no closing instant")
+
+
+def _schema(store: Path, value: object, spec: object, where: str) -> None:
+    try:
+        schema_check(value, spec, f"{store}: {where}")
+    except SchemaRefusal as refusal:
+        raise Refusal(str(refusal)) from refusal
 
 
 def save(store: Path, data: dict[str, Any]) -> None:
