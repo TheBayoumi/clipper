@@ -159,6 +159,12 @@ because the invariant was violated, and not merely because something raised.
   bypasses the code passes every test and proves nothing; the check is to mutate
   the fix and watch the named test fail. Confirm the run reached its own
   summary or produced its report file before reading it as green.
+- A claim in a submission is a claim about what ran. Nothing goes into a
+  submission that was not run, and no test is described as existing because it
+  was intended. On 15 December a resubmission claimed two regression tests when
+  only one had been written; the reviewer counted four tests in the file and
+  found the missing one. Claiming a test exists is worse than not writing it,
+  because it makes the record lie as well as the code.
 - A gate that is weaker than CI is not a gate, it is a rehearsal. The local
   pre-push gate runs what CI runs, in the order CI runs it, or it does not count
   as having checked anything. On 15 December the local loop ran `ruff format`
