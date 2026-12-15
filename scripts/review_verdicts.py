@@ -111,7 +111,11 @@ def load(store: Path) -> dict[str, Any]:
             )
         verdicts = entry.get("verdicts")
         if verdicts is None:
-            continue
+            # An absent or null verdicts field is an empty history, not a reason
+            # to crash: record() writes into it and both checks read from it, and
+            # a KeyError or AttributeError is not a refusal.
+            verdicts = {}
+            entry["verdicts"] = verdicts
         if not isinstance(verdicts, dict):
             raise Refusal(f"{store}: entry {sha} has a non-object verdicts field")
         for reviewer, history in verdicts.items():
@@ -122,6 +126,11 @@ def load(store: Path) -> dict[str, Any]:
                     raise Refusal(f"{store}: {sha}/{reviewer} has a non-object row")
                 if "verdict" not in row:
                     raise Refusal(f"{store}: {sha}/{reviewer} has a row with no verdict")
+                source = row.get("source")
+                if not isinstance(source, str) or not source.strip():
+                    # record() refuses a verdict with no provenance; a hand-edited
+                    # row must not be able to count without it.
+                    raise Refusal(f"{store}: {sha}/{reviewer} has a row with no review source")
                 if row["verdict"] not in VERDICTS:
                     raise Refusal(f"{store}: {sha}/{reviewer} has verdict {row['verdict']!r}")
                 # F08: a row with no phase, or an unknown one, belongs to no gate.

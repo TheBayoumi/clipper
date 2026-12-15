@@ -273,3 +273,41 @@ def test_a_verdict_stamped_in_the_future_does_not_count(tmp_path):
     store.write_text(json.dumps(data))
     with pytest.raises(Refusal):
         require_clear_after(store, SHA, "post_push", "2026-12-15T06:00:00+00:00")
+
+
+def test_absent_or_null_verdicts_is_an_empty_history_not_a_crash(tmp_path):
+    """record() writes into it and both checks read from it: it must not raise
+    KeyError or AttributeError."""
+    store = tmp_path / "verdicts.json"
+    store.write_text(json.dumps({SHA: {"sha": SHA}}))
+    assert missing(store, SHA) == sorted(REVIEWERS)
+    record(store, SHA, "chatgpt_web", "CLEAR", source="review thread")
+    assert missing(store, SHA) == ["open_code_review"]
+    store.write_text(json.dumps({SHA: {"sha": SHA, "verdicts": None}}))
+    assert missing(store, SHA) == sorted(REVIEWERS)
+
+
+def test_a_row_with_a_blank_source_does_not_count(tmp_path):
+    store = tmp_path / "verdicts.json"
+    store.write_text(
+        json.dumps(
+            {
+                SHA: {
+                    "sha": SHA,
+                    "verdicts": {
+                        reviewer: [
+                            {
+                                "phase": "pre_push",
+                                "verdict": "CLEAR",
+                                "source": "   ",
+                                "recorded_at": "2026-12-14T06:00:00+00:00",
+                            }
+                        ]
+                        for reviewer in REVIEWERS
+                    },
+                }
+            }
+        )
+    )
+    with pytest.raises(Refusal, match="no review source"):
+        missing(store, SHA)

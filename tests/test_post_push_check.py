@@ -164,3 +164,126 @@ def test_scrub_removes_userinfo_and_token_parameters():
     assert scrub(f"'{TOKEN_URL}/'") == "'https://***@127.0.0.1:1/org/repo.git/'"
     assert "abc123" not in scrub("https://host/x.git?private_token=abc123&ref=main")
     assert scrub("nothing to hide here") == "nothing to hide here"
+
+
+# The four remaining highs from the fourth pass, 15 December 2026.
+
+
+def test_a_clearance_earned_on_one_ref_does_not_clear_another(tmp_path):
+    """An observation is one push: where it landed, which ref, which commit.
+
+    Keyed by SHA alone, a commit that cleared on the review branch passed on main
+    the moment it was pushed there, on verdicts that predate that push.
+    """
+    import time
+
+    from scripts.post_push_check import confirmation, require_post_push_clearance
+
+    sha = "a" * 40
+    store = tmp_path / "verdicts.json"
+    _clear(store, sha, "pre_push")
+    confirmation(store, sha, sha, ref="refs/heads/review/unified-tts-cleanup")
+    time.sleep(0.01)
+    _clear(store, sha, "post_push")
+    require_post_push_clearance(
+        store, sha, sha, ref="refs/heads/review/unified-tts-cleanup", record=False
+    )
+    with pytest.raises(Refusal):
+        require_post_push_clearance(store, sha, sha, ref="refs/heads/main", record=False)
+
+
+def test_a_clearance_earned_at_one_destination_does_not_clear_another(tmp_path):
+    import time
+
+    from scripts.post_push_check import confirmation, require_post_push_clearance
+
+    sha = "a" * 40
+    store = tmp_path / "verdicts.json"
+    _clear(store, sha, "pre_push")
+    confirmation(store, sha, sha, ref="refs/heads/main", destination="https://one.invalid/r.git")
+    time.sleep(0.01)
+    _clear(store, sha, "post_push")
+    with pytest.raises(Refusal):
+        require_post_push_clearance(
+            store,
+            sha,
+            sha,
+            ref="refs/heads/main",
+            destination="https://two.invalid/r.git",
+            record=False,
+        )
+
+
+def test_scrub_strips_credential_query_parameters():
+    from scripts.post_push_check import scrub
+
+    assert "SEKRET" not in scrub("https://host/x.git?api_key=SEKRET&ref=main")
+    assert "SEKRET" not in scrub("https://host/x.git?sig=SEKRET")
+    assert "SEKRET" not in scrub("https://host/x.git?private_token=SEKRET")
+    assert "ref=main" in scrub("https://host/x.git?api_key=SEKRET&ref=main")
+
+
+def test_a_literal_remote_is_not_printed_as_given(tmp_path):
+    from scripts.post_push_check import check
+
+    store = tmp_path / "verdicts.json"
+    with pytest.raises(Refusal) as refused:
+        check(store, "a" * 40, TOKEN_URL, BRANCH)
+    message = str(refused.value)
+    assert "SEKRET-TOKEN" not in message
+    assert "x-access-token" not in message
+    assert "the push destination" in message
+
+
+def test_a_literal_url_is_read_through_push_instead_of(tmp_path):
+    """git push rewrites the URL through pushInsteadOf; ls-remote does not.
+
+    Reading the literal would verify a repository the push never writes to.
+    """
+    from scripts.post_push_check import push_destination
+
+    repo = _repo_with_push_urls(tmp_path, [TOKEN_URL])
+    subprocess.run(
+        ["git", "config", "url.https://rewritten.invalid/r.git.pushInsteadOf", TOKEN_URL],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    assert push_destination(TOKEN_URL, str(repo)) == "https://rewritten.invalid/r.git"
+
+
+def test_an_observation_without_its_moment_is_a_refusal(tmp_path):
+    """A row carrying only a tip must refuse, not raise KeyError."""
+    import json
+
+    from scripts.post_push_check import require_post_push_clearance
+
+    sha = "a" * 40
+    store = tmp_path / "verdicts.json"
+    store.write_text(json.dumps({"push_confirmations": {"\n".join(["", "", sha]): {"tip": sha}}}))
+    with pytest.raises(Refusal, match="no observed_at"):
+        require_post_push_clearance(store, sha, sha, record=False)
+
+
+def test_a_branch_containing_a_unicode_separator_is_one_ref(tmp_path):
+    """splitlines() also splits on U+2028, which git permits in a ref name."""
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "push", "-q", str(bare), f"{head}:refs/heads/base"], check=True, capture_output=True
+    )
+    branch = "a\u2028b"
+    subprocess.run(["git", "update-ref", f"refs/heads/{branch}", head], cwd=str(bare), check=True)
+    assert remote_tip(str(bare), branch) == head
+
+
+def test_ssh_short_form_and_relative_paths_are_destinations(tmp_path):
+    """git accepts both directly, so they are not remote names to look up."""
+    from scripts.post_push_check import push_destination
+
+    repo = _repo_with_push_urls(tmp_path, [TOKEN_URL])
+    assert push_destination("git@host:org/repo.git", str(repo)) == "git@host:org/repo.git"
+    assert push_destination("backups/repo.git", str(repo)) == "backups/repo.git"

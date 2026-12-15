@@ -100,6 +100,7 @@ def check(
     deletions: list[str] | None = None,
     prior_sha: str | None = None,
     prior_from_git: bool = True,
+    prior_ref: str | None = None,
 ) -> list[str]:
     """Refusal texts for every commit that may not move; empty means allowed."""
     refusals: list[str] = []
@@ -129,7 +130,9 @@ def check(
             # A phase-only lookup here would let the hook advance past a checkpoint
             # that the checker itself refuses.
             try:
-                require_post_push_clearance(store, prior_sha, prior_sha, record=prior_from_git)
+                require_post_push_clearance(
+                    store, prior_sha, prior_sha, ref=prior_ref, record=prior_from_git
+                )
             except Refusal as refusal:
                 refusals.append(f"push refused: the checkpoint before this one. {refusal}")
 
@@ -169,7 +172,7 @@ def hook_mode_refusals(
             # checkpoint at all, and the review the old tip owed is never asked for.
             if remote_sha and remote_sha != ZERO_SHA:
                 try:
-                    require_post_push_clearance(args.store, remote_sha, remote_sha)
+                    require_post_push_clearance(args.store, remote_sha, remote_sha, ref=remote_ref)
                 except Refusal as refusal:
                     refusals.append(
                         f"push refused: deleting {remote_ref} would drop a checkpoint whose "
@@ -182,6 +185,8 @@ def hook_mode_refusals(
                 [local_sha],
                 [],
                 None if remote_sha == ZERO_SHA else remote_sha,
+                True,
+                remote_ref,
             )
         )
     return refusals
@@ -235,17 +240,20 @@ def main(argv: list[str] | None = None, stdin_lines: list[str] | None = None) ->
         except Refusal as refusal:
             print(str(refusal), file=sys.stderr)
             return 1
-        shas = shas_from_hook_stdin(records)
-        deletions = deletions_from_hook_stdin(records)
-        if not shas:
-            # A deletion-only push still passes the main rule.
-            refusals = check(args.store, [], deletions, None)
-            if refusals:
-                for refusal in refusals:
-                    print(refusal, file=sys.stderr)
-                return 1
-            print("nothing to check: every ref in this push is a deletion")
-            return 0
+        # The same per-ref reading the hook uses, because a record's fourth field
+        # is the destination's own SHA: dropping it would approve an advancing ref
+        # with no checkpoint check at all.
+        refusals = hook_mode_refusals(args, records)
+        if refusals:
+            for refusal in refusals:
+                print(refusal, file=sys.stderr)
+            print(
+                "\nthe push is refused. record the verdicts for the exact commit, then push again.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"{len(records)} ref(s) checked: verdicts, main deletion and the checkpoint")
+        return 0
 
     # A prior SHA typed into this CLI is not evidence from git, so this path may
     # read an observation but never create one.

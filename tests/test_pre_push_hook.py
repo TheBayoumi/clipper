@@ -114,7 +114,7 @@ def test_a_workflow_only_main_push_passes_the_real_base(tmp_path):
     _clear(store, head)
     from scripts.post_push_check import confirmation
 
-    confirmation(store, base, base)
+    confirmation(store, base, base, ref="refs/heads/main")
     import time
 
     time.sleep(0.01)
@@ -154,7 +154,7 @@ def test_a_main_push_carrying_another_path_is_not_path_checked(tmp_path):
     head = _commit(repo, "code")
     store = tmp_path / "verdicts.json"
     _clear(store, head)
-    confirmation(store, base, base)
+    confirmation(store, base, base, ref="refs/heads/main")
     time.sleep(0.01)
     _clear(store, base, phase="post_push")
     result = _hook(repo, f"refs/heads/main {head} refs/heads/main {base}\n", store)
@@ -234,7 +234,7 @@ def test_the_hook_refuses_a_checkpoint_cleared_only_before_observation(tmp_path)
 
     # Now the checkpoint is observed on the remote, and both reviewers record
     # again after that moment.
-    confirmation(store, base, base)
+    confirmation(store, base, base, ref="refs/heads/main")
     time.sleep(0.01)
     for reviewer in ("chatgpt_web", "open_code_review"):
         record(store, base, reviewer, "CLEAR", "recorded after the push", phase="post_push")

@@ -45,10 +45,25 @@ def test_hook_checks_the_pushed_sha_not_head(tmp_path, head_and_parent, capsys):
 
 
 def test_a_deletion_only_push_is_allowed(tmp_path, capsys):
+    """A deletion puts no unreviewed code anywhere - but it may not drop an
+    uncleared checkpoint, which is what B02 closed. So the tip it removes is
+    cleared here first."""
+    import time
+
+    from scripts.post_push_check import confirmation
+
+    tip = "c" * 40
     store = tmp_path / "verdicts.json"
-    code = main(["--store", str(store)], stdin_lines=[f"(delete) {ZERO} refs/heads/gone abc123"])
+    _clear(store, tip)
+    confirmation(store, tip, tip, ref="refs/heads/old")
+    time.sleep(0.01)
+    _clear(store, tip, phase="post_push")
+    code = main(
+        ["--store", str(store)],
+        stdin_lines=[f"(delete) {ZERO} refs/heads/old {tip}"],
+    )
     assert code == 0
-    assert "deletion" in capsys.readouterr().out
+    assert "ref(s) checked" in capsys.readouterr().out
 
 
 def test_each_unreviewed_commit_in_a_multi_ref_push_is_refused(tmp_path, head_and_parent, capsys):
@@ -138,21 +153,29 @@ def test_the_gate_no_longer_reads_a_freeze(tmp_path, capsys):
     scripts/review_freeze.py keeps its own refusal (tests/test_review_freeze.py);
     nothing in the push path calls it.
     """
+    import time
+
+    from scripts.post_push_check import confirmation
     from scripts.review_freeze import open_freeze
 
+    tip = "c" * 40
     store = tmp_path / "verdicts.json"
     freeze = tmp_path / "freeze.json"
+    _clear(store, tip)
+    confirmation(store, tip, tip, ref="refs/heads/old")
+    time.sleep(0.01)
+    _clear(store, tip, phase="post_push")
     open_freeze(freeze, "open-code-review reading the whole branch", "review/unified-tts-cleanup")
     code = main(
         ["--store", str(store)],
-        stdin_lines=[f"(delete) {ZERO} refs/heads/old abc123"],
+        stdin_lines=[f"(delete) {ZERO} refs/heads/old {tip}"],
     )
     assert code == 0
     capsys.readouterr()
     with pytest.raises(SystemExit):
         main(
             ["--store", str(store), "--freeze", str(freeze)],
-            stdin_lines=[f"(delete) {ZERO} refs/heads/old abc123"],
+            stdin_lines=[f"(delete) {ZERO} refs/heads/old {tip}"],
         )
 
 
@@ -223,3 +246,21 @@ def test_a_standalone_prior_sha_cannot_manufacture_an_observation(
     assert "not been seen landing" in capsys.readouterr().err
     data = json.loads(store.read_text())
     assert parent not in data.get("push_confirmations", {})
+
+
+def test_the_stdin_path_keeps_each_records_remote_sha(tmp_path, head_and_parent, capsys):
+    """[14], 15 December 2026: a record's fourth field is the destination's SHA.
+
+    Without --hook-mode the stdin path used to drop it, so an advancing ref was
+    approved on its pre-push verdicts even though the tip it replaces had never
+    cleared its post-push review.
+    """
+    head, parent = head_and_parent
+    store = tmp_path / "verdicts.json"
+    _clear(store, head)
+    code = main(
+        ["--store", str(store)],
+        stdin_lines=[f"refs/heads/main {head} refs/heads/main {parent}"],
+    )
+    assert code == 1
+    assert "checkpoint" in capsys.readouterr().err
