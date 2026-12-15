@@ -34,6 +34,9 @@ def _brief(profile: str | None = None):
         "timeout_seconds": 900,
         "resource_approval": "EXPLICIT_PRIVATE_CPU_PHASE",
         "accelerator": "none",
+        # FP-40: a live phase needs the merchant zero-overage record as well as
+        # the owner's resource approval.
+        "merchant_zero_overage": True,
     }
     packet = phase.pack(
         {

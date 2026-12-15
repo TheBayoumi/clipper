@@ -496,3 +496,30 @@ def test_crash_at_each_start_boundary_fails_closed_keeps_volume_and_blocks_retry
         ctx["cleanup"].assert_called_once()
     with pytest.raises(FileExistsError):
         _start(tmp_path, ctx)
+
+
+def test_a_detached_start_without_the_zero_overage_record_creates_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FP-40 and FP-41: no approval means no Volume, no upload and no spawn."""
+    ctx = _setup(tmp_path, monkeypatch)
+    ctx["manifest"]["merchant_zero_overage"] = False
+    ctx["identity"] = content_fingerprint(ctx["manifest"])
+    identify = Mock(side_effect=AssertionError("provider opened before qualification"))
+    monkeypatch.setattr(private_modal, "identify", identify)
+
+    with pytest.raises(private_phase.PrivatePhaseError, match="zero-overage"):
+        _start(tmp_path, ctx)
+    identify.assert_not_called()
+    assert ctx["factory_calls"] == []
+
+
+def test_a_detached_start_with_the_record_proceeds_to_create_the_volume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _setup(tmp_path, monkeypatch)
+    assert ctx["manifest"]["merchant_zero_overage"] is True
+
+    result = _start(tmp_path, ctx)
+    assert result["status"] == "DETACHED_RUNNING"
+    assert ctx["factory_calls"]

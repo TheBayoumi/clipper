@@ -676,9 +676,7 @@ def launch(
     require(identity == approved_manifest_sha256, "reviewed manifest digest mismatch")
     require(type(execute) is bool, "explicit execution boolean required")
     if execute:
-        raise private_phase.PrivatePhaseError(
-            "live phase blocked pending merchant zero-overage and owner resource approval"
-        )
+        private_phase.require_live_qualification(run)
     return {"status": "PREFLIGHT_ONLY", "manifest_sha256": identity}
 
 

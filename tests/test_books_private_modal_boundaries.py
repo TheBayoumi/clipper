@@ -117,6 +117,8 @@ def test_private_cli_only_preflights_and_never_opens_provider(
     tmp_path, monkeypatch, capsys, execute
 ):
     manifest, packet = _brief()
+    # FP-40: live execution is blocked without the merchant zero-overage record.
+    manifest["merchant_zero_overage"] = False
     manifest_path = tmp_path / "manifest.json"
     manifest_path.write_text(json.dumps(manifest))
     packet_path = tmp_path / "packet.bin"

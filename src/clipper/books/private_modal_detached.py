@@ -70,6 +70,9 @@ def start(
     require(type(execute) is bool, "explicit execution boolean required")
     if not execute:
         return {"status": "PREFLIGHT_ONLY", "manifest_sha256": identity}
+    # FP-40 and FP-41: the same qualification the public launch path demands,
+    # checked before any Volume is created or any private input is uploaded.
+    private_phase.require_live_qualification(run)
     private_modal.verify_checkout(checkout, run["commit"])
     require(private_modal.private_directory(journal_root), "existing private journal root required")
     journal = private_modal.Journal(journal_root, run)

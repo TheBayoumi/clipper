@@ -188,6 +188,8 @@ def test_public_execute_blocked_before_authentication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manifest, packet = _brief()
+    # FP-40: without the merchant zero-overage record, live execution is blocked.
+    manifest["merchant_zero_overage"] = False
     forbidden = Mock(side_effect=AssertionError("no authentication or dispatch"))
     monkeypatch.setattr(private_modal, "identify", forbidden)
     monkeypatch.setattr(private_modal, "_dispatch_qualified", forbidden)

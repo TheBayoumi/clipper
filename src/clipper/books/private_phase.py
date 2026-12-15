@@ -143,6 +143,26 @@ RESOURCE_APPROVALS = (
 )
 
 
+ZERO_OVERAGE_FIELD = "merchant_zero_overage"
+
+
+def require_live_qualification(manifest: dict[str, Any]) -> None:
+    """A live phase needs the owner's resource approval and zero-overage terms (FP-40).
+
+    Both the public launch path and the detached path pass through here, so a
+    detached start cannot reach Modal with less qualification than the public
+    one, and neither can create a Volume or upload private inputs first.
+    """
+    require(
+        (manifest.get("accelerator"), manifest.get("resource_approval")) in RESOURCE_APPROVALS,
+        "manifest resource approval",
+    )
+    require(
+        manifest.get(ZERO_OVERAGE_FIELD) is True,
+        "live phase blocked pending merchant zero-overage and owner resource approval",
+    )
+
+
 def validate_manifest(raw: object) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise PrivatePhaseError("manifest object required")
@@ -165,9 +185,13 @@ def validate_manifest(raw: object) -> dict[str, Any]:
             "timeout_seconds",
             "resource_approval",
             "accelerator",
+            ZERO_OVERAGE_FIELD,
         },
         "manifest fields",
     )
+    # FP-40: the zero-overage record is part of the manifest contract and must
+    # be an explicit boolean, never inferred from its absence.
+    require(type(raw[ZERO_OVERAGE_FIELD]) is bool, "manifest zero-overage record")
     require(raw["schema"] == MANIFEST_SCHEMA and raw["workspace"] == WORKSPACE, "manifest scope")
     require(
         isinstance(raw["commit"], str) and HEX40.fullmatch(raw["commit"]) is not None,
