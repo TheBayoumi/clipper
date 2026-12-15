@@ -205,3 +205,11 @@ repository can refuse the push itself, because the push gate was scrapped on
 Dec 12 and nothing has replaced it. So this push is authorised by the owner and
 by the Stage 6 verdict, not by an in-repo gate, and CI's result is the check that
 follows it.
+
+Push attempt, same day: `git push origin HEAD:review/unified-tts-cleanup` from this
+environment failed with `fatal: could not read Username for 'https://github.com':
+No such device or address`. There is no credential helper configured, `gh auth
+status` reports no logged-in host, and no token is present in the environment.
+Read access works because the repository is public; write access does not exist
+here. No token was sought and no permission was widened. Remote tip after the
+attempt: unchanged at `11a58cbf8f743dece7f65906900997e046f20121`.
