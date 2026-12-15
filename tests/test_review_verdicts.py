@@ -25,6 +25,7 @@ from scripts.review_verdicts import (
     latest,
     load,
     locked,
+    main,
     migrate,
     record,
     record_range,
@@ -1019,10 +1020,11 @@ def test_the_reported_range_is_the_persisted_range(tmp_path):
         [*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
     ).stdout.strip()
     store = tmp_path / "v.json"
-    shown: list[list[str]] = []
+    shown: list[tuple[str, ...]] = []
 
-    def report(commits: list[str]) -> None:
+    def report(commits: tuple[str, ...]) -> None:
         assert not store.exists(), "the range was reported after the store changed"
+        assert isinstance(commits, tuple), "the reporter could alter the set being persisted"
         shown.append(commits)
 
     recorded = record_range(
@@ -1035,7 +1037,7 @@ def test_the_reported_range_is_the_persisted_range(tmp_path):
         repo=str(repo),
         report=report,
     )
-    assert shown == [[tip, middle]]
+    assert shown == [(tip, middle)]
     assert recorded == [tip, middle]
     assert sorted(load(store)["verdicts"]) == sorted(recorded)
 
@@ -1110,3 +1112,73 @@ def test_the_required_reviewer_alone_clears_the_post_push_checkpoint(tmp_path):
     store = tmp_path / "v.json"
     record(store, SHA, "chatgpt_web", "CLEAR", source="review thread", phase="post_push")
     require_clear_after(store, SHA, "post_push", _stamp(-60))
+
+
+def test_the_report_is_written_and_flushed_before_the_store_changes(tmp_path):
+    """A buffered report would reach the operator after the record it precedes."""
+
+    class Recorder:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        def write(self, text: str) -> int:
+            self.calls.append(("write", text))
+            return len(text)
+
+        def flush(self) -> None:
+            self.calls.append(("flush", ""))
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = ["git", "-C", str(repo)]
+    subprocess.run([*git, "init", "-q", "-b", "main"], check=True, capture_output=True)
+    subprocess.run([*git, "config", "user.email", "t@example.invalid"], check=True)
+    subprocess.run([*git, "config", "user.name", "t"], check=True)
+    (repo / "a").write_text("a\n")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "one"], check=True, capture_output=True)
+    base = subprocess.run(
+        [*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    (repo / "a").write_text("b\n")
+    subprocess.run([*git, "commit", "-qam", "two"], check=True, capture_output=True)
+    tip = subprocess.run(
+        [*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    store = tmp_path / "v.json"
+    recorder = Recorder()
+    real_stdout = sys.stdout
+    sys.stdout = recorder  # type: ignore[assignment]
+    try:
+        code = main(
+            [
+                "--store",
+                str(store),
+                "record-range",
+                "--base",
+                base,
+                "--tip",
+                tip,
+                "--reviewer",
+                sorted(REVIEWERS)[0],
+                "--verdict",
+                "CLEAR",
+                "--source",
+                "range read",
+                "--repo",
+                str(repo),
+            ]
+        )
+    finally:
+        sys.stdout = real_stdout
+    assert code == 0
+    written = "".join(text for kind, text in recorder.calls if kind == "write")
+    assert tip in written
+    flushes = [i for i, (kind, _) in enumerate(recorder.calls) if kind == "flush"]
+    assert flushes, "the report was never flushed"
+    recorded_at = next(
+        i for i, (kind, text) in enumerate(recorder.calls) if kind == "write" and "recorded" in text
+    )
+    assert flushes[0] < recorded_at, "the report was flushed after the record was printed"
+    assert f"  {tip}" in written[: written.index("recorded")]

@@ -985,7 +985,7 @@ def record_range(
     effort: str | None = None,
     phase: str = "pre_push",
     repo: str | None = None,
-    report: Callable[[list[str]], None] | None = None,
+    report: Callable[[tuple[str, ...]], None] | None = None,
 ) -> list[str]:
     """Record one verdict per commit in the range, in one transaction.
 
@@ -1007,7 +1007,9 @@ def record_range(
     if report is not None:
         # Before the store changes, not after: the set a reviewer is asked to
         # approve is shown first, and the rows written below are those same commits.
-        report(commits)
+        # It is handed over as a tuple so the reporter cannot alter the set the
+        # transaction is about to persist.
+        report(tuple(commits))
     stamp = _now()
     with transaction(store) as data:
         for sha in commits:
@@ -1025,6 +1027,21 @@ def record_range(
             entry = data["verdicts"].setdefault(sha, {"sha": sha, "verdicts": {}})
             entry["verdicts"].setdefault(reviewer, []).append(row)
     return commits
+
+
+def _print_range(base: str, tip: str) -> Callable[[tuple[str, ...]], None]:
+    """The reporter the command uses: written and flushed before the store changes.
+
+    Flushed explicitly because a buffered report would reach the operator after the
+    record it is supposed to precede.
+    """
+
+    def report(commits: tuple[str, ...]) -> None:
+        print(f"{base}..{tip} resolves to {len(commits)} commit(s):", flush=True)
+        for sha in commits:
+            print(f"  {sha}", flush=True)
+
+    return report
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1085,10 +1102,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.effort,
                 args.phase,
                 args.repo,
-                report=lambda commits: (
-                    print(f"{args.base}..{args.tip} resolves to {len(commits)} commit(s):"),
-                    [print(f"  {sha}") for sha in commits],
-                ),
+                report=_print_range(args.base, args.tip),
             )
             print(f"recorded {args.reviewer}={args.verdict} for exactly that set")
             return 0
