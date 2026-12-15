@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import re
 import subprocess
 import sys
@@ -38,13 +37,12 @@ from urllib.parse import urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.review_verdicts import (
-    REQUIRED_REVIEWERS,
     STORE_DEFAULT,
     ZERO_SHA,
     Refusal,
     close_freeze,
+    decode_store,
     freeze_status,
-    latest,
     load,
     observe_generation,
     open_freeze,
@@ -474,33 +472,38 @@ STORE_ONLY_PATH = str(STORE_DEFAULT)
 
 
 def _store_clears_parent(sha: str, store_path: str, parent: str, repo: str | None) -> bool:
-    """Whether the store this commit writes carries a CLEAR for its parent."""
-    result = _git(repo, "show", f"{sha}:{store_path}")
-    if result.returncode != 0:
+    """Whether the store this commit writes carries a CLEAR for its parent.
+
+    The committed store is decoded by the same function the working-tree store is
+    decoded by, and the parent's clearance is established by the same function the
+    push gate uses, so a committed store cannot carry something the gate would refuse
+    in the working tree.
+    """
+    entry = _git(repo, "ls-tree", sha, "--", store_path)
+    if entry.returncode != 0:
         raise Refusal(
             "push refused: a commit that changes only the verdict store must carry one, "
             f"and {sha} does not",
             sha=sha,
         )
-    try:
-        data = json.loads(result.stdout)
-    except ValueError:
+    fields = entry.stdout.split()
+    if len(fields) < 3 or fields[0] != "100644" or fields[1] != "blob":
+        # A symbolic link is a blob too, and its contents can be anything at all.
         raise Refusal(
-            "push refused: the verdict store a store-only commit carries is not readable",
-            sha=sha,
-        ) from None
-    if not isinstance(data, dict):
-        raise Refusal(
-            "push refused: the verdict store a store-only commit carries is not a store",
+            "push refused: the verdict store a store-only commit carries is not a regular file",
             sha=sha,
         )
-    entry = (data.get("verdicts") or {}).get(parent) or {}
-    rows_for = entry.get("verdicts") or {}
-    for reviewer in REQUIRED_REVIEWERS:
-        rows = [row for row in (rows_for.get(reviewer) or []) if row.get("phase") == "pre_push"]
-        newest = latest(rows, where=f"{sha}:{store_path} {parent}/{reviewer}")
-        if newest is None or newest["verdict"] != "CLEAR":
-            return False
+    result = _git(repo, "show", f"{sha}:{store_path}")
+    if result.returncode != 0:
+        raise Refusal(
+            "push refused: the verdict store a store-only commit carries cannot be read",
+            sha=sha,
+        )
+    data = decode_store(result.stdout, Path(store_path))
+    try:
+        require_clear_in(data, [parent])
+    except Refusal:
+        return False
     return True
 
 

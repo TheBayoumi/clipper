@@ -911,3 +911,60 @@ def test_a_store_commit_whose_store_does_not_clear_its_parent_is_refused(tmp_pat
     result = _hook(repo, f"HEAD {store_commit} {BRANCH} {base}\n", store)
     assert result.returncode == 1
     assert "carries no CLEAR for" in result.stderr
+
+
+def _working_store(tmp_path: Path, base: str, identity: str) -> Path:
+    """A valid store for the hook to read, so P2 is satisfied and P1 is the question."""
+    working = tmp_path / "v.json"
+    _cleared_checkpoint(working, base, identity, BRANCH)
+    return working
+
+
+def _store_text(tmp_path: Path, base: str) -> str:
+    scratch = tmp_path / "scratch-store.json"
+    record(scratch, base, "chatgpt_web", "CLEAR", source="test")
+    return scratch.read_text()
+
+
+def test_a_committed_store_with_a_duplicate_key_does_not_qualify(tmp_path):
+    """The committed blob is decoded by the same reader the working tree is."""
+    repo, base, store, identity = _store_repo(tmp_path)
+    working = _working_store(tmp_path, base, identity)
+    text = _store_text(tmp_path, base)
+    needle = '"chatgpt_web": ['
+    at = text.index(needle)
+    text = text[:at] + '"chatgpt_web": [],\n        ' + text[at:]
+    store.write_text(text)
+    (store.parent / (store.name + ".lock")).unlink(missing_ok=True)
+    store_commit = _commit(repo, "record a verdict with a duplicate key")
+
+    result = _hook(repo, f"HEAD {store_commit} {BRANCH} {base}\n", working)
+    assert result.returncode == 1
+    assert "repeats a key" in result.stderr
+
+
+def test_a_committed_store_whose_entry_disagrees_with_its_key_does_not_qualify(tmp_path):
+    repo, base, store, identity = _store_repo(tmp_path)
+    working = _working_store(tmp_path, base, identity)
+    text = _store_text(tmp_path, base).replace(f'"sha": "{base}"', f'"sha": "{"c" * 40}"', 1)
+    store.write_text(text)
+    (store.parent / (store.name + ".lock")).unlink(missing_ok=True)
+    store_commit = _commit(repo, "record a verdict under the wrong key")
+
+    result = _hook(repo, f"HEAD {store_commit} {BRANCH} {base}\n", working)
+    assert result.returncode == 1
+
+
+def test_a_committed_store_that_is_a_symlink_does_not_qualify(tmp_path):
+    """A symbolic link is a blob too, so its contents are not a verdict store."""
+    repo, base, store, identity = _store_repo(tmp_path)
+    working = _working_store(tmp_path, base, identity)
+    target = tmp_path / "elsewhere.json"
+    target.write_text(_store_text(tmp_path, base))
+    store.unlink(missing_ok=True)
+    store.symlink_to(target)
+    store_commit = _commit(repo, "record a verdict through a link")
+
+    result = _hook(repo, f"HEAD {store_commit} {BRANCH} {base}\n", working)
+    assert result.returncode == 1
+    assert "not a regular file" in result.stderr

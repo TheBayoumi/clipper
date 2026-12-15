@@ -337,6 +337,16 @@ def load(store: Path) -> dict[str, Any]:
         raw = store.read_text()
     except (OSError, UnicodeDecodeError) as exc:
         raise Refusal("cannot read the store", store=store, error=exc) from exc
+    return decode_store(raw, store)
+
+
+def decode_store(raw: str, store: Path) -> dict[str, Any]:
+    """One decoder for every store the gate reads, from a file or from a commit.
+
+    The working tree and a committed blob hold the same document, so they get the same
+    duplicate-key, schema and structure checks. A second, looser reader is how a
+    committed store could carry something the working-tree reader refuses.
+    """
     try:
         data = json.loads(raw, object_pairs_hook=_no_duplicate_keys)
     except json.JSONDecodeError as exc:
