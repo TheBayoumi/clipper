@@ -822,3 +822,28 @@ def test_a_promisor_setting_that_is_off_does_not_block_a_push(tmp_path):
     _git(repo, "config", "remote.origin.promisor", "true")
     with pytest.raises(Refusal, match="promisor remote"):
         prove_ancestry(str(repo))
+
+
+def test_a_bare_promisor_key_is_an_enabled_promisor(tmp_path):
+    """git reads a valueless `promisor` as true, and --get-regexp prints no value for it."""
+    from scripts.push_gate import prove_ancestry
+
+    repo, _ = _repo(tmp_path)
+    with open(repo / ".git" / "config", "a") as handle:
+        handle.write('[remote "origin"]\n\tpromisor\n\turl = /nowhere.git\n')
+    with pytest.raises(Refusal, match="promisor remote"):
+        prove_ancestry(str(repo))
+
+
+def test_a_pathless_url_keeps_its_query_case():
+    """The authority ends at the first /, ? or #, so a query is never part of the host."""
+    upper = destination_identifier("https://host?repo=A")
+    lower = destination_identifier("https://host?repo=a")
+    assert upper != lower
+
+
+def test_an_ipv6_zone_identifier_keeps_its_case():
+    """Interface names are case-sensitive, so the zone is not lowercased with the address."""
+    upper = destination_identifier("ssh://[fe80::1%LAN]/repo")
+    lower = destination_identifier("ssh://[fe80::1%lan]/repo")
+    assert upper != lower

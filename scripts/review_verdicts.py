@@ -49,13 +49,16 @@ from scripts.store_schema import (
     SchemaRefusal,
     boolean,
     choice,
+    fingerprint,
     literal,
     mapping,
     nullable,
     obj,
+    ref,
     seq,
     text,
     timestamp,
+    valid_ref,
     whole,
 )
 from scripts.store_schema import check as schema_check
@@ -69,6 +72,9 @@ STORE_DEFAULT = Path("docs/review-verdicts.json")
 LOCK_SUFFIX = ".lock"
 
 SCHEMA = 2
+# The one metadata key the pre-generation loader wrote into the store. A migration
+# drops it and nothing else it does not recognise.
+LEGACY_METADATA_KEY = "push_confirmations"
 
 # Two, hardcoded at his instruction - "update the hardcoded rule for 2 reviewer
 # instead of 3, and no exceptions", phonemsg-01M9W3ZMZ8S6HMNSR4EM6XJZZW.
@@ -121,7 +127,7 @@ ENTRY_SPEC = obj(
 GENERATION_SPEC = obj(
     {
         "destination": text(SHA256_RE),
-        "ref": text(re.compile(r"refs/[^\s]+")),
+        "ref": ref(),
         "ordinal": whole(1),
         "tip": nullable(text(SHA_RE)),
         "observed_at": timestamp(),
@@ -173,9 +179,9 @@ def instant(value: object, *, where: str) -> datetime:
     try:
         parsed = datetime.fromisoformat(value)
     except ValueError as exc:
-        raise Refusal(f"{where}: {value!r} is not an ISO 8601 timestamp") from exc
+        raise Refusal(f"{where}: {fingerprint(value)} is not an ISO 8601 timestamp") from exc
     if parsed.tzinfo is None:
-        raise Refusal(f"{where}: {value!r} carries no UTC offset")
+        raise Refusal(f"{where}: {fingerprint(value)} carries no UTC offset")
     return parsed
 
 
@@ -203,13 +209,15 @@ def locked(store: Path) -> Iterator[None]:
     store.parent.mkdir(parents=True, exist_ok=True)
     lock_path = store.with_name(store.name + LOCK_SUFFIX)
     with open(lock_path, "a+") as handle:
-        deadline = datetime.now(UTC).timestamp() + LOCK_TIMEOUT_SECONDS
+        # A wall clock that jumps can stretch or shorten the wait; the lock is about
+        # elapsed time, so it is measured with the monotonic clock.
+        deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
         while True:
             try:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                if datetime.now(UTC).timestamp() >= deadline:
+                if time.monotonic() >= deadline:
                     raise Refusal(
                         f"{lock_path} is held by another writer and did not free within "
                         f"{LOCK_TIMEOUT_SECONDS:.0f}s; refusing rather than proceeding "
@@ -252,7 +260,7 @@ def transaction(store: Path) -> Iterator[dict[str, Any]]:
 def validate(store: Path, data: dict[str, Any]) -> None:
     """The complete schema check, for a store that is about to be written."""
     if data.get("schema") != SCHEMA:
-        raise Refusal(f"{store}: refusing to write schema {data.get('schema')!r}")
+        raise Refusal(f"{store}: refusing to write schema {fingerprint(data.get('schema'))}")
     _schema(store, data, STORE_SPEC, "store")
     verdicts = data.get("verdicts")
     if not isinstance(verdicts, dict):
@@ -299,7 +307,7 @@ def load(store: Path) -> dict[str, Any]:
     schema = data.get("schema")
     if schema != SCHEMA:
         raise Refusal(
-            f"{store} has schema {schema!r}; this gate reads schema {SCHEMA}. "
+            f"{store} has schema {fingerprint(schema)}; this gate reads schema {SCHEMA}. "
             "Run the migration; the gate does not migrate on its own"
         )
     # The root is checked like any other section: a store with `freze` for `freeze`
@@ -367,9 +375,11 @@ def _validate_observations(store: Path, observations: object) -> None:
             f"{store}: {pair[1]} has generations but none is current, so what the destination "
             "holds is unknown"
         )
-    for (destination, ref), ordinal in current.items():
+    for (destination, ref_name), ordinal in current.items():
         newest = max(
-            g["ordinal"] for g in generations if g["destination"] == destination and g["ref"] == ref
+            g["ordinal"]
+            for g in generations
+            if g["destination"] == destination and g["ref"] == ref_name
         )
         if ordinal != newest:
             raise Refusal(
@@ -383,8 +393,10 @@ def _validate_freeze(store: Path, freeze: object) -> None:
     if freeze is None:
         return
     scope = freeze["scope"]
-    if scope != "*" and not scope.startswith("refs/"):
-        raise Refusal(f"{store}: freeze scope {scope!r} is neither * nor a full ref")
+    if scope != "*" and not valid_ref(scope):
+        raise Refusal(
+            f"{store}: freeze scope {fingerprint(scope)} is neither * nor a ref git accepts"
+        )
     if freeze["state"] == "open":
         if "reason" not in freeze or "opened_at" not in freeze:
             raise Refusal(f"{store}: an open freeze has no reason or no opening instant")
@@ -595,13 +607,13 @@ def record(
         raise Refusal(f"{sha!r} is not a full 40-character commit SHA")
     if reviewer not in REVIEWERS:
         raise Refusal(
-            f"{reviewer!r} is not one of the required reviewers: "
+            f"{fingerprint(reviewer)} is not one of the required reviewers: "
             + ", ".join(f"{k} ({v})" for k, v in REVIEWERS.items())
         )
     if verdict not in VERDICTS:
-        raise Refusal(f"verdict {verdict!r} is not one of {', '.join(VERDICTS)}")
+        raise Refusal(f"verdict {fingerprint(verdict)} is not one of {', '.join(VERDICTS)}")
     if phase not in PHASES:
-        raise Refusal(f"phase {phase!r} is not one of {', '.join(PHASES)}")
+        raise Refusal(f"phase {fingerprint(phase)} is not one of {', '.join(PHASES)}")
     if not source.strip():
         raise Refusal("a verdict needs a source: the thread, run or review it came from")
     row: dict[str, Any] = {
@@ -732,21 +744,22 @@ def require_not_frozen(data: dict[str, Any], ref: str) -> None:
     if scope not in ("*", ref):
         return
     raise Refusal(
-        f"push refused: {scope} is frozen since {freeze.get('opened_at')} for an overall "
-        f"review - {freeze.get('reason')}. close the freeze when that review finishes."
+        f"push refused: {fingerprint(scope)} is frozen since {freeze.get('opened_at')} for "
+        f"an overall review - {freeze.get('reason')}. close the freeze when that review "
+        "finishes."
     )
 
 
 def open_freeze(store: Path, reason: str, scope: str) -> dict[str, Any]:
     if not reason.strip():
         raise Refusal("a freeze needs a reason: what overall review is reading the branch")
-    if scope != "*" and not scope.startswith("refs/"):
-        raise Refusal(f"freeze scope {scope!r} is neither * nor a full ref")
+    if scope != "*" and not valid_ref(scope):
+        raise Refusal(f"freeze scope {fingerprint(scope)} is neither * nor a full ref")
     with transaction(store) as data:
         existing = freeze_status(data)
         if existing is not None:
             raise Refusal(
-                f"a freeze is already open on {existing['scope']} since "
+                f"a freeze is already open on {fingerprint(existing['scope'])} since "
                 f"{existing.get('opened_at')} - {existing.get('reason')}. close it first."
             )
         freeze = {
@@ -808,16 +821,25 @@ def _migrate_locked(store: Path) -> dict[str, int]:
         return {"commits_kept": len(raw.get("verdicts", {})), "entries_dropped": 0}
     if "schema" in raw:
         raise Refusal(
-            f"{store} has schema {raw.get('schema')!r}, which this migration does not know; "
-            "refusing rather than guessing at its shape"
+            f"{store} has schema {fingerprint(raw.get('schema'))}, which this migration "
+            "does not know; refusing rather than guessing at its shape"
         )
     dropped = 0
     verdicts: dict[str, Any] = {}
     for sha, entry in raw.items():
-        if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
-            # Not a commit entry: the old observations, or anything else. Dropped.
+        if sha == LEGACY_METADATA_KEY:
+            # The one key the old loader wrote for itself. Dropping it loses nothing.
             dropped += 1
             continue
+        if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
+            # Anything else that is not a commit entry is either history this
+            # migration does not understand or a key it cannot name safely. Refuse
+            # rather than discard: a migration that drops what it does not recognise
+            # can empty a store and report success.
+            raise Refusal(
+                f"{store} carries an entry this migration does not recognise "
+                f"({fingerprint(sha)}); refusing rather than discarding it"
+            )
         verdicts[sha] = entry
     migrated = {"schema": SCHEMA, "verdicts": verdicts, "observations": {"generations": []}}
     _validate_verdicts(store, migrated["verdicts"])
@@ -874,11 +896,11 @@ def record_range(
     if not commits:
         raise Refusal(f"{base}..{tip} introduces no commit")
     if reviewer not in REVIEWERS:
-        raise Refusal(f"{reviewer!r} is not one of the required reviewers")
+        raise Refusal(f"{fingerprint(reviewer)} is not one of the required reviewers")
     if verdict not in VERDICTS:
-        raise Refusal(f"verdict {verdict!r} is not one of {', '.join(VERDICTS)}")
+        raise Refusal(f"verdict {fingerprint(verdict)} is not one of {', '.join(VERDICTS)}")
     if phase not in PHASES:
-        raise Refusal(f"phase {phase!r} is not one of {', '.join(PHASES)}")
+        raise Refusal(f"phase {fingerprint(phase)} is not one of {', '.join(PHASES)}")
     if not source.strip():
         raise Refusal("a verdict needs a source: the thread, run or review it came from")
     stamp = _now()

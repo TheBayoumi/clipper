@@ -103,7 +103,8 @@ def parse_records(text: str) -> list[Record]:
         for label, sha in (("local", local_sha), ("remote", remote_sha)):
             if sha != ZERO_SHA and not SHA_RE.fullmatch(sha):
                 raise Refusal(
-                    f"pre-push record has a {label} sha that is not 40 hex characters: {sha!r}"
+                    f"pre-push record has a {label} sha that is not 40 hex characters: "
+                    f"{_digest(sha)}"
                 )
         deletion_marker = local_ref == "(delete)"
         if deletion_marker and local_sha != ZERO_SHA:
@@ -177,7 +178,9 @@ def _canonical_url(spec: str, repo: str | None) -> str:
     except ValueError:
         raise Refusal(DESTINATION_UNREADABLE) from None
     scheme, _, rest = spec.partition("://")
-    authority, sep, path = rest.partition("/")
+    ends = [at for at in (rest.find("/"), rest.find("?"), rest.find("#")) if at >= 0]
+    end = min(ends) if ends else len(rest)
+    authority, suffix = rest[:end], rest[end:]
     userinfo, _, hostport = authority.rpartition("@")
     if hostport.startswith("["):
         # A bracketed IPv6 literal carries colons of its own; split at the bracket.
@@ -190,13 +193,19 @@ def _canonical_url(spec: str, repo: str | None) -> str:
         # A URL with no host is malformed unless it is the local transport, where
         # `file:///path` is the whole of it.
         raise Refusal(DESTINATION_UNREADABLE)
-    netloc = (userinfo + "@" if userinfo else "") + host.lower()
+    if host.startswith("[") and "%" in host:
+        # A zone identifier names an interface and is case-sensitive; lowercasing it
+        # would let two machines' link-local addresses share one identity.
+        address, _, zone = host.partition("%")
+        host = address.lower() + "%" + zone
+    else:
+        host = host.lower()
+    netloc = (userinfo + "@" if userinfo else "") + host
     if port:
         netloc += ":" + port
     # The suffix after the authority is kept exactly as given, so an empty fragment
     # or an empty query still separates two destinations: git's file transport reads
     # `#` as part of the path, and `file:///srv/repo#` is not `file:///srv/repo`.
-    suffix = "/" + path if sep else ""
     return f"{scheme.lower()}://{netloc}{suffix}"
 
 
@@ -264,6 +273,11 @@ def _git(repo: str | None, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _digest(value: object) -> str:
+    """How a rejected value is named: a short digest, never its text."""
+    return "digest " + hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:12]
+
+
 def is_commit(sha: str, repo: str | None) -> bool:
     result = _git(repo, "cat-file", "-t", sha)
     return result.returncode == 0 and result.stdout.strip() == "commit"
@@ -299,12 +313,14 @@ def prove_ancestry(repo: str | None) -> None:
             ANCESTRY_UNPROVABLE.format(why="git would not report this repository's clone settings")
         )
     for line in promisor.stdout.splitlines():
-        key, _, value = line.partition(" ")
+        key, sep, value = line.partition(" ")
         setting = value.strip().lower()
         if key.lower().endswith(".promisor"):
-            # `remote.origin.promisor false` is a setting that is switched off; it
-            # does not make this a partial clone and must not block every push.
-            if setting in ("", "false", "no", "off", "0"):
+            # `remote.origin.promisor false` is a setting that is switched off and must
+            # not block every push. A bare `promisor` key is the opposite: git reads it
+            # as true, `--get-regexp` prints it with no value, and treating that empty
+            # value as "off" would let an enabled promisor remote through.
+            if sep and setting in ("false", "no", "off", "0"):
                 continue
         elif not setting:
             continue
@@ -621,13 +637,15 @@ def hook(store: Path, remote_label: str, destination: str, stdin_text: str) -> i
         return 1
     try:
         with transaction(store) as data:
-            # First, before anything that can refuse: what git reported.
-            observe_reported_tips(data, records, identity)
+            # The records are validated before anything is written, so a malformed
+            # ref can never be persisted as an observation; then what git reported is
+            # written, before ancestry or any decision can refuse.
             for record in records:
                 if _git(repo, "check-ref-format", record.remote_ref).returncode != 0:
                     raise Refusal(
                         f"malformed pre-push record: {record.remote_ref!r} is not a valid ref"
                     )
+            observe_reported_tips(data, records, identity)
             prove_ancestry(repo)
             refusals, checks = decide(data, records, identity, repo)
     except Refusal as refusal:

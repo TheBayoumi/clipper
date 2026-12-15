@@ -586,7 +586,7 @@ def test_an_observation_needs_a_full_ref(tmp_path):
         }
     ]
     _write(store, data)
-    with pytest.raises(Refusal, match="does not match"):
+    with pytest.raises(Refusal, match="is not a ref git accepts"):
         load(store)
 
 
@@ -602,3 +602,97 @@ def test_a_blank_freeze_reason_is_refused(tmp_path):
     _write(store, data)
     with pytest.raises(Refusal, match="blank reason"):
         load(store)
+
+
+def test_a_migration_refuses_an_entry_it_does_not_recognise(tmp_path):
+    """Dropping what it does not recognise can empty a store and report success."""
+    store = tmp_path / "v.json"
+    _write(store, {SHA: {"sha": SHA, "verdicts": {}}, "not-a-commit-key": {"x": 1}})
+    with pytest.raises(Refusal, match="does not recognise"):
+        migrate(store)
+
+
+def test_a_migration_still_drops_the_one_legacy_metadata_key(tmp_path):
+    store = tmp_path / "v.json"
+    _write(store, {SHA: {"sha": SHA, "verdicts": {}}, "push_confirmations": {"old": True}})
+    counts = migrate(store)
+    assert counts["entries_dropped"] == 1
+    assert SHA in load(store)["verdicts"]
+
+
+def test_an_invalid_ref_leaves_the_store_unchanged(tmp_path):
+    """F04: a malformed ref is refused before anything is observed."""
+    from scripts.review_verdicts import Refusal as _Refusal  # noqa: F401
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.invalid"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+    (repo / "scripts").symlink_to(Path(__file__).resolve().parents[1] / "scripts")
+    (repo / "tools").symlink_to(Path(__file__).resolve().parents[1] / "tools")
+    (repo / ".gitignore").write_text("scripts/\ntools/\n")
+    (repo / "README.md").write_text("one\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "one"], cwd=repo, check=True)
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    store = tmp_path / "v.json"
+    result = subprocess.run(
+        [
+            "bash",
+            str(Path(__file__).resolve().parents[1] / "tools" / "hooks" / "pre-push"),
+            "origin",
+            "https://example.invalid/r.git",
+        ],
+        cwd=repo,
+        input=f"HEAD {head} refs/heads/bad..ref {'0' * 40}\n",
+        capture_output=True,
+        text=True,
+        check=False,
+        env={
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "CLIPPER_PYTHON": sys.executable,
+            "CLIPPER_VERDICT_STORE": str(store),
+        },
+    )
+    assert result.returncode == 1
+    assert "not a valid ref" in result.stderr
+    assert not store.exists() or not load(store)["observations"]["generations"]
+
+
+def test_no_message_prints_a_value(tmp_path):
+    """One rule, checked structurally: a message carries a description and a digest."""
+    import ast
+
+    root = Path(__file__).resolve().parents[1]
+    # A commit sha and a ref that has already passed git's own format check are printed
+    # as themselves: one is fixed-width and the other is what git accepted. Everything
+    # that can hold arbitrary text is reported by digest only.
+    sensitive = {"value", "raw", "scope", "key", "verdict", "phase", "reviewer", "data"}
+    problems: list[str] = []
+    for name in ("review_verdicts.py", "store_schema.py", "push_gate.py"):
+        source = (root / "scripts" / name).read_text()
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Raise) or not isinstance(node.exc, ast.Call):
+                continue
+            for part in ast.walk(node.exc):
+                if not isinstance(part, ast.FormattedValue):
+                    continue
+                if part.conversion not in (-1, None) and any(
+                    isinstance(sub, ast.Name) and sub.id in sensitive
+                    for sub in ast.walk(part.value)
+                ):
+                    problems.append(f"{name}: conversion !{chr(part.conversion)} on a value")
+                segment = ast.get_source_segment(source, part) or ""
+                for word in sensitive:
+                    if word not in segment:
+                        continue
+                    # `spec[...]` is the schema's own declared value, not data that
+                    # arrived from anywhere.
+                    if "fingerprint(" in segment or "type(" in segment or "spec[" in segment:
+                        continue
+                    problems.append(f"{name}: prints {word} in a refusal: {segment[:60]}")
+    assert problems == [], problems

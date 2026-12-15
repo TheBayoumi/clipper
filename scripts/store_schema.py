@@ -43,6 +43,11 @@ def seq(item: Any):
     return {"kind": "list", "item": item}
 
 
+def ref():
+    """A full ref, judged by git itself rather than by a pattern that approximates it."""
+    return {"kind": "ref"}
+
+
 def text(pattern: re.Pattern[str] | None = None, *, nonblank: bool = False):
     return {"kind": "str", "pattern": pattern, "nonblank": nonblank}
 
@@ -82,9 +87,13 @@ def check(value: Any, spec: Any, where: str) -> None:
             return
         check(value, spec["spec"], where)
         return
+    if kind == "ref":
+        if not isinstance(value, str) or not valid_ref(value):
+            raise SchemaRefusal(f"{where}: {fingerprint(value)} is not a ref git accepts")
+        return
     if kind == "literal":
         if value != spec["value"]:
-            raise SchemaRefusal(f"{where}: expected {spec['value']!r}, found {_fingerprint(value)}")
+            raise SchemaRefusal(f"{where}: expected {spec['value']!r}, found {fingerprint(value)}")
         return
     if kind == "object":
         if not isinstance(value, dict):
@@ -95,7 +104,7 @@ def check(value: Any, spec: Any, where: str) -> None:
             # A key can be data rather than a name - a destination URL used as a map
             # key can carry a token - so the diagnostic carries its fingerprint and
             # never the key itself.
-            shown = ", ".join(_fingerprint(key) for key in unexpected)
+            shown = ", ".join(fingerprint(key) for key in unexpected)
             raise SchemaRefusal(f"{where}: carries {shown}, which this schema does not declare")
         missing = set(spec["required"]) - set(value)
         if missing:
@@ -109,7 +118,7 @@ def check(value: Any, spec: Any, where: str) -> None:
             raise SchemaRefusal(f"{where}: expected an object, found {type(value).__name__}")
         for key, item in value.items():
             check(key, spec["key"], f"{where} key")
-            check(item, spec["value"], f"{where}[key {_fingerprint(key)}]")
+            check(item, spec["value"], f"{where}[key {fingerprint(key)}]")
         return
     if kind == "list":
         if not isinstance(value, list):
@@ -124,18 +133,20 @@ def check(value: Any, spec: Any, where: str) -> None:
             raise SchemaRefusal(f"{where}: must not be blank")
         if spec["pattern"] is not None and not spec["pattern"].fullmatch(value):
             raise SchemaRefusal(
-                f"{where}: {_fingerprint(value)} does not match {spec['pattern'].pattern}"
+                f"{where}: {fingerprint(value)} does not match {spec['pattern'].pattern}"
             )
         return
     if kind == "choice":
         if value not in spec["values"]:
-            raise SchemaRefusal(f"{where}: {value!r} is not one of {', '.join(spec['values'])}")
+            raise SchemaRefusal(
+                f"{where}: {fingerprint(value)} is not one of {', '.join(spec['values'])}"
+            )
         return
     if kind == "int":
         if isinstance(value, bool) or not isinstance(value, int):
             raise SchemaRefusal(f"{where}: expected an integer, found {type(value).__name__}")
         if spec["minimum"] is not None and value < spec["minimum"]:
-            raise SchemaRefusal(f"{where}: {value} is below {spec['minimum']}")
+            raise SchemaRefusal(f"{where}: {fingerprint(value)} is below {spec['minimum']}")
         return
     if kind == "bool":
         if not isinstance(value, bool):
@@ -148,15 +159,30 @@ def check(value: Any, spec: Any, where: str) -> None:
             parsed = datetime.fromisoformat(value)
         except ValueError as exc:
             raise SchemaRefusal(
-                f"{where}: {_fingerprint(value)} is not an ISO 8601 timestamp"
+                f"{where}: {fingerprint(value)} is not an ISO 8601 timestamp"
             ) from exc
         if parsed.tzinfo is None:
-            raise SchemaRefusal(f"{where}: {_fingerprint(value)} carries no UTC offset")
+            raise SchemaRefusal(f"{where}: {fingerprint(value)} carries no UTC offset")
         return
     raise SchemaRefusal(f"{where}: unknown schema kind {kind!r}")
 
 
-def _fingerprint(value: object) -> str:
+def valid_ref(ref: str) -> bool:
+    """Git is the authority on what a ref is, so git is asked.
+
+    The pattern this replaced was wrong in both directions: it accepted `bad..ref`
+    and rejected refs git allows. `check-ref-format` is local and cheap, and it is
+    the same answer the hook and the store need.
+    """
+    import subprocess
+
+    result = subprocess.run(
+        ["git", "check-ref-format", ref], capture_output=True, text=True, check=False
+    )
+    return result.returncode == 0
+
+
+def fingerprint(value: object) -> str:
     """How a value is named in a message: never its text.
 
     A key or a value can carry a destination, and a destination can carry a token,
