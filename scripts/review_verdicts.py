@@ -203,9 +203,16 @@ def locked(store: Path) -> Iterator[None]:
             "this platform has no file locking, so the store cannot be serialized; "
             "the gate refuses to run unserialized"
         )
-    store.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        store.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise Refusal("the store directory cannot be created", store=store, error=exc) from exc
     lock_path = store.with_name(store.name + LOCK_SUFFIX)
-    with open(lock_path, "a+") as handle:
+    try:
+        handle = open(lock_path, "a+")  # noqa: SIM115 - the lock is held for the yield
+    except OSError as exc:
+        raise Refusal("the store lock cannot be opened", store=store, error=exc) from exc
+    with handle:
         # A wall clock that jumps can stretch or shorten the wait; the lock is about
         # elapsed time, so it is measured with the monotonic clock.
         deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
@@ -408,6 +415,15 @@ def _validate_freeze(store: Path, freeze: object) -> None:
             raise Refusal("an open freeze has a blank reason", store=store)
     elif "closed_at" not in freeze:
         raise Refusal("a closed freeze has no closing instant", store=store)
+    if freeze["state"] == "closed":
+        # The history is the record of why pushes were blocked: a closed freeze that
+        # has lost its scope, reason or opening instant is not history, it is a gap.
+        for field in ("reason", "opened_at"):
+            if field not in freeze:
+                raise Refusal(
+                    "a closed freeze has lost the history of why it was opened",
+                    store=store,
+                )
 
 
 def _schema(store: Path, value: object, spec: object, where: str) -> None:
@@ -433,6 +449,10 @@ def save(store: Path, data: dict[str, Any]) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp_name, store)
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            os.unlink(temp_name)
+        raise Refusal("the store cannot be replaced", store=store, error=exc) from exc
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(temp_name)
@@ -859,6 +879,30 @@ def _commits_in_range(base: str, tip: str, repo: str | None) -> list[str]:
 
     if not SHA_RE.fullmatch(base) or not SHA_RE.fullmatch(tip):
         raise Refusal("a range needs two full 40-character commit SHAs")
+    # Eligibility before enumeration: both endpoints must be commits here, and the
+    # base must be an ancestor of the tip. A tag object peels to a commit and a
+    # detached range would otherwise record verdicts against commits the reviewer
+    # never saw.
+    for label, sha in (("base", base), ("tip", tip)):
+        kind = subprocess.run(
+            ["git", "cat-file", "-t", sha], capture_output=True, text=True, check=False, cwd=repo
+        )
+        if kind.returncode != 0 or kind.stdout.strip() != "commit":
+            raise Refusal(
+                "a range endpoint is not a commit in this repository", range=f"{label} {sha}"
+            )
+    ancestry = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", base, tip],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=repo,
+    )
+    if ancestry.returncode != 0:
+        raise Refusal(
+            "the base is not an ancestor of the tip, so this is not a range",
+            range=f"{base}..{tip}",
+        )
     result = subprocess.run(
         ["git", "--no-replace-objects", "rev-list", f"{base}..{tip}"],
         capture_output=True,

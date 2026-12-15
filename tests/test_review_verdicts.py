@@ -512,7 +512,9 @@ def test_a_range_git_cannot_enumerate_does_not_quote_git(tmp_path):
             "thread",
             repo=str(tmp_path),
         )
-    assert "cannot enumerate" in str(refused.value)
+    # The range is refused before git is asked to enumerate it, which is the
+    # eligibility check; what matters here is that nothing git said is quoted.
+    assert "is not a commit" in str(refused.value)
     assert "fatal" not in str(refused.value)
     assert str(tmp_path) not in str(refused.value)
 
@@ -805,3 +807,50 @@ def test_the_only_thing_raised_is_the_refusal_type():
                 continue
             problems.append(f"{name}:{node.lineno}: raises something else")
     assert problems == [], problems
+
+
+def test_a_range_needs_two_commits_in_ancestry(tmp_path):
+    """I13: eligibility is checked before anything is recorded or shown."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.invalid"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+    (repo / "a").write_text("1\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "one"], cwd=repo, check=True)
+    first = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    (repo / "a").write_text("2\n")
+    subprocess.run(["git", "commit", "-qam", "two"], cwd=repo, check=True)
+    second = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    store = tmp_path / "v.json"
+    with pytest.raises(Refusal, match="not an ancestor"):
+        record_range(store, second, first, sorted(REVIEWERS)[0], "CLEAR", "thread", repo=str(repo))
+    assert not store.exists() or not load(store)["verdicts"]
+
+
+def test_a_closed_freeze_keeps_its_history(tmp_path):
+    """I12: a closed freeze that lost why it was opened is a gap, not history."""
+    store = tmp_path / "v.json"
+    data = _minimal()
+    data["freeze"] = {
+        "state": "closed",
+        "scope": "*",
+        "closed_at": "2026-12-15T00:00:00+00:00",
+    }
+    _write(store, data)
+    with pytest.raises(Refusal, match="lost the history"):
+        load(store)
+
+
+def test_a_lock_that_cannot_be_opened_is_a_refusal(tmp_path):
+    """I15: an OSError from the lock is a refusal, not a traceback."""
+    store = tmp_path / "v.json"
+    lock = store.with_name(store.name + ".lock")
+    lock.mkdir()
+    with pytest.raises(Refusal, match="lock cannot be opened"), transaction(store):
+        pass
