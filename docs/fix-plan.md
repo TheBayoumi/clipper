@@ -159,6 +159,38 @@ because the invariant was violated, and not merely because something raised.
   bypasses the code passes every test and proves nothing; the check is to mutate
   the fix and watch the named test fail. Confirm the run reached its own
   summary or produced its report file before reading it as green.
+- A gate that is weaker than CI is not a gate, it is a rehearsal. The local
+  pre-push gate runs what CI runs, in the order CI runs it, or it does not count
+  as having checked anything. On 15 December the local loop ran `ruff format`
+  and never `ruff check` over the whole repository, so the tree looked clean
+  until CI read it at 212c405b and both legs failed at `ruff check .`. The local
+  gate is now `tools/local_gate.sh`; if CI gains a step, the script gains it in
+  the same commit.
+
+## The local gate
+
+`tools/local_gate.sh` runs the `quality` job's steps in the job's order against
+the working tree, fail-fast: revision under test, `ruff check .`,
+`ruff format --check .`, `mypy`, the shadowed-definition check, the integrity
+manifest check, the tokenizer-only probe (opt-in, it needs the network), the
+node three.js resolution and `scripts/book_3d_measure_check.mjs`, the collect
+count, the full suite with junit and coverage, the 95 package coverage floor and
+the 60.84 GPU-driving script coverage floor.
+
+Two steps sit differently on purpose. CI enforces the shadow and integrity
+checks inside the full suite, through `tests/test_repository_integrity.py`; the
+script runs them as their own steps first so a broken tree fails in seconds
+instead of after the suite. They are an early read of the same checks, not extra
+checks. Everything else is the same command in the same order.
+
+What the local gate cannot cover, so a green local run is not a promise about
+CI: the 3.11 matrix leg (the venv is 3.12 only), the clean-room install of
+`.[dev]` plus the pinned `torch==2.6.0+cpu` on a fresh runner, the tokenizer
+probe unless it is asked for, and the exact-checkout revision assertion, which
+has no remote ref to compare against here.
+
+The book gate below stays separate. It needs the `niche-models` extra and runs
+for minutes, and CI does not run it either.
 
 ## The book gate
 
