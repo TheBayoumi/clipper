@@ -1,9 +1,65 @@
 {
   "observations": {
-    "generations": []
+    "generations": [
+      {
+        "closed": false,
+        "destination": "eedc5e92730cc5ab150b21313fa3ecba4e32dedb65f758e2957dc764251a80a9",
+        "observed_at": "2026-12-15T09:32:00.101073+00:00",
+        "ordinal": 1,
+        "receipts": {
+          "7a0ecea1e6101f3735b1ebd9e7b9b0a3cb52b521": "2026-12-15T09:32:00.101073+00:00"
+        },
+        "ref": "refs/heads/review/unified-tts-cleanup",
+        "tip": "7a0ecea1e6101f3735b1ebd9e7b9b0a3cb52b521"
+      }
+    ]
   },
   "schema": 2,
   "verdicts": {
+    "0d8afa1bf8eb454119b42f4a13d75057b9d9ac4c": {
+      "sha": "0d8afa1bf8eb454119b42f4a13d75057b9d9ac4c",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T13:08:13.437817+00:00",
+            "source": "Reviewer re-issued CLEAR for 0d8afa1 in the wave 4 re-issue conversation on 2026-12-15, after the fix landed at 8d66ada (a damaged verdict history is damage, and GIT_NO_LAZY_FETCH in gate children). Resolution verdict, not a re-review of the diff: the diff at 0d8afa1 still contains K2-F06, the missing GIT_NO_LAZY_FETCH for gate children. Verified at HEAD before recording: 8d66ada carries the fix, it is a descendant of 0d8afa1, and the gate suites pass (140 tests). Original NOT CLEAR row kept.",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "18e5ef9cd13749d8e463ff1b4bd02d39d8370805": {
+      "sha": "18e5ef9cd13749d8e463ff1b4bd02d39d8370805",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T13:10:11.519958+00:00",
+            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording.",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "2e851f2e674e7326cc104fa29edc669f1bf2b6b2": {
+      "sha": "2e851f2e674e7326cc104fa29edc669f1bf2b6b2",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T13:10:11.616739+00:00",
+            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording.",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
     "2f73d59c66dd36f2b4aabf494adb4e3b27564928": {
       "sha": "2f73d59c66dd36f2b4aabf494adb4e3b27564928",
       "verdicts": {
@@ -14,6 +70,21 @@
             "range": "c766dc1193d857f32e5a607385151d768a8105ee..3e902c9a3a56f69f7b1598398a86cfd0b60819e1",
             "recorded_at": "2026-12-15T09:30:57.660029+00:00",
             "source": "ChatGPT web thread round 13, reviewed c766dc1..3e902c9",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "2fa6afcf4bba9c23e8626bfe6a8954f8d73f1987": {
+      "sha": "2fa6afcf4bba9c23e8626bfe6a8954f8d73f1987",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T13:10:11.759471+00:00",
+            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording.",
             "verdict": "CLEAR"
           }
         ]
@@ -57,6 +128,51 @@
         ]
       }
     },
+    "418162631a855fc5923bc1d4fca8d7f6011182f2": {
+      "sha": "418162631a855fc5923bc1d4fca8d7f6011182f2",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T13:10:11.568522+00:00",
+            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording.",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "4c072c3c8df9556c3197a3d14da7667b92667da0": {
+      "sha": "4c072c3c8df9556c3197a3d14da7667b92667da0",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T13:10:11.952903+00:00",
+            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording.",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "4d78a6d54f3cb3d5ecdbaa74a3f953c84b60f3f7": {
+      "sha": "4d78a6d54f3cb3d5ecdbaa74a3f953c84b60f3f7",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T13:10:11.664907+00:00",
+            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording.",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
     "5f55715047a109a4fafdc09e8e1bebb938a92018": {
       "sha": "5f55715047a109a4fafdc09e8e1bebb938a92018",
       "verdicts": {
@@ -72,6 +188,78 @@
         ]
       }
     },
+    "65b58f727c512845c1e7b13e8cd3a19634aebf8e": {
+      "sha": "65b58f727c512845c1e7b13e8cd3a19634aebf8e",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T10:59:43.759468+00:00",
+            "source": "Wave 1 unit 6 in the shared review thread. One finding, H06-F01: tests/test_pre_push_hook.py hardcoded .venv312/bin/python. Closed against 19c5292, the single-path rebuild that deleted that file; not waived, removed.",
+            "verdict": "NOT CLEAR"
+          }
+        ]
+      }
+    },
+    "7d3dd30e1fb4131079f38047d2971cf8d42c5aed": {
+      "sha": "7d3dd30e1fb4131079f38047d2971cf8d42c5aed",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T10:59:43.810244+00:00",
+            "source": "Wave 1 unit 7 in the shared review thread. No corrective commit required.",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "8adedf1f3cd687db93365d0eca62e8726197460c": {
+      "sha": "8adedf1f3cd687db93365d0eca62e8726197460c",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T13:10:11.712011+00:00",
+            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording.",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "99ad3dc181d73cdc828c0f424bda2b7dffd396f8": {
+      "sha": "99ad3dc181d73cdc828c0f424bda2b7dffd396f8",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T13:08:13.388840+00:00",
+            "source": "Reviewer re-issued CLEAR for 99ad3dc in the wave 4 re-issue conversation on 2026-12-15, after the fix landed at 8d66ada (a damaged verdict history is damage, and GIT_NO_LAZY_FETCH in gate children). Resolution verdict, not a re-review of the diff: the diff at 99ad3dc still contains K2-F03, the normalisation of a null verdicts field to an empty dictionary. Verified at HEAD before recording: 8d66ada carries the fix, it is a descendant of 99ad3dc, and the gate suites pass (140 tests). Original NOT CLEAR row kept.",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "a14e8a85e166321059550755e4a429edff3faac2": {
+      "sha": "a14e8a85e166321059550755e4a429edff3faac2",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T13:10:11.857521+00:00",
+            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording.",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
     "ab1a392f8879464ac5d7f3cd43f23a510448e726": {
       "sha": "ab1a392f8879464ac5d7f3cd43f23a510448e726",
       "verdicts": {
@@ -82,6 +270,79 @@
             "range": "c766dc1193d857f32e5a607385151d768a8105ee..3e902c9a3a56f69f7b1598398a86cfd0b60819e1",
             "recorded_at": "2026-12-15T09:30:57.660029+00:00",
             "source": "ChatGPT web thread round 13, reviewed c766dc1..3e902c9",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "ade4ae6152b53bd435f522b7631b66e8946d517d": {
+      "sha": "ade4ae6152b53bd435f522b7631b66e8946d517d",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T13:08:13.486515+00:00",
+            "source": "Reviewer re-issued CLEAR for ade4ae6 in the wave 4 re-issue conversation on 2026-12-15, after the fix landed at 8d66ada (a damaged verdict history is damage, and GIT_NO_LAZY_FETCH in gate children). Resolution verdict, not a re-review of the diff: the diff at ade4ae6 still contains K2-F06, the missing GIT_NO_LAZY_FETCH for gate children. Verified at HEAD before recording: 8d66ada carries the fix, it is a descendant of ade4ae6, and the gate suites pass (140 tests). Original NOT CLEAR row kept.",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "bfa996220999e8c1da4563354b59be2fefb4aa5a": {
+      "sha": "bfa996220999e8c1da4563354b59be2fefb4aa5a",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T13:10:11.809076+00:00",
+            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording.",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "cb3fd309880e5981fdbdc1dfd9b416a762f631a4": {
+      "sha": "cb3fd309880e5981fdbdc1dfd9b416a762f631a4",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T13:08:13.533857+00:00",
+            "source": "Reviewer re-issued CLEAR for cb3fd30 in the wave 4 re-issue conversation on 2026-12-15, after the fix landed at 8d66ada (a damaged verdict history is damage, and GIT_NO_LAZY_FETCH in gate children). Resolution verdict, not a re-review of the diff: the diff at cb3fd30 still contains K2-F06, the missing GIT_NO_LAZY_FETCH for gate children. Verified at HEAD before recording: 8d66ada carries the fix, it is a descendant of cb3fd30, and the gate suites pass (140 tests). Original NOT CLEAR row kept.",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "da70ab90cd846ddfdaf5f2933ce8b449671b7d39": {
+      "sha": "da70ab90cd846ddfdaf5f2933ce8b449671b7d39",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T13:10:12.001636+00:00",
+            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording.",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "e7d8db750d429f4011b8644439c6bb71f40ce274": {
+      "sha": "e7d8db750d429f4011b8644439c6bb71f40ce274",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "model": "High",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T13:10:11.905054+00:00",
+            "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording.",
             "verdict": "CLEAR"
           }
         ]
