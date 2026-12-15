@@ -108,17 +108,16 @@ subject in its own right: one pass at the end, as part of Stage 7's batch.
 ## How the gate reaches its first activation
 
 The gate is fail-closed, so it cannot authorise its own first push: the code that
-would refuse an unreviewed push is inside the push that installs it. This is a
-property of the design rather than a gap in it, and it recurs every time a
-reviewer is unavailable.
+would refuse an unreviewed push is inside the push that installs it. That is a
+property of the design, and the answer is not an exception clause.
 
-The honest way out is an owner-recorded exception for exactly one batch, naming
-the SHAs, the verdicts that exist, the reviewers whose verdicts do not, and when
-the exception ends. What is not a way out is writing a verdict no reviewer gave,
-or enabling the gate in a way its own refusal cannot be exercised. Both turn a
-fail-closed gate into a decorative one, which is the defect he objected to on
-7 December when open-code-review had never actually run.
+There is no bootstrap exemption and no acceptance line to fill in later. A commit
+either has the verdicts the set requires, on its exact SHA, or it does not move.
+Commits that landed before the gate existed predate it; that is recorded as a
+date, not as permission.
 
-On 15 December the exception was not needed: the reviewers were available, so the
-batch goes out through the gate's own path. The exception stays recorded in
-docs/fix-plan.md as an unused contingency.
+The way the first activation happens is therefore the ordinary one: the reviewers
+read the batch, the verdicts are recorded against the pushed SHA, and the gate is
+switched on with its own first push already carrying them. If a reviewer is
+unavailable, the branch waits. A wait is recoverable; a verdict nobody gave is
+not.

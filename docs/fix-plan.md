@@ -326,26 +326,26 @@ regression here. It is recorded as an open finding, not fixed in this commit:
 the fix is a schema decision about which key owns the candidate list, and that
 is not a decision to make inside a gate commit.
 
-## The reviewer set for this batch, narrowed at his word
+## The reviewer set is two, and there are no exceptions
 
-The gate's code holds three reviewers, because that is the rule he set on
-4 December and it is his to widen or narrow. For this batch he narrowed it to
-two: open-code-review and ChatGPT web, no Codex. His instruction, 15 December
-2026, message phonemsg-01M9W3ASVGRXK966WSVBV4AP7J, relayed by main at 07:38
-Cairo: "open-code-review and ChatGPT web ONLY. No Codex."
+The gate's code holds two reviewers, hardcoded: open-code-review and ChatGPT web.
+His words, 15 December 2026, message phonemsg-01M9W3ZMZ8S6HMNSR4EM6XJZZW: "So
+update the hardcoded rule for 2 reviewer instead of 3, and no exceptions."
 
-That is a narrowing of the rule at his word, not our reading of it, and it is
-recorded here next to the reviewer list so the two are never confused. The code
-still requires three by default; a narrowed set is a decision recorded in this
-file, not a change to what the gate enforces.
+That is the rule now, not a per-batch narrowing and not a parameter. Codex is out
+of the required set. Nothing in this gate has an exception clause: there is no
+bootstrap exemption, no owner-acceptance line to fill in later, and no path that
+lets a commit move on fewer verdicts than the set requires.
 
-## The bootstrap exception, not invoked
+Two reviewers is a smaller set, not a weaker gate. Both verdicts are still
+required, on the exact pushed SHA, in both phases; the freeze, the destination
+scope check and the no-overtaking rule are unchanged.
 
-The bootstrap activation exception recorded earlier is not invoked. The deadlock
-it described - a fail-closed gate cannot authorise its own first push - was
-dissolved by the reviewers being available rather than by an exception, so the
-record stays in this file as an unused contingency and its acceptance line stays
-empty because nothing needed accepting.
+Three commits reached review/unified-tts-cleanup before this gate existed:
+76995af1, 1470d256 and 7a0ecea1, all on 15 December before the gate came into
+force. They predate the gate. Nothing is being accepted for them and no verdict is
+written for them: a rule cannot be broken by something that came before it, and
+writing a verdict nobody gave would be the one thing worse than the gap.
 
 ## The container reset, and why every local commit now gets a bundle
 

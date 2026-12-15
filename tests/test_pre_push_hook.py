@@ -45,7 +45,7 @@ def _hook(repo: Path, stdin: str, store: Path) -> subprocess.CompletedProcess[st
 
 
 def _clear(store: Path, sha: str) -> None:
-    for reviewer in ("chatgpt_web", "codex", "open_code_review"):
+    for reviewer in ("chatgpt_web", "open_code_review"):
         subprocess.run(
             [
                 str(ROOT / ".venv312" / "bin" / "python"),

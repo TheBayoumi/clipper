@@ -1,11 +1,15 @@
 """Record review verdicts per commit, and refuse a push that lacks one.
 
 The owner's rule, 11 December 2026: "We need it to be both, first we review then
-push and another review happens kn the pushed code." The reviewers are hardcoded
-at his instruction. He narrowed the set for the Stage 7 batch to open-code-review
-and ChatGPT web (15 December 2026, phonemsg-01M9W3ASVGRXK966WSVBV4AP7J), which is
-recorded here as a narrowing of the rule, not a change to the code: the three
-remain the default and the rule is his to widen again.
+push and another review happens kn the pushed code."
+
+The reviewer set is two, hardcoded at his instruction: open-code-review and
+ChatGPT web. His words, 15 December 2026, message
+phonemsg-01M9W3ZMZ8S6HMNSR4EM6XJZZW: "So update the hardcoded rule for 2
+reviewer instead of 3, and no exceptions". Codex is no longer in the required
+set. Two reviewers is a smaller set, not a weaker gate: both verdicts, on the
+exact pushed SHA, in both phases, with the freeze, the scope check and the
+no-overtaking rule unchanged.
 
 A verdict is stored against the full 40-character commit SHA. An abbreviated SHA
 is refused: the owner's objection was that no verdict pointed at a commit that
@@ -24,9 +28,10 @@ from typing import Any
 
 STORE_DEFAULT = Path("docs/review-verdicts.json")
 
+# Two, hardcoded at his instruction - "update the hardcoded rule for 2 reviewer
+# instead of 3, and no exceptions", phonemsg-01M9W3ZMZ8S6HMNSR4EM6XJZZW.
 REVIEWERS: dict[str, str] = {
     "chatgpt_web": "ChatGPT web",
-    "codex": "Codex",
     "open_code_review": "open-code-review",
 }
 
@@ -144,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
     rec.add_argument("--effort")
     rec.add_argument("--phase", default="pre_push", choices=PHASES)
 
-    chk = sub.add_parser("check", help="exit non-zero unless all three reviewers are CLEAR")
+    chk = sub.add_parser("check", help="exit non-zero unless every required reviewer is CLEAR")
     chk.add_argument("--sha", required=True)
     chk.add_argument("--phase", default="pre_push", choices=PHASES)
 
@@ -164,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"recorded {args.reviewer}={row['verdict']} for {args.sha}")
             return 0
         require_clear(args.store, args.sha, args.phase)
-        print(f"{args.sha} carries a CLEAR {args.phase} verdict from all three reviewers")
+        print(f"{args.sha} carries a CLEAR {args.phase} verdict from every required reviewer")
         return 0
     except Refusal as refusal:
         print(str(refusal), file=sys.stderr)
