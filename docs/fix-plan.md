@@ -923,3 +923,43 @@ destination, a store validation for the identity version, more regression tests,
 deliberately separate observations for linked worktrees, and a fresh observation
 (and therefore a review) per destination after the change. No network request and
 no remote authentication is involved.
+
+## Order: A first, identity second, and why
+
+The reviewer's answer contains the reason. It said a canonical Git directory path is
+identity at resolution time, not permanent repository identity, so a repository
+replaced at the same path inherits that path's identity. That is a limitation we
+cannot design away while identity carries safety. Once A lands and the checkpoint
+question is answered by the commit, identity stops carrying safety, and the
+limitation becomes a note in this document rather than a hole in the gate.
+
+So the order is: A first, reviewed and cleared; then the identity work as bookkeeping
+under it - destination-v3 still, because old records must not match new ones; local
+resolution still, because it is provable; remote unification dropped, because it never
+was. Done in that order the identity change is no longer security-critical and does
+not need to survive the same standard of proof. Done the other way, the best review
+rounds go on a component that A is about to make decorative.
+
+Stage 7's four items are the ones least willing to be left unproven, and they need the
+gate coherent first, which is another way of saying the same thing.
+
+## Environment notes from the milestone work
+
+**torch, CPU only.** The milestone's first step needed `import torch` in a mocked test.
+The default resolution wanted torch 2.15.0 with the CUDA stack - nccl, nvshmem, triton
+and the nvidia wheels, several gigabytes - to satisfy an import that never touches a
+GPU. The CPU backend gives torch 2.15.0+cpu and its small dependencies; the venv went
+to 1.4G and `tests/test_books_selected_scope.py` went from 58 passed, 1 failed on
+"No module named 'torch'" to 59 passed.
+
+**The real-model run does not fit this environment.** `scripts/book_local_cpu_smoke.py`
+is the script-only path, and its own preflight requires 6 GiB of available RAM and
+10 GiB of disk before it will load the pinned Qwen3-1.7B weights. This environment has
+1 GiB of RAM and 2 vCPUs, so the run would refuse at its own gate rather than fail
+obscurely - which is the right behaviour and worth knowing before anyone tries.
+`dry-run` works here and reports `no_inference: true`.
+
+The integrated real-model step therefore needs a host with at least 6 GiB free - the
+Modal CPU route or a Codespace, both of which cost money or provisioning, so neither
+starts without the owner's word. What can be proven in this environment is everything
+up to the model call, and that is what the local suite covers.
