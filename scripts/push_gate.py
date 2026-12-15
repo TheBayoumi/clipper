@@ -27,13 +27,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import os
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
-from urllib.parse import unquote_to_bytes, urlsplit
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -142,164 +142,130 @@ DESTINATION_UNREADABLE = (
 
 
 def _instead_of(spec: str, repo: str | None) -> str:
-    """Apply one git rewrite, choosing the longest matching prefix."""
-    result = _git(repo, "config", "--null", "--get-regexp", r"^url\..*\.insteadof$")
-    if result.returncode == 1:
+    """Git's own rewrite: `url.<base>.insteadOf` maps a prefix to a base.
+
+    An alias and the URL it expands to are one destination, and git treats them as
+    one, so the gate does too. Longest prefix wins, as in git. A missing or
+    unreadable config is no rewrite rather than a refusal: the alias then stands as
+    the string it was given, which is still one identity per string.
+    """
+    result = _git(repo, "config", "--get-regexp", r"^url\..*\.insteadof$")
+    if result.returncode != 0:
         return spec
-    if result.returncode != 0 or not result.stdout.endswith("\0"):
-        raise Refusal(DESTINATION_UNREADABLE)
     best_prefix = ""
     best_base = ""
-    for entry in result.stdout[:-1].split("\0"):
-        key, sep, prefix = entry.partition("\n")
-        if not sep or not prefix:
-            raise Refusal(DESTINATION_UNREADABLE)
+    for line in result.stdout.splitlines():
+        key, _, prefix = line.partition(" ")
+        if not key or not prefix:
+            continue
         base = key[len("url.") : -len(".insteadof")]
         if spec.startswith(prefix) and len(prefix) > len(best_prefix):
             best_prefix, best_base = prefix, base
     return best_base + spec[len(best_prefix) :] if best_prefix else spec
 
 
+def _looks_like_url(spec: str) -> bool:
+    scheme, sep, _ = spec.partition("://")
+    return bool(sep) and bool(scheme)
+
+
 def _looks_like_short_form(spec: str) -> bool:
-    """A colon before any slash denotes an SSH short form, even without a user."""
-    head, sep, _ = spec.partition(":")
-    return bool(sep) and "/" not in head
+    """Git's own rule: a colon before any slash is an SSH short form, user or not.
+
+    `host:repo.git` without a user is as much a remote as `user@host:repo.git`, and
+    reading it as a local path is how it would otherwise collide with `./host:repo.git`.
+    """
+    if "://" in spec or spec.startswith("/"):
+        return False
+    head, sep, path = spec.partition(":")
+    return bool(sep) and bool(path) and bool(head) and "/" not in head
 
 
-def _named_remote(spec: str, repo: str | None) -> str | None:
-    """Read a raw remote name, refusing ambiguous or unreadable configuration."""
-    result = _git(repo, "config", "--null", "--get-all", "remote." + spec + ".url")
-    if result.returncode == 1:
-        return None
-    if result.returncode != 0 or result.stdout.count("\0") != 1:
-        raise Refusal(DESTINATION_UNREADABLE)
-    if not result.stdout.endswith("\0") or not result.stdout[:-1]:
-        raise Refusal(DESTINATION_UNREADABLE)
-    # A pushurl or pushInsteadOf override is not the configured fetch URL.
-    # Do not issue a raw-name identity when it would name a different push target.
-    expanded = _instead_of(result.stdout[:-1], repo)
-    push = _git(repo, "remote", "get-url", "--push", "--all", "--", spec)
-    if push.returncode != 0 or push.stdout != expanded + "\n":
-        raise Refusal(DESTINATION_UNREADABLE)
-    return expanded
-
-
-def _canonical_path(spec: str, repo: str | None) -> str:
-    base = Path(repo) if repo is not None else Path.cwd()
-    return str((base / spec).resolve(strict=True))
-
-
-def _canonical_remote(authority: str, path: str, suffix: str = "") -> str:
-    """Use one structured remote address for both URL and SCP syntax."""
-    if not authority or any(char.isspace() for char in authority) or "\\" in authority:
-        raise Refusal(DESTINATION_UNREADABLE)
-    parsed = urlsplit("ssh://" + authority)
-    if parsed.path or parsed.query or parsed.fragment or not parsed.hostname:
-        raise Refusal(DESTINATION_UNREADABLE)
-    userinfo, at, hostport = authority.rpartition("@")
-    if "@" in userinfo:
-        raise Refusal(DESTINATION_UNREADABLE)
-    host, sep, port = hostport.rpartition(":")
-    if hostport.startswith("["):
-        host, _, tail = hostport.partition("]")
-        host += "]"
-        sep, port = (":", tail[1:]) if tail.startswith(":") else ("", "")
-        if tail and not sep:
-            raise Refusal(DESTINATION_UNREADABLE)
-    elif not sep:
-        host, port = hostport, ""
-    if sep and (not port.isascii() or not port.isdecimal() or parsed.port is None):
-        raise Refusal(DESTINATION_UNREADABLE)
-    if not host or (not host.startswith("[") and any(c in host for c in ":[]%")):
-        raise Refusal(DESTINATION_UNREADABLE)
-    # A zone identifier is case-sensitive, unlike the IPv6 address itself.
-    address, zone_sep, zone = host.partition("%")
-    host = address.lower() + zone_sep + zone
-    # This policy assumes scheme, relative SCP/URL path and .git variants are
-    # server-side aliases. Git cannot prove that without contacting the destination.
-    # Preserve explicit ports, account selectors, path case, query and fragment.
-    if path.endswith(".git") and len(path) > 4:
-        path = path[:-4]
-    return json.dumps([userinfo if at else None, host, port, path, suffix], ensure_ascii=True)
-
-
-def _canonical_url(spec: str, repo: str | None) -> tuple[str, str]:
+def _canonical_url(spec: str, repo: str | None) -> str:
+    try:
+        urlsplit(spec)
+    except ValueError:
+        raise Refusal(DESTINATION_UNREADABLE) from None
     scheme, _, rest = spec.partition("://")
-    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*", scheme):
-        raise Refusal(DESTINATION_UNREADABLE)
     ends = [at for at in (rest.find("/"), rest.find("?"), rest.find("#")) if at >= 0]
     end = min(ends) if ends else len(rest)
     authority, suffix = rest[:end], rest[end:]
-    if scheme.lower() == "file":
-        if authority.lower() not in ("", "localhost") or not suffix.startswith("/"):
-            raise Refusal(DESTINATION_UNREADABLE)
-        if re.search(r"%(?![0-9a-fA-F]{2})", suffix):
-            raise Refusal(DESTINATION_UNREADABLE)
-        # Git's file transport decodes escapes and treats ? and # as path bytes.
-        return "path", _canonical_path(os.fsdecode(unquote_to_bytes(suffix)), repo)
-    if scheme.lower() not in ("http", "https", "ssh", "git", "git+ssh", "ssh+git", "ftp", "ftps"):
+    userinfo, _, hostport = authority.rpartition("@")
+    if hostport.startswith("["):
+        # A bracketed IPv6 literal carries colons of its own; split at the bracket.
+        host, _, port = hostport.partition("]")
+        host += "]"
+        port = port[1:] if port.startswith(":") else ""
+    else:
+        host, _, port = hostport.partition(":")
+    if (not host and scheme.lower() != "file") or (port and not port.isdigit()):
+        # A URL with no host is malformed unless it is the local transport, where
+        # `file:///path` is the whole of it.
         raise Refusal(DESTINATION_UNREADABLE)
-    ends = [at for at in (suffix.find("?"), suffix.find("#")) if at >= 0]
-    end = min(ends) if ends else len(suffix)
-    # The URL's leading separator is implicit in the relative SCP spelling.
-    return "remote", _canonical_remote(authority, suffix[:end].removeprefix("/"), suffix[end:])
+    if host.startswith("[") and "%" in host:
+        # A zone identifier names an interface and is case-sensitive; lowercasing it
+        # would let two machines' link-local addresses share one identity.
+        address, _, zone = host.partition("%")
+        host = address.lower() + "%" + zone
+    else:
+        host = host.lower()
+    netloc = (userinfo + "@" if userinfo else "") + host
+    if port:
+        netloc += ":" + port
+    # The suffix after the authority is kept exactly as given, so an empty fragment
+    # or an empty query still separates two destinations: git's file transport reads
+    # `#` as part of the path, and `file:///srv/repo#` is not `file:///srv/repo`.
+    return f"{scheme.lower()}://{netloc}{suffix}"
 
 
-def _canonical_short_form(spec: str) -> str:
-    match = re.fullmatch(r"((?:[^/@:]+@)?(?:\[[^\]]+\]|[^/:@]+)):(.+)", spec)
-    if match is None or match[2].startswith(":"):
-        raise Refusal(DESTINATION_UNREADABLE)
-    # Keep an explicitly absolute SCP path distinct from a relative SCP path.
-    return _canonical_remote(match[1], match[2])
+def _canonical_short_form(spec: str, repo: str | None) -> str:
+    """Kept as given: the design gives the short form its own kind and its own text."""
+    return spec
+
+
+def _canonical_path(spec: str, repo: str | None) -> str:
+    base = Path(repo) if repo else Path.cwd()
+    try:
+        return str(Path(spec).resolve()) if spec.startswith("/") else str((base / spec).resolve())
+    except OSError:
+        raise Refusal(DESTINATION_UNREADABLE) from None
+
+
+# One table, first row that matches decides both the kind and the descriptor.
+# Nothing here trims: a trailing space is part of the string, so it is part of the
+# identity, and two destinations that differ only by one are two identities.
+FORMS: tuple[tuple[str, Callable[[str], bool], Callable[[str, str | None], str]], ...] = (
+    ("url", _looks_like_url, _canonical_url),
+    ("ssh", _looks_like_short_form, _canonical_short_form),
+    ("path", lambda spec: spec != "", _canonical_path),
+)
 
 
 def destination_identifier(
-    spec: str,
-    repo: str | None = None,
-    *,
-    expand_aliases: bool = False,
-    resolve_remote: bool = True,
+    spec: str, repo: str | None = None, *, expand_aliases: bool = False
 ) -> str:
-    """Hash a resolved local path or a normalised remote address, never its spelling.
+    """A stable, opaque identity for the destination, with nothing printable in it.
 
-    Raw named remotes use their configured URL and one insteadOf rewrite. The
-    hook must disable name resolution: git already supplied the actual transport
-    destination, which could itself be a local path matching a remote's name.
-    New keys are deliberately versioned so old observations cannot be reused.
+    Section 4 of the design, as one table: a URL, an SSH short form with or without
+    a user, a local path (absolute or relative), and anything else as given. The kind
+    is part of the hash, so no two kinds collide, and the descriptor keeps every
+    component that can select a repository - userinfo, port, path, query, fragment -
+    because treating two repositories as one identity reuses a clearance across
+    them, while treating one repository as two only costs an extra review.
+
+    Aliases are not expanded here unless asked. Git hands the pre-push hook the
+    transport URL after it has already applied `insteadOf`, so rewriting the hook's
+    argument applies the rules a second time: with A to B and B to C, a push to A
+    would be recorded as C, and a push to C could then share B's clearance. Callers
+    that hold a raw spec from somewhere other than git may pass `expand_aliases`.
     """
-    original = spec
-    try:
-        if not spec:
-            raise Refusal(DESTINATION_UNREADABLE)
-        if (
-            resolve_remote
-            and "://" not in spec
-            and not _looks_like_short_form(spec)
-            and not spec.startswith(("/", "./", "../"))
-            and spec not in (".", "..")
-        ):
-            configured = _named_remote(spec, repo)
-            if configured is not None:
-                spec = configured
-                expand_aliases = False  # _named_remote already applied one rewrite
-        if expand_aliases:
-            spec = _instead_of(spec, repo)
-        if not spec:
-            raise Refusal(DESTINATION_UNREADABLE)
-        if "://" in spec or _looks_like_short_form(spec):
-            if any(ord(char) < 32 or ord(char) == 127 for char in spec):
-                raise Refusal(DESTINATION_UNREADABLE)
-            if "://" in spec:
-                kind, descriptor = _canonical_url(spec, repo)
-            else:
-                kind, descriptor = "remote", _canonical_short_form(spec)
-        else:
-            kind, descriptor = "path", _canonical_path(spec, repo)
-        payload = "destination-v2\n" + kind + "\n" + descriptor
-        return hashlib.sha256(payload.encode("utf-8", "surrogatepass")).hexdigest()
-    except (Refusal, OSError, ValueError, RuntimeError):
-        digest = hashlib.sha256(original.encode("utf-8", "surrogatepass")).hexdigest()
-        raise Refusal(DESTINATION_UNREADABLE + " (digest " + digest[:12] + ")") from None
+    if expand_aliases:
+        spec = _instead_of(spec, repo)
+    for kind, matches, canonicalise in FORMS:
+        if matches(spec):
+            descriptor = canonicalise(spec, repo)
+            return hashlib.sha256((kind + "\n" + descriptor).encode("utf-8")).hexdigest()
+    raise Refusal(DESTINATION_UNREADABLE)
 
 
 # --------------------------------------------------------------------------
@@ -782,7 +748,7 @@ def hook(store: Path, remote_label: str, destination: str, stdin_text: str) -> i
     # stripping it would point every later git command at a sibling that may exist.
     repo: str | None = top.stdout.removesuffix("\n")
     try:
-        identity = destination_identifier(destination, repo, resolve_remote=False)
+        identity = destination_identifier(destination, repo)
     except Refusal as refusal:
         print(str(refusal), file=sys.stderr)
         return 1

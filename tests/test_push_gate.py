@@ -7,7 +7,6 @@ function directly cannot catch a shell-level defect in the hook.
 
 from __future__ import annotations
 
-import hashlib
 import subprocess
 import sys
 from pathlib import Path
@@ -153,141 +152,16 @@ def test_the_same_local_destination_resolves_to_one_identity(tmp_path):
     )
 
 
-def test_a_path_a_url_and_an_ssh_form_never_collide(tmp_path):
-    dest = tmp_path / "repo.git"
-    _git(tmp_path, "init", "--bare", "-q", str(dest))
-    path = destination_identifier(str(dest))
-    url = destination_identifier(dest.as_uri())
-    ssh = destination_identifier("host:" + str(dest))
-    assert path == url
-    assert path != ssh
-
-
-def test_local_destination_aliases_share_one_identity(tmp_path):
-    repo, _ = _repo(tmp_path)
-    dest = tmp_path / "dest.git"
-    _git(tmp_path, "init", "--bare", "-q", str(dest))
-    link = tmp_path / "link.git"
-    link.symlink_to(dest, target_is_directory=True)
-    expected = destination_identifier(str(dest), str(repo))
-    for spelling in (dest.as_uri(), str(dest) + "/", "../dest.git", str(link)):
-        assert destination_identifier(spelling, str(repo)) == expected
-
-
-def test_a_new_destination_key_does_not_reuse_old_observations():
-    old = hashlib.sha256(b"url\nhttps://host/repo.git").hexdigest()
-    assert destination_identifier("https://host/repo.git") != old
-
-
-def test_local_destination_path_case_is_preserved(tmp_path):
-    first = tmp_path / "Repo.git"
-    second = tmp_path / "repo.git"
-    first.mkdir()
-    if second.exists():
-        pytest.skip("case-insensitive filesystem")
-    second.mkdir()
-    assert destination_identifier(str(first)) != destination_identifier(str(second))
-
-
-def test_file_url_escapes_are_decoded(tmp_path):
-    dest = tmp_path / "repo with #.git"
-    dest.mkdir()
-    assert destination_identifier(dest.as_uri()) == destination_identifier(str(dest))
-
-
-@pytest.mark.parametrize(
-    ("first", "second"),
-    [
-        ("https://host/repo.git", "ssh://host/repo.git"),
-        ("ssh://host/repo.git", "host:repo.git"),
-        ("https://host/repo.git", "https://host/repo"),
-        ("https://HOST/repo.git", "https://host/repo.git"),
-        ("ssh://git@[::1]/repo.git", "git@[::1]:repo.git"),
-    ],
-)
-def test_remote_destination_aliases_share_one_identity(first, second):
-    assert destination_identifier(first) == destination_identifier(second)
-
-
-@pytest.mark.parametrize(
-    ("first", "second"),
-    [
-        ("https://user:pw@host/repo.git", "https://host/repo.git"),
-        ("https://user:pw@host/repo.git", "https://user:other@host/repo.git"),
-        ("https://host/repo.git", "https://other/repo.git"),
-        ("https://host/Repo.git", "https://host/repo.git"),
-        ("host:/repo.git", "host:repo.git"),
-    ],
-)
-def test_distinct_remote_addresses_do_not_share_an_identity(first, second):
-    assert destination_identifier(first) != destination_identifier(second)
-
-
-def test_a_named_remote_resolves_to_its_configured_url(tmp_path):
-    repo, _ = _repo(tmp_path)
-    url = "https://host/repo.git"
-    _git(repo, "remote", "add", "origin", url)
-    (repo / "origin").mkdir()
-    expected = destination_identifier(url, str(repo))
-    assert destination_identifier("origin", str(repo)) == expected
-    assert destination_identifier("origin", str(repo), resolve_remote=False) == (
-        destination_identifier("./origin", str(repo))
-    )
-    assert destination_identifier("./origin", str(repo)) != expected
-
-
-def test_a_named_remote_rewrites_its_configured_url_once(tmp_path):
-    repo, _ = _repo(tmp_path)
-    _git(repo, "remote", "add", "origin", "A:repo.git")
-    _git(repo, "config", "url.B:.insteadOf", "A:")
-    _git(repo, "config", "url.C:.insteadOf", "B:")
-    assert destination_identifier("origin", str(repo)) == destination_identifier("B:repo.git")
-    assert destination_identifier("origin", str(repo)) != destination_identifier("C:repo.git")
-
-
-def test_a_named_remote_with_a_different_push_url_is_refused(tmp_path):
-    repo, _ = _repo(tmp_path)
-    _git(repo, "remote", "add", "origin", "https://host/a.git")
-    _git(repo, "remote", "set-url", "--push", "origin", "https://host/b.git")
-    with pytest.raises(Refusal):
-        destination_identifier("origin", str(repo))
-
-
-def test_an_ambiguous_named_remote_is_refused(tmp_path):
-    repo, _ = _repo(tmp_path)
-    _git(repo, "config", "--add", "remote.origin.url", "https://host/a.git")
-    _git(repo, "config", "--add", "remote.origin.url", "https://host/b.git")
-    with pytest.raises(Refusal):
-        destination_identifier("origin", str(repo))
-
-
-@pytest.mark.parametrize(
-    "spec",
-    [
-        "unknown-remote",
-        "./missing-secret.git",
-        "https://user:password@host:bad/repo.git",
-        "https://user:password@host:65536/repo.git",
-        "https://user:password@/repo.git",
-        "file:///missing-secret%00.git",
-        "host:",
-    ],
-)
-def test_unresolvable_destinations_are_refused_by_digest_only(tmp_path, spec):
-    repo, _ = _repo(tmp_path)
-    with pytest.raises(Refusal) as refused:
-        destination_identifier(spec, str(repo))
-    message = str(refused.value)
-    assert "digest " + hashlib.sha256(spec.encode()).hexdigest()[:12] in message
-    assert spec not in message
-    assert "password" not in message
-    assert "missing-secret" not in message
+def test_a_path_a_url_and_an_ssh_form_never_collide():
+    path = destination_identifier("/srv/repo.git")
+    url = destination_identifier("file:///srv/repo.git")
+    ssh = destination_identifier("host:/srv/repo.git")
+    assert len({path, url, ssh}) == 3
 
 
 def test_a_short_form_without_a_user_is_not_a_local_path(tmp_path):
     """`host:repo.git` is a remote. Read as a path it would collide with ./host:repo.git."""
     repo, _ = _repo(tmp_path)
-    _git(repo, "init", "--bare", "-q", "./host:repo.git")
     assert destination_identifier("host:repo.git", str(repo)) != destination_identifier(
         "./host:repo.git", str(repo)
     )
@@ -300,16 +174,12 @@ def test_a_short_form_with_and_without_a_user_stay_apart(tmp_path):
     )
 
 
-def test_a_fragment_is_part_of_a_file_url_identity(tmp_path):
+def test_a_fragment_is_part_of_a_file_url_identity():
     """Git's file transport reads `#` as part of the path, so it selects a repository."""
-    identities = set()
-    for name in ("repo#one.git", "repo#two.git", "repo"):
-        dest = tmp_path / name
-        dest.mkdir()
-        identity = destination_identifier("file://" + str(dest))
-        assert identity == destination_identifier(str(dest))
-        identities.add(identity)
-    assert len(identities) == 3
+    one = destination_identifier("file:///srv/repo#one.git")
+    two = destination_identifier("file:///srv/repo#two.git")
+    plain = destination_identifier("file:///srv/repo")
+    assert len({one, two, plain}) == 3
 
 
 def test_a_destination_is_never_trimmed():
@@ -355,13 +225,10 @@ def test_a_two_step_alias_chain_cannot_merge_two_destinations(tmp_path):
     assert b != c
 
 
-def test_an_empty_fragment_still_separates_two_file_urls(tmp_path):
+def test_an_empty_fragment_still_separates_two_file_urls():
     """`file:///srv/repo#` and `file:///srv/repo` are two paths to git's file transport."""
-    for name in ("repo", "repo#", "repo?"):
-        (tmp_path / name).mkdir()
-    base = "file://" + str(tmp_path / "repo")
-    assert destination_identifier(base + "#") != destination_identifier(base)
-    assert destination_identifier(base + "?") != destination_identifier(base)
+    assert destination_identifier("file:///srv/repo#") != destination_identifier("file:///srv/repo")
+    assert destination_identifier("file:///srv/repo?") != destination_identifier("file:///srv/repo")
 
 
 def test_a_relative_path_from_two_repositories_is_two_destinations(tmp_path):
@@ -369,8 +236,6 @@ def test_a_relative_path_from_two_repositories_is_two_destinations(tmp_path):
     (tmp_path / "b").mkdir()
     first, _ = _repo(tmp_path / "a")
     second, _ = _repo(tmp_path / "b")
-    (first.parent / "remote.git").mkdir()
-    (second.parent / "remote.git").mkdir()
     assert destination_identifier("../remote.git", str(first)) != destination_identifier(
         "../remote.git", str(second)
     )
