@@ -325,3 +325,64 @@ this branch's first push, which is what makes it pre-existing rather than a
 regression here. It is recorded as an open finding, not fixed in this commit:
 the fix is a schema decision about which key owns the candidate list, and that
 is not a decision to make inside a gate commit.
+
+## The reviewer set for this batch, narrowed at his word
+
+The gate's code holds three reviewers, because that is the rule he set on
+4 December and it is his to widen or narrow. For this batch he narrowed it to
+two: open-code-review and ChatGPT web, no Codex. His instruction, 15 December
+2026, message phonemsg-01M9W3ASVGRXK966WSVBV4AP7J, relayed by main at 07:38
+Cairo: "open-code-review and ChatGPT web ONLY. No Codex."
+
+That is a narrowing of the rule at his word, not our reading of it, and it is
+recorded here next to the reviewer list so the two are never confused. The code
+still requires three by default; a narrowed set is a decision recorded in this
+file, not a change to what the gate enforces.
+
+## The bootstrap exception, not invoked
+
+The bootstrap activation exception recorded earlier is not invoked. The deadlock
+it described - a fail-closed gate cannot authorise its own first push - was
+dissolved by the reviewers being available rather than by an exception, so the
+record stays in this file as an unused contingency and its acceptance line stays
+empty because nothing needed accepting.
+
+## The container reset, and why every local commit now gets a bundle
+
+The workspace box was reset between runs at about 04:39 Cairo on 15 December and
+the unpushed Stage 7 batch was lost: ten commits, five modules, their tests, the
+hook and the doc records. The remote never moved past 7a0ecea1, so nothing about
+the loss is visible on GitHub, and the Drive checkpoints held bundles older than
+the batch, so they did not cover it either.
+
+The batch was rebuilt from the transcript and is now committed as 18e5ef9,
+4181626 and 1ed98f0, with the SHAs deliberately different from the lost ones.
+Any verdict written against a rebuilt SHA is a verdict on a commit that exists
+now; the lost SHAs are gone and no record should ever be compared against them.
+
+The standing rule from here: every commit that exists only locally gets a Drive
+bundle in the same run it is made, not one bundle at the end of a batch. A bundle
+after acceptance is a trophy; a bundle before review is the backup. The
+checkpoints so far, all in the Clipper private output checkpoints folder:
+
+- clipper-18e5ef9-20261215T0439Z.bundle, id 1U7ouMdU23Nq_qmApnqDVRzwICEbdR9BK
+- clipper-4181626-20261215T0441Z.bundle, id 1LmWCrt6zc6fWZFx_FrVWrUXGhVWufjn3
+- clipper-1ed98f0-20261215T0441Z.bundle, id 1UwVSVHGP1AJk84r0CjU51f3MwWxxZtZF
+
+## CI on the pushed SHAs, and the install fix that the lost batch got wrong
+
+Every pushed SHA from 7434b258 to 7a0ecea1 failed at `Run the test suite` on both
+legs, with the same 13 failures, 6218 passed, 4 skipped, 5 xfailed in about
+11m45s, and 22 `No module named 'modal'` entries. The two causes were the
+quality job installing less than the tests import, and a committed `node_modules`
+symlink that CI's npm install replaces, breaking the clean-checkout test.
+
+The fix in the lost batch was `pip install -e ".[dev,modal]"`, and building the
+environment proved it unsatisfiable: the `modal` extra pins
+`huggingface-hub>=1.24,<2` while `dev`'s `transformers==4.57.3` pins
+`huggingface-hub<1.0`. That install would have failed before a single test ran.
+The job now installs `.[dev]` and then `modal==1.5.5` on its own, and the
+`node_modules` symlink is gone so npm owns that directory.
+
+There has been no green CI on this branch since 11a58cbf. A branch that has never
+had a green run is not one whose suites have been verified by anything but us.

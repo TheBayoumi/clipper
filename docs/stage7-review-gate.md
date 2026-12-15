@@ -104,3 +104,21 @@ Stage 6 closed on the reviewer's verdict and its checkpoint is pushed to
 `review/unified-tts-cleanup`. Stage 7 begins with the verdict record and the
 pre-push check, in that order. The gate is not put in front of the reviewer as a
 subject in its own right: one pass at the end, as part of Stage 7's batch.
+
+## How the gate reaches its first activation
+
+The gate is fail-closed, so it cannot authorise its own first push: the code that
+would refuse an unreviewed push is inside the push that installs it. This is a
+property of the design rather than a gap in it, and it recurs every time a
+reviewer is unavailable.
+
+The honest way out is an owner-recorded exception for exactly one batch, naming
+the SHAs, the verdicts that exist, the reviewers whose verdicts do not, and when
+the exception ends. What is not a way out is writing a verdict no reviewer gave,
+or enabling the gate in a way its own refusal cannot be exercised. Both turn a
+fail-closed gate into a decorative one, which is the defect he objected to on
+7 December when open-code-review had never actually run.
+
+On 15 December the exception was not needed: the reviewers were available, so the
+batch goes out through the gate's own path. The exception stays recorded in
+docs/fix-plan.md as an unused contingency.
