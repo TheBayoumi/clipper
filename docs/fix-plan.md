@@ -661,14 +661,33 @@ to another identity hid the fact that the checkpoint had moved and come back.
 "tips": { "<40-hex commit>": "<ISO instant>" }
 ```
 
-"Last time this commit was reported as a ref's tip, anywhere." It is written
-whenever a report changes the current tip of a ref - that is, when the reported tip
-differs from the last one reported for that ref - and it is *not* rewritten when a
-report repeats the same tip. That second half is what keeps
+"Last time this commit was reported as a ref's tip, anywhere." The rule, as amended
+below, is: the entry is written with the instant of the current report when the
+report changes the current tip of a ref, or when the map has no entry for a non-null
+tip the report repeats; it is *not* rewritten when a report repeats a tip the map
+already holds. The last part is what keeps
 `test_a_retry_after_a_refusal_keeps_the_checkpoint_observation` true: a refused push
 that is retried must not reset the clock on the checkpoint it just observed. The
 return to a previously seen tip does change the current tip, so it does update the
 entry, and that is what closes H02.
+
+**The migration clause, and why it exists.** A store written before A has generations
+and no `tips` key. Its current generation's tip is what the destination holds, and on
+this branch nothing has pushed, so the first push after A reports exactly that tip -
+a repeat - and under the rule above without the second clause nothing would be
+written. The next push would report it again, and the next. The map would never be
+populated, every push would refuse with "no observation of it", and no clearance
+could help, because the refusal is that the gate never saw the tip. That is a
+deadlock, and it is not hypothetical: it is the state this branch is in.
+
+The clause writes the entry on that repeat, **with the instant of the report**, never
+with the generation's historical timestamp. That distinction is the whole of it. A
+backdated anchor would let a clearance recorded before the migration still count
+after it, which is the route the reviewer found by executing the scaffold; an anchor
+carrying the report's instant rejects it. In both cases the entry is never older than
+the report that wrote it, so the error is always toward asking for a review rather
+than accepting one: a fresher anchor can cost a review round, and cannot grant a
+clearance.
 
 **P2 after the change.** `observed_at = data["tips"].get(remote_sha)`. The
 destination and the ref drop out of the security path entirely. Generations stay
@@ -708,6 +727,39 @@ coming from the tips map:
 3. A test that fails if the protection is removed: drop the tips update on a return
    to a previously seen tip, and test 1 must fail. That is the mutation to state in
    the commit message, and it is the test that makes the change worth having.
+4. The migration deadlock: a pre-A store whose current tip is reported again, under
+   the rule without the second clause, must stay refused forever; with the clause it
+   must recover.
+5. The reviewer's counterexample: a pre-A store carrying a valid post-push CLEAR
+   recorded after its generation, then the migration report. With the anchor backdated
+   to the generation's timestamp the old CLEAR must be accepted - the route - and with
+   the anchor carrying the report's instant it must be refused, a fresh CLEAR must
+   then be enough, and a later repeat must not reset it.
+
+**The scaffold, and what it found.** Before any patch existed, the design was executed
+against a stub of the P2 path outside the repository, with thirteen tests written to
+the list above. Three things came out of that, in order:
+- The first run failed the migration case: the rule as first written has no second
+  clause, and a pre-A store is deadlocked by it. Fixed by the clause above.
+- The clause as first stated wrote the generation's own timestamp into the entry. The
+  reviewer executed the stub against that and produced the counterexample in new test
+  5: a clearance recorded before the migration still authorised the first push after
+  it. Fixed by requiring the report's instant.
+- With both corrections the thirteen tests pass, the stated mutation fails exactly one
+  test (the H02 one, on the assertion that a stale clearance must be refused), and the
+  backdated variant fails the counterexample test.
+
+**The lesson, which is the reason this section exists.** Both times, the design was
+internally consistent, and a careful reader - the reviewer included - would have
+implemented it faithfully. Both times, reading it back found nothing. A rule that
+describes what code should accept or refuse is checked by the same mind that wrote
+it, so it is checked for consistency rather than for behaviour, and consistency is
+exactly what a rule with a wrong case still has. Executing it against a stub found the
+wrong case in one run, twice in one evening - this and B's legitimate-case bug below.
+That is now a rule for this document rather than an anecdote: any design here that
+says what code should accept or refuse gets a throwaway implementation and a handful
+of cases run against it before it is believed, and the design is corrected from what
+the run shows, not from what the prose sounds like.
 
 **Acceptance criteria for A's commit, written down so they are not quietly dropped.**
 - The H02 exploit probe that exists today, which asserts refusal under two identities,
@@ -715,8 +767,14 @@ coming from the tips map:
   It is rewritten in A's commit to assert the refusal for the right reason - the
   checkpoint moved and came back - rather than kept as it is.
 - The tips entry is not rewritten by a repeated report of the same tip.
-- A store with no `tips` key is refused or re-observed deliberately, not crashed on.
-- The mutation in test 3 is run and its failure is quoted in the commit message.
+- A store with no `tips` key is refused or re-observed deliberately, not crashed on,
+  and the migration entry carries the instant of the report rather than the
+  generation's timestamp.
+- The mutation in test 3 is run and its failure is quoted in the commit message, and
+  the backdated variant in test 5 is run and its acceptance quoted with it.
+- The reviewer's design verdict on the amendment is recorded: NOT CLEAR as first
+  scaffolded, CLEAR with the fresh-timestamp amendment, subject to implementation
+  verification.
 
 **What a generation means after A, in one sentence, so no future reader mistakes
 bookkeeping for permission.** After A a generation is a record of what the gate
@@ -727,9 +785,11 @@ allow.
 
 **What this costs.** A commit that is the tip of two branches now needs the fresher
 clearance for both, which is conservative and, on a single-branch workflow, close to
-free. A store written under the old rule has no `tips` key; it is populated by
-re-observation, which costs one refused push and nothing else, and the generations
-it already holds stay readable.
+free. A store written under the old rule has no `tips` key; the first push that
+reports its current tip populates the entry and is refused for the clearance, so the
+cost is one review round - not one refused push, which is what this section said
+before the scaffold was run, and which is only true if the store's current tip and
+the destination's differ. The generations it already holds stay readable.
 
 ### B. A store-only commit may record its parent's clearance and nothing else
 
