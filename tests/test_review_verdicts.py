@@ -778,3 +778,30 @@ def test_a_credential_in_a_malformed_record_never_reaches_stderr(tmp_path):
     )
     assert result.returncode == 1
     assert "sekrit" not in result.stdout and "sekrit" not in result.stderr
+
+
+def test_the_only_thing_raised_is_the_refusal_type():
+    """One type, so a message cannot be built anywhere else.
+
+    This is the durable claim: every raise in these modules raises Refusal or its
+    SchemaRefusal subclass, and that constructor is the only place a message is
+    formatted. The value-level rule is checked by the digest test beside this one.
+    """
+    import ast
+
+    root = Path(__file__).resolve().parents[1]
+    allowed = {"Refusal", "SchemaRefusal"}
+    problems: list[str] = []
+    for name in ("review_verdicts.py", "store_schema.py", "push_gate.py"):
+        source = (root / "scripts" / name).read_text()
+        for node in ast.walk(ast.parse(source)):
+            if not isinstance(node, ast.Raise):
+                continue
+            exc = node.exc
+            if exc is None:
+                continue  # a bare re-raise of the refusal just caught
+            named = isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name)
+            if named and (exc.func.id in allowed or exc.func.id == "SystemExit"):
+                continue
+            problems.append(f"{name}:{node.lineno}: raises something else")
+    assert problems == [], problems

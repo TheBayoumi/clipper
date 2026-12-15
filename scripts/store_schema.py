@@ -21,8 +21,22 @@ from typing import Any
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
-class SchemaRefusal(Exception):
-    """A shape that is not the declared one."""
+class Refusal(Exception):
+    """The only thing this gate raises, and it formats its own message.
+
+    A message is a literal description plus fields. A field is shown as its digest
+    unless it is declared in SHOWN_EXACTLY, so showing a raw value is a decision
+    made here, once, rather than at a call site that could forget.
+    """
+
+    SHOWN_EXACTLY = frozenset({"store", "where", "path", "range", "instant", "count"})
+
+    def __init__(self, description: str, **fields: object) -> None:
+        super().__init__(describe(description, shown=self.SHOWN_EXACTLY, **fields))
+
+
+class SchemaRefusal(Refusal):
+    """A shape that is not the declared one. The same type, raised by the engine."""
 
 
 # --------------------------------------------------------------------------
@@ -89,82 +103,78 @@ def check(value: Any, spec: Any, where: str) -> None:
         return
     if kind == "ref":
         if not isinstance(value, str) or not valid_ref(value):
-            raise SchemaRefusal(f"{where}: {fingerprint(value)} is not a ref git accepts")
+            raise SchemaRefusal("is not a ref git accepts", where=where, value=value)
         return
     if kind == "literal":
         if value != spec["value"]:
-            raise SchemaRefusal(f"{where}: expected {spec['value']!r}, found {fingerprint(value)}")
+            raise SchemaRefusal("expected a literal", where=where, value=value)
         return
     if kind == "object":
         if not isinstance(value, dict):
-            raise SchemaRefusal(f"{where}: expected an object, found {type(value).__name__}")
+            raise SchemaRefusal("expected an object", where=where)
         declared = set(spec["required"]) | set(spec["optional"])
         unexpected = sorted(set(value) - declared)
         if unexpected:
             # A key can be data rather than a name - a destination URL used as a map
             # key can carry a token - so the diagnostic carries its fingerprint and
             # never the key itself.
-            shown = ", ".join(fingerprint(key) for key in unexpected)
-            raise SchemaRefusal(f"{where}: carries {shown}, which this schema does not declare")
+            keys = [fingerprint(key) for key in unexpected]
+            raise SchemaRefusal("carries keys this schema does not declare", where=where, keys=keys)
         missing = set(spec["required"]) - set(value)
         if missing:
-            raise SchemaRefusal(f"{where}: missing {sorted(missing)}")
+            raise SchemaRefusal("is missing declared keys", where=where, keys=sorted(missing))
         for key, sub in spec["fields"].items():
             if key in value:
                 check(value[key], sub, f"{where}.{key}")
         return
     if kind == "map":
         if not isinstance(value, dict):
-            raise SchemaRefusal(f"{where}: expected an object, found {type(value).__name__}")
+            raise SchemaRefusal("expected an object", where=where)
         for key, item in value.items():
             check(key, spec["key"], f"{where} key")
             check(item, spec["value"], f"{where}[key {fingerprint(key)}]")
         return
     if kind == "list":
         if not isinstance(value, list):
-            raise SchemaRefusal(f"{where}: expected a list, found {type(value).__name__}")
+            raise SchemaRefusal("expected a list", where=where)
         for index, item in enumerate(value):
             check(item, spec["item"], f"{where}[{index}]")
         return
     if kind == "str":
         if not isinstance(value, str):
-            raise SchemaRefusal(f"{where}: expected a string, found {type(value).__name__}")
+            raise SchemaRefusal("expected a string", where=where)
         if spec["nonblank"] and not value.strip():
-            raise SchemaRefusal(f"{where}: must not be blank")
+            raise SchemaRefusal("must not be blank", where=where)
         if spec["pattern"] is not None and not spec["pattern"].fullmatch(value):
-            raise SchemaRefusal(
-                f"{where}: {fingerprint(value)} does not match {spec['pattern'].pattern}"
-            )
+            raise SchemaRefusal("does not match its pattern", where=where, value=value)
         return
     if kind == "choice":
         if value not in spec["values"]:
             raise SchemaRefusal(
-                f"{where}: {fingerprint(value)} is not one of {', '.join(spec['values'])}"
+                f"is not one of {', '.join(spec['values'])}", where=where, value=value
             )
         return
     if kind == "int":
         if isinstance(value, bool) or not isinstance(value, int):
-            raise SchemaRefusal(f"{where}: expected an integer, found {type(value).__name__}")
+            raise SchemaRefusal("expected an integer", where=where)
         if spec["minimum"] is not None and value < spec["minimum"]:
-            raise SchemaRefusal(f"{where}: {fingerprint(value)} is below {spec['minimum']}")
+            raise SchemaRefusal("is below its minimum", where=where, value=value)
         return
     if kind == "bool":
         if not isinstance(value, bool):
-            raise SchemaRefusal(f"{where}: expected a boolean, found {type(value).__name__}")
+            raise SchemaRefusal("expected a boolean", where=where)
         return
     if kind == "timestamp":
         if not isinstance(value, str) or not value.strip():
-            raise SchemaRefusal(f"{where}: the timestamp is missing, so its instant is unknown")
+            raise SchemaRefusal("the timestamp is missing, so its instant is unknown", where=where)
         try:
             parsed = datetime.fromisoformat(value)
         except ValueError as exc:
-            raise SchemaRefusal(
-                f"{where}: {fingerprint(value)} is not an ISO 8601 timestamp"
-            ) from exc
+            raise SchemaRefusal("is not an ISO 8601 timestamp", where=where, value=value) from exc
         if parsed.tzinfo is None:
-            raise SchemaRefusal(f"{where}: {fingerprint(value)} carries no UTC offset")
+            raise SchemaRefusal("carries no UTC offset", where=where, value=value)
         return
-    raise SchemaRefusal(f"{where}: unknown schema kind {kind!r}")
+    raise SchemaRefusal("unknown schema kind", where=where, kind=kind)
 
 
 def valid_ref(ref: str) -> bool:
@@ -187,13 +197,9 @@ def valid_ref(ref: str) -> bool:
     return result.returncode == 0
 
 
-# The one value a person has to read as itself: a range of two commit ids, which are
-# fixed-width and cannot carry a credential. Every other value is a digest, and this
-# is the single place that exception is declared.
-SHOWN_EXACTLY = frozenset({"range"})
-
-
-def describe(description: str, **values: object) -> str:
+def describe(
+    description: str, shown: frozenset[str] | set[str] = frozenset(), **values: object
+) -> str:
     """The only way a message in this gate names a value.
 
     A caller passes the value; the builder decides how it is shown. That is what
@@ -202,13 +208,11 @@ def describe(description: str, **values: object) -> str:
     """
     if not values:
         return description
-    shown = []
+    parts = []
     for name, value in values.items():
         label = name.replace("_", " ")
-        shown.append(
-            f"{label} {value}" if name in SHOWN_EXACTLY else f"{label} {fingerprint(value)}"
-        )
-    return f"{description} ({', '.join(shown)})"
+        parts.append(f"{label} {value}" if name in shown else f"{label} {fingerprint(value)}")
+    return f"{description} ({', '.join(parts)})"
 
 
 def fingerprint(value: object) -> str:

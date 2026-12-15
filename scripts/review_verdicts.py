@@ -46,6 +46,7 @@ from typing import Any
 
 from scripts.store_schema import (
     SHA256_RE,
+    Refusal,
     SchemaRefusal,
     boolean,
     choice,
@@ -95,10 +96,6 @@ SECTIONS = ("verdicts", "observations", "freeze")
 
 LOCK_TIMEOUT_SECONDS = 5.0
 LOCK_POLL_SECONDS = 0.05
-
-
-class Refusal(Exception):
-    """A refusal that names what is missing."""
 
 
 # --------------------------------------------------------------------------
@@ -175,13 +172,13 @@ def instant(value: object, *, where: str) -> datetime:
     the same reason: it would be compared as though its offset were zero.
     """
     if not isinstance(value, str) or not value.strip():
-        raise Refusal(f"{where}: the timestamp is missing, so its instant is unknown")
+        raise Refusal("the timestamp is missing, so its instant is unknown", where=where)
     try:
         parsed = datetime.fromisoformat(value)
     except ValueError as exc:
-        raise Refusal(f"{where}: {fingerprint(value)} is not an ISO 8601 timestamp") from exc
+        raise Refusal("is not an ISO 8601 timestamp", where=where, value=value) from exc
     if parsed.tzinfo is None:
-        raise Refusal(f"{where}: {fingerprint(value)} carries no UTC offset")
+        raise Refusal("carries no UTC offset", where=where, value=value)
     return parsed
 
 
@@ -260,15 +257,19 @@ def transaction(store: Path) -> Iterator[dict[str, Any]]:
 def validate(store: Path, data: dict[str, Any]) -> None:
     """The complete schema check, for a store that is about to be written."""
     if data.get("schema") != SCHEMA:
-        raise Refusal(f"{store}: refusing to write schema {fingerprint(data.get('schema'))}")
+        raise Refusal(
+            "refusing to write a schema this gate does not read",
+            store=store,
+            schema=data.get("schema"),
+        )
     _schema(store, data, STORE_SPEC, "store")
     verdicts = data.get("verdicts")
     if not isinstance(verdicts, dict):
-        raise Refusal(f"{store}: verdicts is not an object")
+        raise Refusal("verdicts is not an object", store=store)
     _validate_verdicts(store, verdicts)
     observations = data.get("observations")
     if not isinstance(observations, dict):
-        raise Refusal(f"{store}: observations is not an object")
+        raise Refusal("observations is not an object", store=store)
     _validate_observations(store, observations)
     _validate_freeze(store, data.get("freeze"))
 
@@ -297,17 +298,17 @@ def load(store: Path) -> dict[str, Any]:
     try:
         raw = store.read_text()
     except (OSError, UnicodeDecodeError) as exc:
-        raise Refusal(f"cannot read {store}: {exc}") from exc
+        raise Refusal("cannot read the store", store=store, error=exc) from exc
     try:
         data = json.loads(raw, object_pairs_hook=_no_duplicate_keys)
     except json.JSONDecodeError as exc:
-        raise Refusal(f"{store} is not valid JSON: {exc}") from exc
+        raise Refusal("is not valid JSON", store=store, error=exc) from exc
     if not isinstance(data, dict):
-        raise Refusal(f"{store} is not a JSON object")
+        raise Refusal("is not a JSON object", store=store)
     schema = data.get("schema")
     if schema != SCHEMA:
         raise Refusal(
-            f"{store} has schema {fingerprint(schema)}; this gate reads schema {SCHEMA}. "
+            f"has schema {fingerprint(schema)}; this gate reads schema {SCHEMA}. "
             "Run the migration; the gate does not migrate on its own"
         )
     # The root is checked like any other section: a store with `freze` for `freeze`
@@ -339,7 +340,7 @@ def _validate_verdicts(store: Path, verdicts: dict[str, Any]) -> None:
 
 def _validate_observations(store: Path, observations: object) -> None:
     if not isinstance(observations, dict):
-        raise Refusal(f"{store}: observations is not an object")
+        raise Refusal("observations is not an object", store=store)
     _schema(store, observations, STORE_SPEC["fields"]["observations"], "observations")
     generations = observations["generations"]
     current: dict[tuple[str, str], int] = {}
@@ -400,13 +401,13 @@ def _validate_freeze(store: Path, freeze: object) -> None:
         )
     if freeze["state"] == "open":
         if "reason" not in freeze or "opened_at" not in freeze:
-            raise Refusal(f"{store}: an open freeze has no reason or no opening instant")
+            raise Refusal("an open freeze has no reason or no opening instant", store=store)
         if not freeze["reason"].strip():
             # `open_freeze` refuses a blank reason; a store written by hand could
             # otherwise block every push with nothing to say about why.
-            raise Refusal(f"{store}: an open freeze has a blank reason")
+            raise Refusal("an open freeze has a blank reason", store=store)
     elif "closed_at" not in freeze:
-        raise Refusal(f"{store}: a closed freeze has no closing instant")
+        raise Refusal("a closed freeze has no closing instant", store=store)
 
 
 def _schema(store: Path, value: object, spec: object, where: str) -> None:
@@ -477,7 +478,7 @@ def missing(store: Path, shas: str | list[str], phase: str = "pre_push") -> list
     wanted = [shas] if isinstance(shas, str) else list(shas)
     for sha in wanted:
         if not SHA_RE.fullmatch(sha):
-            raise Refusal(f"{fingerprint(sha)} is not a full 40-character commit SHA")
+            raise Refusal("is not a full 40-character commit SHA", sha=sha)
     data = load(store)
     absent: list[str] = []
     for reviewer in REVIEWERS:
@@ -496,7 +497,7 @@ def missing_in(data: dict[str, Any], shas: str | list[str], phase: str = "pre_pu
     wanted = [shas] if isinstance(shas, str) else list(shas)
     for sha in wanted:
         if not SHA_RE.fullmatch(sha):
-            raise Refusal(f"{fingerprint(sha)} is not a full 40-character commit SHA")
+            raise Refusal("is not a full 40-character commit SHA", sha=sha)
     absent: list[str] = []
     for reviewer in REVIEWERS:
         for sha in wanted:
@@ -567,7 +568,7 @@ def require_clear_after(store: Path, sha: str, phase: str, observed_at: str) -> 
 def require_clear_after_in(data: dict[str, Any], sha: str, phase: str, observed_at: str) -> None:
     """P2's clearance test, on data already in a transaction."""
     if not SHA_RE.fullmatch(sha):
-        raise Refusal(f"{fingerprint(sha)} is not a full 40-character commit SHA")
+        raise Refusal("is not a full 40-character commit SHA", sha=sha)
     threshold = instant(observed_at, where=f"the observation of {sha}")
     now = datetime.now(UTC)
     absent: list[str] = []
@@ -605,16 +606,16 @@ def record(
 ) -> dict[str, Any]:
     """Record one reviewer's verdict for one commit, in one transaction."""
     if not SHA_RE.fullmatch(sha):
-        raise Refusal(f"{fingerprint(sha)} is not a full 40-character commit SHA")
+        raise Refusal("is not a full 40-character commit SHA", sha=sha)
     if reviewer not in REVIEWERS:
         raise Refusal(
             f"{fingerprint(reviewer)} is not one of the required reviewers: "
             + ", ".join(f"{k} ({v})" for k, v in REVIEWERS.items())
         )
     if verdict not in VERDICTS:
-        raise Refusal(f"verdict {fingerprint(verdict)} is not one of {', '.join(VERDICTS)}")
+        raise Refusal(f"verdict is not one of {', '.join(VERDICTS)}", verdict=verdict)
     if phase not in PHASES:
-        raise Refusal(f"phase {fingerprint(phase)} is not one of {', '.join(PHASES)}")
+        raise Refusal(f"phase is not one of {', '.join(PHASES)}", phase=phase)
     if not source.strip():
         raise Refusal("a verdict needs a source: the thread, run or review it came from")
     row: dict[str, Any] = {
@@ -665,7 +666,7 @@ def observe_generation(
     says what the push proposes, never what the destination holds.
     """
     if reported_tip is not None and not SHA_RE.fullmatch(reported_tip):
-        raise Refusal(f"{fingerprint(reported_tip)} is not a full 40-character commit SHA")
+        raise Refusal("is not a full 40-character commit SHA", sha=reported_tip)
     if True:
         generations = data["observations"]["generations"]
         current = current_generation(data, destination, ref)
@@ -755,7 +756,7 @@ def open_freeze(store: Path, reason: str, scope: str) -> dict[str, Any]:
     if not reason.strip():
         raise Refusal("a freeze needs a reason: what overall review is reading the branch")
     if scope != "*" and not valid_ref(scope):
-        raise Refusal(f"freeze scope {fingerprint(scope)} is neither * nor a full ref")
+        raise Refusal("freeze scope is neither * nor a ref git accepts", scope=scope)
     with transaction(store) as data:
         existing = freeze_status(data)
         if existing is not None:
@@ -801,7 +802,7 @@ def migrate(store: Path) -> dict[str, int]:
     enforcement evidence, so nothing the gate needs is lost.
     """
     if not store.exists():
-        raise Refusal(f"no store at {store} to migrate")
+        raise Refusal("there is no store to migrate", store=store)
     with locked(store):
         return _migrate_locked(store)
 
@@ -810,11 +811,11 @@ def _migrate_locked(store: Path) -> dict[str, int]:
     try:
         raw = json.loads(store.read_text(), object_pairs_hook=_no_duplicate_keys)
     except (OSError, UnicodeDecodeError) as exc:
-        raise Refusal(f"cannot read {store}: {exc}") from exc
+        raise Refusal("cannot read the store", store=store, error=exc) from exc
     except json.JSONDecodeError as exc:
-        raise Refusal(f"{store} is not valid JSON: {exc}") from exc
+        raise Refusal("is not valid JSON", store=store, error=exc) from exc
     if not isinstance(raw, dict):
-        raise Refusal(f"{store} is not a JSON object")
+        raise Refusal("is not a JSON object", store=store)
     if raw.get("schema") == SCHEMA:
         # Already current: validate and leave it alone. An administrative command
         # must not be able to empty a healthy store.
@@ -868,7 +869,7 @@ def _commits_in_range(base: str, tip: str, repo: str | None) -> list[str]:
     if result.returncode != 0:
         # P5: a refusal names the range and nothing git said about it. Git's own
         # diagnostics can quote a path, a URL or a remote, and this message is printed.
-        raise Refusal(f"cannot enumerate {base}..{tip}")
+        raise Refusal("cannot enumerate the range", range=f"{base}..{tip}")
     commits = [line.strip() for line in result.stdout.split("\n") if line.strip()]
     if tip not in commits:
         commits.append(tip)
@@ -895,13 +896,13 @@ def record_range(
     """
     commits = _commits_in_range(base, tip, repo)
     if not commits:
-        raise Refusal(f"{base}..{tip} introduces no commit")
+        raise Refusal("the range introduces no commit", range=f"{base}..{tip}")
     if reviewer not in REVIEWERS:
-        raise Refusal(f"{fingerprint(reviewer)} is not one of the required reviewers")
+        raise Refusal("is not one of the required reviewers", reviewer=reviewer)
     if verdict not in VERDICTS:
-        raise Refusal(f"verdict {fingerprint(verdict)} is not one of {', '.join(VERDICTS)}")
+        raise Refusal(f"verdict is not one of {', '.join(VERDICTS)}", verdict=verdict)
     if phase not in PHASES:
-        raise Refusal(f"phase {fingerprint(phase)} is not one of {', '.join(PHASES)}")
+        raise Refusal(f"phase is not one of {', '.join(PHASES)}", phase=phase)
     if not source.strip():
         raise Refusal("a verdict needs a source: the thread, run or review it came from")
     stamp = _now()

@@ -92,14 +92,10 @@ def parse_records(text: str) -> list[Record]:
     body = text[:-1] if text.endswith("\n") else text
     for line in body.split("\n"):
         if not line.strip():
-            raise Refusal(
-                f"malformed pre-push record, expected 4 non-empty fields: {_digest(line)}"
-            )
+            raise Refusal("malformed pre-push record, expected 4 non-empty fields", line=line)
         parts = line.split(" ")
         if len(parts) != 4 or any(not field for field in parts):
-            raise Refusal(
-                f"malformed pre-push record, expected 4 non-empty fields: {_digest(line)}"
-            )
+            raise Refusal("malformed pre-push record, expected 4 non-empty fields", line=line)
         local_ref, local_sha, remote_ref, remote_sha = parts
         if not remote_ref.startswith("refs/"):
             raise Refusal(
@@ -120,10 +116,7 @@ def parse_records(text: str) -> list[Record]:
         if deletion_marker and local_sha != ZERO_SHA:
             raise Refusal("a (delete) record must carry an all-zero local sha")
         if local_sha == ZERO_SHA and not deletion_marker:
-            raise Refusal(
-                "an all-zero local sha must be marked (delete); this record says "
-                f"{_digest(local_ref)}"
-            )
+            raise Refusal("an all-zero local sha must be marked (delete)", local_ref=local_ref)
         if remote_ref in seen:
             raise Refusal(
                 describe(
@@ -391,10 +384,10 @@ def commit_parents(sha: str, repo: str | None) -> list[str]:
     """The parents of one commit. A failure is a refusal, never an empty list."""
     result = _git(repo, "rev-list", "--parents", "-n", "1", sha)
     if result.returncode != 0:
-        raise Refusal(f"push refused: cannot read the parents of {sha}")
+        raise Refusal("push refused: cannot read the parents of a commit", sha=sha)
     fields = result.stdout.split()
     if not fields or fields[0] != sha:
-        raise Refusal(f"push refused: cannot read the parents of {sha}")
+        raise Refusal("push refused: cannot read the parents of a commit", sha=sha)
     return fields[1:]
 
 
@@ -415,7 +408,10 @@ def introduced_commits(
     if remote_sha is not None:
         result = _git(repo, "rev-list", f"{remote_sha}..{local_sha}")
         if result.returncode != 0:
-            raise Refusal(f"push refused: cannot enumerate the range {remote_sha}..{local_sha}")
+            raise Refusal(
+                "push refused: cannot enumerate the range",
+                range=f"{remote_sha}..{local_sha}",
+            )
         commits = [line.strip() for line in result.stdout.split("\n") if line.strip()]
     else:
         # A created ref introduces everything it can reach that the destination's
@@ -427,7 +423,7 @@ def introduced_commits(
             argv += ["--not", *subtract]
         result = _git(repo, *argv)
         if result.returncode != 0:
-            raise Refusal(f"push refused: cannot enumerate the history of {local_sha}")
+            raise Refusal("push refused: cannot enumerate the history", range=local_sha)
         commits = [line.strip() for line in result.stdout.split("\n") if line.strip()]
     if local_sha not in commits:
         commits.append(local_sha)
@@ -457,7 +453,10 @@ def changed_paths(base: str, sha: str, repo: str | None) -> list[str]:
     if result.returncode != 0:
         # P5: git's own diagnostics are never forwarded. They can carry a URL, and
         # a URL can carry a token; the refusal names the range and nothing else.
-        raise Refusal(f"push refused: cannot read the tree difference {base}..{sha}")
+        raise Refusal(
+            "push refused: cannot read the tree difference",
+            range=f"{base}..{sha}",
+        )
     return [part.decode("utf-8", "replace") for part in result.stdout.split(b"\0") if part]
 
 
