@@ -192,6 +192,28 @@ has no remote ref to compare against here.
 The book gate below stays separate. It needs the `niche-models` extra and runs
 for minutes, and CI does not run it either.
 
+First run of the gate, on 4f113242, tree clean:
+
+- Steps 1 to 9 green in 7 seconds: `ruff check .` clean over 470 files,
+  `ruff format --check .` clean, `mypy` clean over 111 source files, no
+  shadowed definitions in 378 modules, 3 integrity tests passed, node three.js
+  and the render measurement green (genuine 0.5 against static 0, 334 sampled).
+- The GPU-driving script coverage floor is green: 60 tests passed, 64% total
+  against the 60.84 floor.
+- The package suite was not run to completion locally. A full serial run takes
+  longer than the two-minute command box this work runs in; the first quarter of
+  the files reached 91% with no failure before the box cut it off. A cut-off run
+  is not a pass, so the suite verdict for this tree is CI's, on the same commit.
+
+One real finding came out of that first run, and it is the same class of error
+as the lint gap. `tests/test_book_modal_cpu_launcher.py` spawns a child with a
+bare `python`. Here `python` resolved to a compat shim outside the venv, so the
+child died on a missing import and the test failed; on a CI runner `python` is
+the setup-python interpreter with the dev extra installed, so the same test
+passes. The gate now puts the venv first on `PATH`, which makes a bare `python`
+mean what it means on the runner. A local gate that reports a failure CI cannot
+see is as wrong as one that misses a failure CI can see.
+
 ## The book gate
 
 The book tests are 129 files plus `tests/test_book_modal_cpu_launcher.py`. They
