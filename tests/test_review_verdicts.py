@@ -8,6 +8,7 @@ so the ones that matter were run against the unfixed code first.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
@@ -16,6 +17,8 @@ from pathlib import Path
 import pytest
 
 from scripts.review_verdicts import (
+    REQUIRED_REVIEWERS,
+    REVIEWER_SET_DECISION,
     REVIEWERS,
     SCHEMA,
     Refusal,
@@ -27,6 +30,8 @@ from scripts.review_verdicts import (
     record_range,
     require_clear,
     require_clear_after,
+    resolve_range,
+    save,
     transaction,
 )
 
@@ -183,14 +188,31 @@ def test_a_verdict_stamped_in_the_future_does_not_count(tmp_path):
 # ---------------------------------------------------------------- verdicts
 
 
-def test_both_reviewers_clear_permits_and_one_missing_names_it(tmp_path):
+def test_the_required_reviewer_is_the_one_that_has_to_clear(tmp_path):
     store = tmp_path / "v.json"
-    record(store, SHA, "chatgpt_web", "CLEAR", source="thread")
     with pytest.raises(Refusal) as refused:
         require_clear(store, SHA)
-    assert "open-code-review" in str(refused.value)
-    record(store, SHA, "open_code_review", "CLEAR", source="ocr run")
+    assert "ChatGPT web" in str(refused.value)
+    record(store, SHA, "chatgpt_web", "CLEAR", source="thread")
     require_clear(store, SHA)
+
+
+def test_a_reviewer_the_policy_does_not_require_cannot_clear_the_gate(tmp_path):
+    """Its quota was spent, not its findings accepted: the gate still waits."""
+    store = tmp_path / "v.json"
+    record(store, SHA, "open_code_review", "CLEAR", source="ocr run")
+    with pytest.raises(Refusal, match="ChatGPT web"):
+        require_clear(store, SHA)
+
+
+def test_the_required_set_is_one_reviewer_by_the_owners_instruction():
+    """Two, hardcoded at his instruction; one now, at his later instruction."""
+    assert REQUIRED_REVIEWERS == ("chatgpt_web",)
+    assert set(REQUIRED_REVIEWERS) <= set(REVIEWERS)
+    decision = REVIEWER_SET_DECISION
+    assert decision["decided_at"] == "2026-12-15T11:10:12+02:00"
+    assert "quota" in decision["words"] and "quota" in decision["reason"]
+    assert decision["revisit_when"].startswith("the owner says his ChatGPT plan window has reset")
 
 
 def test_a_not_clear_after_a_clear_blocks(tmp_path):
@@ -223,10 +245,10 @@ def test_every_commit_in_a_range_needs_its_own_row(tmp_path):
     store = tmp_path / "v.json"
     commits = record_range(store, base, tip, "chatgpt_web", "CLEAR", "range read", repo=str(repo))
     assert len(commits) == 1 and tip in commits
-    with pytest.raises(Refusal):
-        require_clear(store, commits)  # only one reviewer so far
-    record_range(store, base, tip, "open_code_review", "CLEAR", "range read", repo=str(repo))
     require_clear(store, commits)
+    record_range(store, base, tip, "chatgpt_web", "NOT CLEAR", "second read", repo=str(repo))
+    with pytest.raises(Refusal):
+        require_clear(store, commits)
 
 
 def test_a_range_that_introduces_nothing_still_records_the_tip(tmp_path):
@@ -842,6 +864,7 @@ def test_a_closed_freeze_keeps_its_history(tmp_path):
         "state": "closed",
         "scope": "*",
         "closed_at": "2026-12-15T00:00:00+00:00",
+        "note": "closed after the gate cleared",
     }
     _write(store, data)
     with pytest.raises(Refusal, match="lost the history"):
@@ -880,3 +903,91 @@ def test_a_grafted_range_cannot_be_recorded(tmp_path):
     with pytest.raises(Refusal, match="cannot be proved"):
         record_range(store, first, second, sorted(REVIEWERS)[0], "CLEAR", "thread", repo=str(repo))
     assert not store.exists()
+
+
+def test_a_closed_freeze_needs_a_closing_note(tmp_path):
+    """I12: closing without saying why leaves the record of the block unreadable."""
+    store = tmp_path / "v.json"
+    data = _minimal()
+    data["freeze"] = {
+        "state": "closed",
+        "scope": "*",
+        "reason": "reviewers disagree",
+        "opened_at": "2026-12-15T00:00:00+00:00",
+        "closed_at": "2026-12-15T01:00:00+00:00",
+        "note": "  ",
+    }
+    _write(store, data)
+    with pytest.raises(Refusal, match="no closing note"):
+        load(store)
+
+
+def test_a_closed_freeze_keeps_a_usable_reason(tmp_path):
+    """A reason that is only whitespace is the same gap as a missing one."""
+    store = tmp_path / "v.json"
+    data = _minimal()
+    data["freeze"] = {
+        "state": "closed",
+        "scope": "*",
+        "reason": "   ",
+        "opened_at": "2026-12-15T00:00:00+00:00",
+        "closed_at": "2026-12-15T01:00:00+00:00",
+        "note": "closed after the gate cleared",
+    }
+    _write(store, data)
+    with pytest.raises(Refusal, match="blank reason"):
+        load(store)
+
+
+def test_a_store_that_cannot_be_written_is_a_refusal(tmp_path):
+    """I15: no filesystem failure on the write path escapes as a traceback."""
+    if os.geteuid() == 0:
+        pytest.skip("root ignores directory permissions")
+    store = tmp_path / "locked" / "v.json"
+    store.parent.mkdir()
+    store.parent.chmod(0o500)
+    try:
+        with pytest.raises(Refusal, match="cannot be written"):
+            save(store, _minimal())
+    finally:
+        store.parent.chmod(0o700)
+
+
+def test_a_recorded_range_persists_the_set_it_showed(tmp_path):
+    """I13: the set is resolved once and persisted as that set, not re-enumerated."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = ["git", "-C", str(repo)]
+    subprocess.run([*git, "init", "-q", "-b", "main"], check=True, capture_output=True)
+    subprocess.run([*git, "config", "user.email", "t@example.invalid"], check=True)
+    subprocess.run([*git, "config", "user.name", "t"], check=True)
+    (repo / "a").write_text("a\n")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "one"], check=True, capture_output=True)
+    base = subprocess.run(
+        [*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    (repo / "a").write_text("b\n")
+    subprocess.run([*git, "commit", "-qam", "two"], check=True, capture_output=True)
+    middle = subprocess.run(
+        [*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    (repo / "a").write_text("c\n")
+    subprocess.run([*git, "commit", "-qam", "three"], check=True, capture_output=True)
+    tip = subprocess.run(
+        [*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    assert resolve_range(base, tip, str(repo)) == [tip, middle]
+
+    store = tmp_path / "v.json"
+    record_range(
+        store,
+        base,
+        tip,
+        sorted(REVIEWERS)[0],
+        "CLEAR",
+        "range read",
+        repo=str(repo),
+        resolved=[tip],
+    )
+    assert list(load(store)["verdicts"]) == [tip]

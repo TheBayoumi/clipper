@@ -77,11 +77,32 @@ SCHEMA = 2
 # drops it and nothing else it does not recognise.
 LEGACY_METADATA_KEY = "push_confirmations"
 
-# Two, hardcoded at his instruction - "update the hardcoded rule for 2 reviewer
-# instead of 3, and no exceptions", phonemsg-01M9W3ZMZ8S6HMNSR4EM6XJZZW.
+# The reviewers this gate knows how to record. Recording a verdict from either is
+# always allowed: a reviewer that ran is history, whatever the current policy asks
+# for.
 REVIEWERS: dict[str, str] = {
     "chatgpt_web": "ChatGPT web",
     "open_code_review": "open-code-review",
+}
+
+# What this push must be cleared by. It was two, hardcoded at the owner's
+# instruction - "update the hardcoded rule for 2 reviewer instead of 3, and no
+# exceptions", phonemsg-01M9W3ZMZ8S6HMNSR4EM6XJZZW - and it is one now at the
+# owner's later instruction, recorded below. Adding a reviewer back is this one
+# line; the decision record says when to revisit it.
+REQUIRED_REVIEWERS: tuple[str, ...] = ("chatgpt_web",)
+
+REVIEWER_SET_DECISION: dict[str, str] = {
+    "decided_at": "2026-12-15T11:10:12+02:00",
+    "decided_by": "the owner, relayed by main in an agent message",
+    "words": (
+        "the ChatGPT plan quota is finished, so go back to ChatGPT web only. Stop all ocr attempts."
+    ),
+    "reason": (
+        "the second reviewer's plan quota is exhausted, so it did not review this "
+        "commit; no finding of its was accepted, waived or dismissed by this"
+    ),
+    "revisit_when": ("the owner says his ChatGPT plan window has reset; he has not given the date"),
 }
 
 VERDICTS = ("CLEAR", "NOT CLEAR")
@@ -418,12 +439,16 @@ def _validate_freeze(store: Path, freeze: object) -> None:
     if freeze["state"] == "closed":
         # The history is the record of why pushes were blocked: a closed freeze that
         # has lost its scope, reason or opening instant is not history, it is a gap.
+        if not str(freeze.get("note", "")).strip():
+            raise Refusal("a closed freeze has no closing note", store=store)
         for field in ("reason", "opened_at"):
             if field not in freeze:
                 raise Refusal(
                     "a closed freeze has lost the history of why it was opened",
                     store=store,
                 )
+        if not str(freeze.get("reason", "")).strip():
+            raise Refusal("a closed freeze has a blank reason", store=store)
 
 
 def _schema(store: Path, value: object, spec: object, where: str) -> None:
@@ -442,7 +467,12 @@ def save(store: Path, data: dict[str, Any]) -> None:
     """
     validate(store, data)
     store.parent.mkdir(parents=True, exist_ok=True)
-    handle, temp_name = tempfile.mkstemp(dir=str(store.parent), prefix=store.name, suffix=".tmp")
+    try:
+        handle, temp_name = tempfile.mkstemp(
+            dir=str(store.parent), prefix=store.name, suffix=".tmp"
+        )
+    except OSError as exc:
+        raise Refusal("the store cannot be written", store=store, error=exc) from exc
     try:
         with os.fdopen(handle, "w") as stream:
             stream.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
@@ -501,7 +531,7 @@ def missing(store: Path, shas: str | list[str], phase: str = "pre_push") -> list
             raise Refusal("is not a full 40-character commit SHA", sha=sha)
     data = load(store)
     absent: list[str] = []
-    for reviewer in REVIEWERS:
+    for reviewer in REQUIRED_REVIEWERS:
         for sha in wanted:
             rows = _rows(store, data, sha, reviewer, phase)
             newest = latest(rows, where=f"{store}: {sha}/{reviewer}")
@@ -519,7 +549,7 @@ def missing_in(data: dict[str, Any], shas: str | list[str], phase: str = "pre_pu
         if not SHA_RE.fullmatch(sha):
             raise Refusal("is not a full 40-character commit SHA", sha=sha)
     absent: list[str] = []
-    for reviewer in REVIEWERS:
+    for reviewer in REQUIRED_REVIEWERS:
         for sha in wanted:
             entry = data.get("verdicts", {}).get(sha, {})
             rows = [
@@ -592,7 +622,7 @@ def require_clear_after_in(data: dict[str, Any], sha: str, phase: str, observed_
     threshold = instant(observed_at, where=f"the observation of {sha}")
     now = datetime.now(UTC)
     absent: list[str] = []
-    for reviewer in REVIEWERS:
+    for reviewer in REQUIRED_REVIEWERS:
         entry = data.get("verdicts", {}).get(sha, {})
         rows = [
             row
@@ -931,6 +961,15 @@ def _commits_in_range(base: str, tip: str, repo: str | None) -> list[str]:
     return commits
 
 
+def resolve_range(base: str, tip: str, repo: str | None) -> list[str]:
+    """The commit set a range resolves to, before anything is recorded.
+
+    The reviewer approves this set, so it is resolved once, shown, and then
+    persisted as the same set - never re-enumerated after the fact.
+    """
+    return _commits_in_range(base, tip, repo)
+
+
 def record_range(
     store: Path,
     base: str,
@@ -942,6 +981,7 @@ def record_range(
     effort: str | None = None,
     phase: str = "pre_push",
     repo: str | None = None,
+    resolved: list[str] | None = None,
 ) -> list[str]:
     """Record one verdict per commit in the range, in one transaction.
 
@@ -949,7 +989,7 @@ def record_range(
     they read, and the gate never reconstructs the range afterwards: it reads
     per-commit rows.
     """
-    commits = _commits_in_range(base, tip, repo)
+    commits = resolved if resolved is not None else _commits_in_range(base, tip, repo)
     if not commits:
         raise Refusal("the range introduces no commit", range=f"{base}..{tip}")
     if reviewer not in REVIEWERS:
@@ -1026,7 +1066,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"recorded {args.reviewer}={row['verdict']} for {args.sha}")
             return 0
         if args.command == "record-range":
-            commits = record_range(
+            commits = resolve_range(args.base, args.tip, args.repo)
+            print(f"{args.base}..{args.tip} resolves to {len(commits)} commit(s):")
+            for sha in commits:
+                print(f"  {sha}")
+            record_range(
                 args.store,
                 args.base,
                 args.tip,
@@ -1037,10 +1081,9 @@ def main(argv: list[str] | None = None) -> int:
                 args.effort,
                 args.phase,
                 args.repo,
+                resolved=commits,
             )
-            print(f"recorded {args.reviewer}={args.verdict} for {len(commits)} commit(s)")
-            for sha in commits:
-                print(f"  {sha}")
+            print(f"recorded {args.reviewer}={args.verdict} for exactly that set")
             return 0
         if args.command == "migrate":
             counts = migrate(args.store)

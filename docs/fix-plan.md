@@ -400,3 +400,34 @@ The job now installs `.[dev]` and then `modal==1.5.5` on its own, and the
 
 There has been no green CI on this branch since 11a58cbf. A branch that has never
 had a green run is not one whose suites have been verified by anything but us.
+
+## The required set is one reviewer now, at his later instruction
+
+Superseding the section above, 15 December 2026, relayed by main at
+11:10:12+02:00: "the ChatGPT plan quota is finished, so go back to ChatGPT web
+only. Stop all ocr attempts."
+
+The required set for this push is ChatGPT web alone. The reason is the second
+reviewer's quota being spent on his plan, not its findings being acceptable: it
+never read the commit it is missing from, so nothing of its was accepted, waived
+or dismissed here. Revisit when he says the plan's window has reset; he has not
+given the date. Adding a reviewer back is one line, REQUIRED_REVIEWERS in
+scripts/review_verdicts.py, and REVIEWER_SET_DECISION beside it carries the
+words, the reason and the revisit condition, asserted by
+test_the_required_set_is_one_reviewer_by_the_owners_instruction.
+
+## What the gate suite being green does not cover
+
+The gate's own suites (tests/test_push_gate.py, tests/test_review_verdicts.py,
+tests/test_repository_integrity.py) run in about fifteen seconds and are green at
+every commit here. The whole tests/ tree, 263 test files, does not fit inside a
+single run: a per-file pass reached 28 of them before the run budget ran out, so
+every commit on this branch carries an unverified remainder rather than a green
+repository.
+
+The two files that did fail in that partial pass, tests/test_book_modal_cpu_launcher.py
+(test_real_child_cli_proves_source_pin_before_remote_compaction) and
+tests/test_book_public_rehearsal.py, were run at 73e7deb, at c766dc1 and at the
+last accepted Stage 6 tip 45ba27df: the first fails identically at all three, so it
+predates this work, and the second passes at all three (its earlier failure was not
+reproducible and is recorded as such, not as fixed).
