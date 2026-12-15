@@ -339,3 +339,74 @@ asserts that no command it ran received any part of the destination string.
 
 Each was applied to the file, the named test run, and the file restored from a
 copy with the restore verified by sha256.
+
+## Review rounds and their findings, 15 December 2026
+
+The design took five rounds to accept: 10 findings, then 4, then 3, then 1, then
+0. Each round closed a class, which is why it converged.
+
+The implementation has taken ten rounds - six from the ChatGPT web review and four
+from open-code-review after the cut, plus three before it:
+
+| Round | Reviewer | Commit | Findings |
+| before the cut, pass 1 | open-code-review | 5f55715 | 15 |
+| before the cut, pass 2 | open-code-review | 5f55715 | 16 |
+| before the cut, pass 3 | open-code-review | 5f55715 | 23 |
+| implementation 1 | ChatGPT web | 19c5292 | 11 (I01-I11) |
+| implementation 2 | ChatGPT web | 88d859d | 6 closed, 5 partial, 1 new P1 |
+| implementation 3 | ChatGPT web | b84c157 | 6 closed, 5 partial, 1 open P1 |
+| implementation 4 | open-code-review | b84c157 | 23 (11 high) |
+| implementation 5 | ChatGPT web | cb3fd30 | 2 P1, 7 P2 |
+| implementation 6 | open-code-review | cb3fd30 | 13 (7 high) |
+| implementation 7 | ChatGPT web | 004d127 | 2 P1, 7 P2 |
+| implementation 8 | open-code-review | 004d127 | 4 (all high) |
+| implementation 9 | ChatGPT web | c71b37a | 2 P1, 7 P2 (one P1 recurring) |
+| implementation 10 | open-code-review | c71b37a | 4 (1 high, 2 medium, 1 low) |
+
+The design converged because each round closed a class. The implementation has
+been closing instances, and every round since the cut has found a fresh instance
+of three classes:
+
+1. a value escaping into a diagnostic - found in six separate rounds, at six
+   separate call sites, and still found once more by the review's own
+   counterexample after a hand-written structural test was added;
+2. a component of a destination identity normalised without asking whether it is
+   case- or presence-bearing - the fragment, the empty fragment, the pathless
+   query, the IPv6 zone, the insteadOf second rewrite, the bare promisor key;
+3. a refusal that returns before the record it was supposed to keep - I02, then
+   the ancestry path, then the malformed-ref path.
+
+The last four commits close each of those by construction rather than at a call
+site: git is the ref authority, the observation pass is the hook's first step, and
+one builder decides how a message shows a value.
+
+## Mutation evidence, the rounds after cb3fd30
+
+Each line was applied to the file, the named test run, and the file restored from
+a copy with the restore verified by sha256. The bytecode cache is cleared before
+both the mutated and the restored run: a restore that leaves stale bytecode made
+two tests fail against a correct source on 15 December, which is recorded here
+because it is the reason that step exists.
+
+| Commit | Mutation | Test |
+| 02bce42 | alias expansion applied to the hook's argument again | test_a_two_step_alias_chain_cannot_merge_two_destinations |
+| 02bce42 | empty fragment and query stripped | test_an_empty_fragment_still_separates_two_file_urls |
+| 02bce42 | a failed clone-settings probe tolerated | test_a_failed_clone_settings_probe_refuses |
+| 02bce42 | a graft path git will not name tolerated | test_a_graft_path_git_will_not_name_refuses |
+| 02bce42 | the observation pass moved after ancestry | test_a_shallow_refusal_still_records_what_git_reported |
+| 76f37ac | the root schema not applied in load | test_a_store_with_an_undeclared_top_level_key_is_refused |
+| 76f37ac | a missing section filled in | test_an_existing_store_missing_a_section_is_refused |
+| 76f37ac | keys printed verbatim | test_a_diagnostic_never_prints_the_value_it_rejected |
+| 004d127 | IPv6 brackets not handled | test_a_bracketed_ipv6_destination_is_read |
+| 004d127 | promisor=false read as enabled | test_a_promisor_setting_that_is_off_does_not_block_a_push |
+| 004d127 | refs/ requirement dropped | test_an_observation_needs_a_full_ref |
+| 004d127 | blank freeze reason accepted | test_a_blank_freeze_reason_is_refused |
+| 004d127 | the script path bootstrap removed | test_the_store_runs_as_a_script |
+| c71b37a | bare promisor key read as off | test_a_bare_promisor_key_is_an_enabled_promisor |
+| c71b37a | pathless URL authority kept whole | test_a_pathless_url_keeps_its_query_case |
+| c71b37a | IPv6 zone lowercased | test_an_ipv6_zone_identifier_keeps_its_case |
+| c71b37a | migration discarding unrecognised entries | test_a_migration_refuses_an_entry_it_does_not_recognise |
+| c71b37a | ref validated after observing | test_an_invalid_ref_leaves_the_store_unchanged |
+| c71b37a | a value printed again | test_no_message_prints_a_value |
+| 409ba1c | explicit empty promisor read as enabled | test_an_explicitly_empty_promisor_is_off |
+| 409ba1c | refs/ prefix and NUL not refused | test_a_ref_needs_the_refs_prefix_and_no_nul |
