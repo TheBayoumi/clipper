@@ -70,3 +70,18 @@ def test_the_measured_deformation_path_agrees_with_the_claim() -> None:
     assert not _claims(
         {"skinning": True, "vertexDisplacement": measured["unweighted"]}, {"status": 0}
     )["realBodyAnimation"]
+
+
+def test_a_decode_that_fails_near_the_end_is_not_a_full_decode() -> None:
+    """FP-51: fullDecode means the whole stream decoded, not the first part of it."""
+    late_failure = {"status": 1, "stderr": "Invalid data found at 11.9s of 12.0s"}
+    claims = _claims({"skinning": True, "vertexDisplacement": 0.5}, late_failure)
+    assert claims["fullDecode"] is False
+    assert claims["status"] != "REAL_SKELETAL_MOTION_REVIEW_ONLY"
+
+
+def test_the_decode_covers_the_whole_output_stream() -> None:
+    source = (ROOT / "scripts/book_3d_render.mjs").read_text(encoding="utf-8")
+    decode = source[source.index("const decode=spawnSync") : source.index("const probe=")]
+    assert "'-f','null'" in decode or '"-f", "null"' in decode
+    assert "'-t'" not in decode and '"-t"' not in decode

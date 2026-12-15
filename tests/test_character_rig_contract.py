@@ -222,3 +222,14 @@ def test_joint_indices_must_be_unsigned(tmp_path: Path) -> None:
 
     with pytest.raises(rig.RigContractError, match="unsigned"):
         rig.audit_rig(path, digest(path))
+
+
+def test_weight_attributes_must_be_vec4(tmp_path: Path) -> None:
+    """FP-19: the weight accessor's shape is part of the contract, not just joints."""
+    path = fixture_glb(
+        tmp_path,
+        edit=lambda data: data["accessors"][2].update(type="VEC3"),
+    )
+
+    with pytest.raises(rig.RigContractError, match="all geometry vertices"):
+        rig.audit_rig(path, digest(path))
