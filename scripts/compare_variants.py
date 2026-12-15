@@ -19,6 +19,27 @@ from clipper.books import model_profile, private_phase, variant_comparison
 MAX_BEATS = 20
 
 
+def ordered_audit_rows(base: Path, ledger: dict[str, object]) -> dict[str, dict[str, object]]:
+    """One attempt's audit rows, in the ledger's own window order (FP-20).
+
+    Several audit files per attempt are normal, so the selection is the ledger's
+    ordered audit identities, not every file that happens to match the glob.
+    """
+    decisions: dict[str, dict[str, object]] = {}
+    expected = [str(window["audit_id"]) for window in hybrid.audit_windows(ledger)]
+    present = {path.parent.name: path for path in base.glob("hybrid_audit/*/validated.json")}
+    missing = [ident for ident in expected if ident not in present]
+    if missing:
+        raise SystemExit(f"checkpoint is missing audit windows {missing}")
+    foreign = sorted(set(present) - set(expected))
+    if foreign:
+        raise SystemExit(f"checkpoint carries audit rows from another attempt: {foreign}")
+    for ident in expected:
+        for row in json.loads(present[ident].read_bytes())["payload"]["decisions"]:
+            decisions[row["id"]] = row
+    return decisions
+
+
 def main(argv: list[str]) -> int:
     files = private_phase.unpack(Path(argv[1]).read_bytes())
     with tempfile.TemporaryDirectory(prefix="clipper-variants-") as tmp:
@@ -27,10 +48,7 @@ def main(argv: list[str]) -> int:
         ledger = json.loads(
             next(base.glob("chapter-evaluations/*/source-ledger.json")).read_bytes()
         )
-        decisions: dict[str, dict[str, object]] = {}
-        for path in base.glob("hybrid_audit/*/validated.json"):
-            for row in json.loads(path.read_bytes())["payload"]["decisions"]:
-                decisions[row["id"]] = row
+        decisions = ordered_audit_rows(base, ledger)
         entries = hybrid.validate_ledger(ledger)
         with model_profile.use("qwen3.5-4b-constrained-audit"):
             groups, _ = hybrid._build_beats(
