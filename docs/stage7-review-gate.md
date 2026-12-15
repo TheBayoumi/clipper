@@ -33,6 +33,32 @@ open code review one treat as overall as we need to freeze").
 the three-verdict rule stands for anything that touches main. Stage checkpoints go
 to `review/unified-tts-cleanup` only.
 
+## Why the earlier gate code was scrapped, and what that constrains
+
+The record, in the owner's own words and times, because the first version of
+this account got the reason wrong.
+
+On 11 December at 14:16 he set the rule: "We need it to be both, first we review
+then push and another review happens kn the pushed code." That rule is what
+Stage 7 implements and it was never withdrawn.
+
+On 12 December at 12:32 a summary reached him of where the gate stood: two
+review rounds, both NOT CLEAR, eight new findings on round two, and enforcement
+needing branch protection, which needs an enterprise account. At 12:34 he sent a
+voice note: "What the fuck? Now we are reviewing the gate? Aren't we supposed to
+review the the tip of the branch and the thing that we already froze to to to do
+that? And I feel you you are deviating by a mile about the the intended goal."
+At 12:40 he wrote "So we can scrap the changes". At 17:28 he wrote "Push stage
+zero".
+
+So what he rejected was spending review rounds on the gate instead of on the
+branch tip. He scrapped the code and the reviewing of it, not the requirement.
+
+That fixes the shape of what gets built here, not only the words in this file:
+minimum surface, refusals only, nothing that itself needs a review round, and
+nothing that blocks the branch from moving. Each of the five shapes below stays
+as small as it can be while still failing closed and naming the missing reviewer.
+
 ## What exists at 45ba27df
 
 - A single remote, `origin` = https://github.com/TheBayoumi/clipper, and one
@@ -45,10 +71,11 @@ to `review/unified-tts-cleanup` only.
 
 ## What does not exist
 
-- No push gate in the repository. `push_gate.py` and `push-gate.yml` were
+- No push gate in the repository. The `push_gate.py` and `push-gate.yml` code was
   scrapped at the owner's word on Dec 12 after two rounds came back NOT CLEAR, and
-  nothing has replaced them. There is no code that inspects reviewer verdicts
-  before a push, and nothing that names a missing reviewer.
+  nothing has replaced it. There is no code that inspects reviewer verdicts before
+  a push, and nothing that names a missing reviewer. What was scrapped was the
+  code, not the rule: see the next section.
 - No recorded verdict store keyed by SHA. Today a verdict lives in a chat thread,
   which is exactly the gap the owner identified when he confirmed that no review
   verdict pointed at a commit that still existed.
@@ -73,6 +100,7 @@ protection, which the owner ruled out because it requires an enterprise account.
 
 ## Order of work
 
-Stage 6 closes on the reviewer's verdict, the checkpoint is pushed to
-`review/unified-tts-cleanup` with the remote tip recorded before and after, and
-only then does Stage 7 begin with the verdict record and the pre-push check.
+Stage 6 closed on the reviewer's verdict and its checkpoint is pushed to
+`review/unified-tts-cleanup`. Stage 7 begins with the verdict record and the
+pre-push check, in that order. The gate is not put in front of the reviewer as a
+subject in its own right: one pass at the end, as part of Stage 7's batch.
