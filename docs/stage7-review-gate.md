@@ -187,3 +187,22 @@ What exists now, and all that exists:
 
 The section above, "The cut of 15 December 2026", records the state between the
 cut and this implementation. It is history, not the current gate.
+
+## Mutation evidence for the five promises, 15 December 2026
+
+Section 8a of the design requires that each promise's test be watched failing
+against a deliberately broken gate. Each line below is a mutation applied to
+`scripts/push_gate.py`, the test that was then run, and the failure it produced.
+After each one the file was restored from a copy and the restore verified by
+sha256 (`g.orig` / `g.sum`).
+
+| Promise | Mutation applied | Test | Result |
+| --- | --- | --- | --- |
+| P1 | the `require_clear_in` call removed from the advance path | `test_an_unreviewed_commit_in_the_range_is_refused_then_allowed` | failed |
+| P2 | the `require_clear_after_in` checkpoint call removed | `test_a_checkpoint_cleared_only_before_its_observation_is_refused` | failed |
+| P3 | the `require_not_frozen` call removed | `test_a_frozen_ref_is_refused_and_another_ref_is_not` | failed |
+| P4 | the per-commit path comparison replaced with an empty loop | `test_another_path_on_main_is_refused_and_named` | failed |
+| P5 | git's stderr put back into the range refusal | `test_git_diagnostics_are_never_forwarded` | failed |
+
+A promise whose test could not be made to fail would be reported as unenforced
+rather than counted. None of the five had that problem.
