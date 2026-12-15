@@ -173,26 +173,25 @@ def _looks_like_short_form(spec: str) -> bool:
 
 def _canonical_url(spec: str, repo: str | None) -> str:
     try:
-        parts = urlsplit(spec)
+        urlsplit(spec)
     except ValueError:
         raise Refusal(DESTINATION_UNREADABLE) from None
-    userinfo, _, hostport = parts.netloc.rpartition("@")
+    scheme, _, rest = spec.partition("://")
+    authority, sep, path = rest.partition("/")
+    userinfo, _, hostport = authority.rpartition("@")
     host, _, port = hostport.partition(":")
-    if (not host and parts.scheme.lower() != "file") or (port and not port.isdigit()):
+    if (not host and scheme.lower() != "file") or (port and not port.isdigit()):
         # A URL with no host is malformed unless it is the local transport, where
         # `file:///path` is the whole of it.
         raise Refusal(DESTINATION_UNREADABLE)
     netloc = (userinfo + "@" if userinfo else "") + host.lower()
     if port:
         netloc += ":" + port
-    descriptor = f"{parts.scheme.lower()}://{netloc}{parts.path}"
-    if parts.query:
-        descriptor += "?" + parts.query
-    if parts.fragment:
-        # Git's file transport reads `#` as part of the path, so dropping it would
-        # give two different repositories one identity.
-        descriptor += "#" + parts.fragment
-    return descriptor
+    # The suffix after the authority is kept exactly as given, so an empty fragment
+    # or an empty query still separates two destinations: git's file transport reads
+    # `#` as part of the path, and `file:///srv/repo#` is not `file:///srv/repo`.
+    suffix = "/" + path if sep else ""
+    return f"{scheme.lower()}://{netloc}{suffix}"
 
 
 def _canonical_short_form(spec: str, repo: str | None) -> str:
@@ -218,18 +217,26 @@ FORMS: tuple[tuple[str, Callable[[str], bool], Callable[[str, str | None], str]]
 )
 
 
-def destination_identifier(spec: str, repo: str | None = None) -> str:
+def destination_identifier(
+    spec: str, repo: str | None = None, *, expand_aliases: bool = False
+) -> str:
     """A stable, opaque identity for the destination, with nothing printable in it.
 
     Section 4 of the design, as one table: a URL, an SSH short form with or without
-    a user, a local path (absolute or relative), an alias resolved through
-    `insteadOf`, and anything else as given. The kind is part of the hash, so no two
-    kinds collide, and the descriptor keeps every component that can select a
-    repository - userinfo, port, path, query, fragment - because treating two
-    repositories as one identity reuses a clearance across them, while treating one
-    repository as two only costs an extra review.
+    a user, a local path (absolute or relative), and anything else as given. The kind
+    is part of the hash, so no two kinds collide, and the descriptor keeps every
+    component that can select a repository - userinfo, port, path, query, fragment -
+    because treating two repositories as one identity reuses a clearance across
+    them, while treating one repository as two only costs an extra review.
+
+    Aliases are not expanded here unless asked. Git hands the pre-push hook the
+    transport URL after it has already applied `insteadOf`, so rewriting the hook's
+    argument applies the rules a second time: with A to B and B to C, a push to A
+    would be recorded as C, and a push to C could then share B's clearance. Callers
+    that hold a raw spec from somewhere other than git may pass `expand_aliases`.
     """
-    spec = _instead_of(spec, repo)
+    if expand_aliases:
+        spec = _instead_of(spec, repo)
     for kind, matches, canonicalise in FORMS:
         if matches(spec):
             descriptor = canonicalise(spec, repo)
@@ -278,7 +285,14 @@ def prove_ancestry(repo: str | None) -> None:
         "--get-regexp",
         r"^(extensions\.partialclone|remote\..*\.promisor|remote\..*\.partialclonefilter)$",
     )
-    if promisor.returncode == 0 and promisor.stdout.strip():
+    if promisor.returncode not in (0, 1):
+        # 1 is git's answer for "no key matched". Anything else is a probe that
+        # failed, and a failed probe must not be read as a confirmed no-match: the
+        # objects inspected afterwards could be the ones a promisor remote would fetch.
+        raise Refusal(
+            ANCESTRY_UNPROVABLE.format(why="git would not report this repository's clone settings")
+        )
+    if promisor.stdout.strip():
         raise Refusal(
             ANCESTRY_UNPROVABLE.format(why="this is a partial clone with a promisor remote")
         )
@@ -290,10 +304,21 @@ def prove_ancestry(repo: str | None) -> None:
         raise Refusal(ANCESTRY_UNPROVABLE.format(why="this is a shallow clone"))
 
     graft_path = _git(repo, "rev-parse", "--git-path", "info/grafts")
-    if graft_path.returncode == 0 and graft_path.stdout.strip():
-        graft = Path(repo or ".") / graft_path.stdout.strip()
-        if graft.is_file() and graft.read_text(errors="replace").strip():
-            raise Refusal(ANCESTRY_UNPROVABLE.format(why="this repository carries grafts"))
+    if graft_path.returncode != 0 or not graft_path.stdout.removesuffix("\n"):
+        # Skipping the check because git would not name the file would leave grafts
+        # unexamined, which is the whole way of not knowing this probe exists for.
+        raise Refusal(
+            ANCESTRY_UNPROVABLE.format(why="git would not name this repository's graft file")
+        )
+    graft = Path(repo or ".") / graft_path.stdout.removesuffix("\n")
+    try:
+        present = graft.is_file() and graft.read_text(errors="replace").strip()
+    except OSError:
+        raise Refusal(
+            ANCESTRY_UNPROVABLE.format(why="this repository's graft file cannot be read")
+        ) from None
+    if present:
+        raise Refusal(ANCESTRY_UNPROVABLE.format(why="this repository carries grafts"))
 
     replacements = _git(repo, "replace", "-l")
     if replacements.returncode != 0:
@@ -474,6 +499,25 @@ def _refuse_advance(
     return checks
 
 
+def observe_reported_tips(data: dict, records: list[Record], destination: str) -> None:
+    """Write every tip git reported, before anything can refuse.
+
+    Section 2 makes the observation a record of what the destination held, not of
+    what was allowed. A refusal raised before this pass - an unreadable destination,
+    a malformed ref, unprovable ancestry - would otherwise lose a tip transition, and
+    the next push that reported the older tip could reuse a clearance that was never
+    re-observed. It is one pass over the records, inside the transaction, so a
+    refusal after it still persists what it wrote.
+    """
+    for record in records:
+        observe_generation(
+            data,
+            destination,
+            record.remote_ref,
+            None if record.remote_sha == ZERO_SHA else record.remote_sha,
+        )
+
+
 def decide(
     data: dict,
     records: list[Record],
@@ -491,16 +535,8 @@ def decide(
         r.remote_sha for r in records if r.remote_sha != ZERO_SHA and is_commit(r.remote_sha, repo)
     ]
     for record in records:
-        # The observation is written first and whatever the decision is: it records
-        # what git reported, not what was allowed. Writing it after the freeze check
-        # would lose a tip transition whenever a ref was frozen.
-        observe_generation(
-            data,
-            destination,
-            record.remote_ref,
-            None if record.remote_sha == ZERO_SHA else record.remote_sha,
-        )
-
+        # The observation was written by `observe_reported_tips`, before anything
+        # that can refuse. It records what git reported, not what was allowed.
         # P3 is still decided at the decision instant.
         try:
             require_not_frozen(data, record.remote_ref)
@@ -563,26 +599,21 @@ def hook(store: Path, remote_label: str, destination: str, stdin_text: str) -> i
     # Only the terminating newline: a worktree directory name may end in a space, and
     # stripping it would point every later git command at a sibling that may exist.
     repo: str | None = top.stdout.removesuffix("\n")
-    for record in records:
-        check = _git(repo, "check-ref-format", record.remote_ref)
-        if check.returncode != 0:
-            print(
-                f"malformed pre-push record: {record.remote_ref!r} is not a valid ref",
-                file=sys.stderr,
-            )
-            return 1
     try:
         identity = destination_identifier(destination, repo)
     except Refusal as refusal:
         print(str(refusal), file=sys.stderr)
         return 1
     try:
-        prove_ancestry(repo)
-    except Refusal as refusal:
-        print(str(refusal), file=sys.stderr)
-        return 1
-    try:
         with transaction(store) as data:
+            # First, before anything that can refuse: what git reported.
+            observe_reported_tips(data, records, identity)
+            for record in records:
+                if _git(repo, "check-ref-format", record.remote_ref).returncode != 0:
+                    raise Refusal(
+                        f"malformed pre-push record: {record.remote_ref!r} is not a valid ref"
+                    )
+            prove_ancestry(repo)
             refusals, checks = decide(data, records, identity, repo)
     except Refusal as refusal:
         print(str(refusal), file=sys.stderr)

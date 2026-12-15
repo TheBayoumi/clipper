@@ -198,15 +198,37 @@ def test_a_port_and_a_query_stay_in_the_identity():
     )
 
 
-def test_an_alias_and_its_expansion_are_one_destination(tmp_path):
-    """git resolves `insteadOf` before it picks a transport, so the gate does too."""
+def test_the_hooks_destination_is_never_rewritten(tmp_path):
+    """Git has already applied insteadOf to `$2`; a second rewrite records the wrong repo."""
     repo, _ = _repo(tmp_path)
     _git(repo, "config", "url.git@github.com:.insteadOf", "gh:")
-    alias = destination_identifier("gh:owner/repo.git", str(repo))
+    as_given = destination_identifier("gh:owner/repo.git", str(repo))
     expanded = destination_identifier("git@github.com:owner/repo.git", str(repo))
-    other = destination_identifier("gh:owner/other.git", str(repo))
-    assert alias == expanded
-    assert other != alias
+    assert as_given != expanded
+    # A caller holding a raw spec may ask for the expansion, which is the same
+    # destination git would resolve to.
+    assert destination_identifier("gh:owner/repo.git", str(repo), expand_aliases=True) == expanded
+
+
+def test_a_two_step_alias_chain_cannot_merge_two_destinations(tmp_path):
+    """A to B and B to C: a push to A must never be recorded as C."""
+    repo, _ = _repo(tmp_path)
+    _git(repo, "config", "url.B:.insteadOf", "A:")
+    _git(repo, "config", "url.C:.insteadOf", "B:")
+    a = destination_identifier("A:owner/repo.git", str(repo))
+    b = destination_identifier("B:owner/repo.git", str(repo))
+    c = destination_identifier("C:owner/repo.git", str(repo))
+    assert len({a, b, c}) == 3
+    # Git resolves A to B before the hook is called. Expanding that again would map
+    # it to C, which is the collision: the hook's argument must be taken as given.
+    assert destination_identifier("A:owner/repo.git", str(repo), expand_aliases=True) == b
+    assert b != c
+
+
+def test_an_empty_fragment_still_separates_two_file_urls():
+    """`file:///srv/repo#` and `file:///srv/repo` are two paths to git's file transport."""
+    assert destination_identifier("file:///srv/repo#") != destination_identifier("file:///srv/repo")
+    assert destination_identifier("file:///srv/repo?") != destination_identifier("file:///srv/repo")
 
 
 def test_a_relative_path_from_two_repositories_is_two_destinations(tmp_path):
@@ -729,3 +751,55 @@ def test_a_failed_merge_probe_refuses_rather_than_guessing(tmp_path):
     repo, base = _repo(tmp_path)
     with pytest.raises(Refusal, match="cannot be proved"):
         is_ancestor(base, "c" * 40, str(repo))
+
+
+def test_a_shallow_refusal_still_records_what_git_reported(tmp_path):
+    """Section 2: the tip git reported is recorded even when ancestry cannot be proved."""
+    repo, base = _repo(tmp_path)
+    (repo / "README.md").write_text("one\n")
+    head = _commit(repo, "one")
+    shallow = tmp_path / "shallow"
+    subprocess.run(
+        ["git", "clone", "-q", "--depth", "1", f"file://{repo}", str(shallow)], check=True
+    )
+    store = tmp_path / "v.json"
+    identity = destination_identifier("https://example.invalid/r.git", str(shallow))
+    refused = _hook(shallow, f"HEAD {head} {BRANCH} {base}\n", store)
+    _assert_ancestry_refused(refused)
+    data = load(store)
+    tips = [g["tip"] for g in data["observations"]["generations"] if g["destination"] == identity]
+    assert base in tips
+
+
+def test_a_failed_clone_settings_probe_refuses(tmp_path, monkeypatch):
+    """A probe that failed is not a confirmed no-match: nothing may be inspected after it."""
+    from scripts import push_gate
+
+    real = push_gate._git
+
+    def fake(repo, *args):
+        if args[:2] == ("config", "--get-regexp"):
+            return subprocess.CompletedProcess(["git"], 128, "", "fatal: bad config")
+        return real(repo, *args)
+
+    monkeypatch.setattr(push_gate, "_git", fake)
+    repo, _ = _repo(tmp_path)
+    with pytest.raises(Refusal, match="would not report this repository's clone settings"):
+        push_gate.prove_ancestry(str(repo))
+
+
+def test_a_graft_path_git_will_not_name_refuses(tmp_path, monkeypatch):
+    """Skipping the graft check because git would not name the file is a way of not knowing."""
+    from scripts import push_gate
+
+    real = push_gate._git
+
+    def fake(repo, *args):
+        if args[:2] == ("rev-parse", "--git-path"):
+            return subprocess.CompletedProcess(["git"], 0, "\n", "")
+        return real(repo, *args)
+
+    monkeypatch.setattr(push_gate, "_git", fake)
+    repo, _ = _repo(tmp_path)
+    with pytest.raises(Refusal, match="would not name this repository's graft file"):
+        push_gate.prove_ancestry(str(repo))
