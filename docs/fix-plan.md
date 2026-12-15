@@ -709,6 +709,22 @@ coming from the tips map:
    to a previously seen tip, and test 1 must fail. That is the mutation to state in
    the commit message, and it is the test that makes the change worth having.
 
+**Acceptance criteria for A's commit, written down so they are not quietly dropped.**
+- The H02 exploit probe that exists today, which asserts refusal under two identities,
+  stops being meaningful once the revert restores two identities for one repository.
+  It is rewritten in A's commit to assert the refusal for the right reason - the
+  checkpoint moved and came back - rather than kept as it is.
+- The tips entry is not rewritten by a repeated report of the same tip.
+- A store with no `tips` key is refused or re-observed deliberately, not crashed on.
+- The mutation in test 3 is run and its failure is quoted in the commit message.
+
+**What a generation means after A, in one sentence, so no future reader mistakes
+bookkeeping for permission.** After A a generation is a record of what the gate
+observed about one ref at one destination and when - diagnostics and evidence of what
+was seen - and it authorises nothing: no clearance is satisfied by a generation, and a
+reader who finds a generation current has learned what the gate saw, not what it will
+allow.
+
 **What this costs.** A commit that is the tip of two branches now needs the fresher
 clearance for both, which is conservative and, on a single-branch workflow, close to
 free. A store written under the old rule has no `tips` key; it is populated by
@@ -779,6 +795,18 @@ stops is a store-only commit carrying verdicts for commits nobody reviewed, whic
 the fail-closed rule applied to the one commit shape that could otherwise write its
 own authorisation evidence.
 
+**Why this was probed and not reasoned.** The rule above was written first, in prose,
+and it was wrong. Not in a corner: in the case that happens every single day, the
+first verdict recorded for a commit. I had read the rule back to myself, found it
+consistent, and would have shipped it confident. Ten lines of throwaway code outside
+the repository found it in one run.
+
+That is the argument, and it is not "tests are good". It is narrower: prose rules are
+checked by the same mind that wrote them, so they are checked for consistency rather
+than for behaviour, and consistency is exactly what a rule with a wrong case still has.
+The probe cost less than the paragraph explaining it. Any rule in this document that
+describes what code should accept or refuse is worth that treatment before it is
+believed, and the next person reading this will be as confident as I was.
 **Probe result, and the correction it forced.** I wrote the comparison as a throwaway
 script outside the repository and ran seven cases through it: the legitimate
 single-verdict commit; a CLEAR for an unrelated commit riding along; an unrelated NOT
