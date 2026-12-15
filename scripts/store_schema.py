@@ -18,7 +18,6 @@ import re
 from datetime import datetime
 from typing import Any
 
-SHA_RE = re.compile(r"[0-9a-f]{40}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 

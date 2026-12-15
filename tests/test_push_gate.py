@@ -803,3 +803,22 @@ def test_a_graft_path_git_will_not_name_refuses(tmp_path, monkeypatch):
     repo, _ = _repo(tmp_path)
     with pytest.raises(Refusal, match="would not name this repository's graft file"):
         push_gate.prove_ancestry(str(repo))
+
+
+def test_a_bracketed_ipv6_destination_is_read(tmp_path):
+    """`ssh://git@[::1]:2222/repo.git` has colons of its own and is not a bad port."""
+    with_port = destination_identifier("ssh://git@[::1]:2222/repo.git")
+    without_port = destination_identifier("ssh://git@[::1]/repo.git")
+    assert with_port != without_port
+
+
+def test_a_promisor_setting_that_is_off_does_not_block_a_push(tmp_path):
+    """`remote.origin.promisor false` is a setting that is switched off, not a promisor."""
+    from scripts.push_gate import prove_ancestry
+
+    repo, _ = _repo(tmp_path)
+    _git(repo, "config", "remote.origin.promisor", "false")
+    prove_ancestry(str(repo))
+    _git(repo, "config", "remote.origin.promisor", "true")
+    with pytest.raises(Refusal, match="promisor remote"):
+        prove_ancestry(str(repo))

@@ -179,7 +179,13 @@ def _canonical_url(spec: str, repo: str | None) -> str:
     scheme, _, rest = spec.partition("://")
     authority, sep, path = rest.partition("/")
     userinfo, _, hostport = authority.rpartition("@")
-    host, _, port = hostport.partition(":")
+    if hostport.startswith("["):
+        # A bracketed IPv6 literal carries colons of its own; split at the bracket.
+        host, _, port = hostport.partition("]")
+        host += "]"
+        port = port[1:] if port.startswith(":") else ""
+    else:
+        host, _, port = hostport.partition(":")
     if (not host and scheme.lower() != "file") or (port and not port.isdigit()):
         # A URL with no host is malformed unless it is the local transport, where
         # `file:///path` is the whole of it.
@@ -292,7 +298,16 @@ def prove_ancestry(repo: str | None) -> None:
         raise Refusal(
             ANCESTRY_UNPROVABLE.format(why="git would not report this repository's clone settings")
         )
-    if promisor.stdout.strip():
+    for line in promisor.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        setting = value.strip().lower()
+        if key.lower().endswith(".promisor"):
+            # `remote.origin.promisor false` is a setting that is switched off; it
+            # does not make this a partial clone and must not block every push.
+            if setting in ("", "false", "no", "off", "0"):
+                continue
+        elif not setting:
+            continue
         raise Refusal(
             ANCESTRY_UNPROVABLE.format(why="this is a partial clone with a promisor remote")
         )

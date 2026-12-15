@@ -25,6 +25,13 @@ The rules this module enforces, all of them from the design at `ff9fb25`:
 
 from __future__ import annotations
 
+import sys as _sys
+
+if __package__ in (None, ""):
+    # `python scripts/review_verdicts.py status` puts scripts/, not its parent, on
+    # sys.path, so the package import below fails in a clean checkout.
+    _sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[1]))
+
 import contextlib
 import hashlib
 import json
@@ -114,7 +121,7 @@ ENTRY_SPEC = obj(
 GENERATION_SPEC = obj(
     {
         "destination": text(SHA256_RE),
-        "ref": text(nonblank=True),
+        "ref": text(re.compile(r"refs/[^\s]+")),
         "ordinal": whole(1),
         "tip": nullable(text(SHA_RE)),
         "observed_at": timestamp(),
@@ -381,6 +388,10 @@ def _validate_freeze(store: Path, freeze: object) -> None:
     if freeze["state"] == "open":
         if "reason" not in freeze or "opened_at" not in freeze:
             raise Refusal(f"{store}: an open freeze has no reason or no opening instant")
+        if not freeze["reason"].strip():
+            # `open_freeze` refuses a blank reason; a store written by hand could
+            # otherwise block every push with nothing to say about why.
+            raise Refusal(f"{store}: an open freeze has a blank reason")
     elif "closed_at" not in freeze:
         raise Refusal(f"{store}: a closed freeze has no closing instant")
 

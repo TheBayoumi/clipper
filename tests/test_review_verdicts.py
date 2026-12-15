@@ -550,3 +550,55 @@ def test_a_diagnostic_never_prints_the_value_it_rejected(tmp_path):
     with pytest.raises(Refusal) as refused:
         load(store)
     assert "sekrit-token" not in str(refused.value)
+
+
+def test_the_store_runs_as_a_script(tmp_path):
+    """`python scripts/review_verdicts.py status` must not fail on its own imports."""
+    store = tmp_path / "v.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).resolve().parents[1] / "scripts" / "review_verdicts.py"),
+            "--store",
+            str(store),
+            "status",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert "ModuleNotFoundError" not in result.stderr
+    assert result.returncode == 0, result.stderr
+
+
+def test_an_observation_needs_a_full_ref(tmp_path):
+    store = tmp_path / "v.json"
+    data = _minimal()
+    data["observations"]["generations"] = [
+        {
+            "destination": "a" * 64,
+            "ref": "main",
+            "ordinal": 1,
+            "tip": SHA,
+            "observed_at": "2026-12-15T00:00:00+00:00",
+            "closed": False,
+            "receipts": {},
+        }
+    ]
+    _write(store, data)
+    with pytest.raises(Refusal, match="does not match"):
+        load(store)
+
+
+def test_a_blank_freeze_reason_is_refused(tmp_path):
+    store = tmp_path / "v.json"
+    data = _minimal()
+    data["freeze"] = {
+        "state": "open",
+        "scope": "*",
+        "reason": "   ",
+        "opened_at": "2026-12-15T00:00:00+00:00",
+    }
+    _write(store, data)
+    with pytest.raises(Refusal, match="blank reason"):
+        load(store)
