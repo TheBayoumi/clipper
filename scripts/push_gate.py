@@ -320,7 +320,10 @@ def prove_ancestry(repo: str | None) -> None:
             # not block every push. A bare `promisor` key is the opposite: git reads it
             # as true, `--get-regexp` prints it with no value, and treating that empty
             # value as "off" would let an enabled promisor remote through.
-            if sep and setting in ("false", "no", "off", "0"):
+            # `promisor =` (explicitly empty) is false in git and --get-regexp prints a
+            # trailing space for it, so the separator alone distinguishes it from a
+            # bare `promisor` key, which is true.
+            if sep and setting in ("", "false", "no", "off", "0"):
                 continue
         elif not setting:
             continue

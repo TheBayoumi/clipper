@@ -383,7 +383,8 @@ def _validate_observations(store: Path, observations: object) -> None:
         )
         if ordinal != newest:
             raise Refusal(
-                f"{store}: {ref} has current generation {ordinal} but a later one exists; "
+                f"{store}: {fingerprint(ref_name)} has current generation {ordinal} but a "
+                "later one exists; "
                 "a closed generation cannot be current"
             )
 

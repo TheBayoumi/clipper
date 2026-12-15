@@ -696,3 +696,28 @@ def test_no_message_prints_a_value(tmp_path):
                         continue
                     problems.append(f"{name}: prints {word} in a refusal: {segment[:60]}")
     assert problems == [], problems
+
+
+def test_a_ref_needs_the_refs_prefix_and_no_nul(tmp_path):
+    """git accepts `heads/main` and cannot be handed a NUL; the store accepts neither."""
+    from scripts.store_schema import valid_ref
+
+    assert valid_ref("refs/heads/main")
+    assert not valid_ref("heads/main")
+    assert not valid_ref("refs/heads/a\x00b")
+    store = tmp_path / "v.json"
+    data = _minimal()
+    data["observations"]["generations"] = [
+        {
+            "destination": "a" * 64,
+            "ref": "heads/main",
+            "ordinal": 1,
+            "tip": SHA,
+            "observed_at": "2026-12-15T00:00:00+00:00",
+            "closed": False,
+            "receipts": {},
+        }
+    ]
+    _write(store, data)
+    with pytest.raises(Refusal, match="is not a ref git accepts"):
+        load(store)

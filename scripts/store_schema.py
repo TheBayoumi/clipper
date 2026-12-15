@@ -176,6 +176,11 @@ def valid_ref(ref: str) -> bool:
     """
     import subprocess
 
+    if not isinstance(ref, str) or "\x00" in ref or not ref.startswith("refs/"):
+        # A NUL cannot be passed to a process at all, and git accepts short forms
+        # like `heads/main` that no destination ref ever uses; requiring the prefix
+        # keeps the store's refs and the hook's refs the same set.
+        return False
     result = subprocess.run(
         ["git", "check-ref-format", ref], capture_output=True, text=True, check=False
     )

@@ -847,3 +847,13 @@ def test_an_ipv6_zone_identifier_keeps_its_case():
     upper = destination_identifier("ssh://[fe80::1%LAN]/repo")
     lower = destination_identifier("ssh://[fe80::1%lan]/repo")
     assert upper != lower
+
+
+def test_an_explicitly_empty_promisor_is_off(tmp_path):
+    """`promisor =` is false in git; only a bare key with no separator is true."""
+    from scripts.push_gate import prove_ancestry
+
+    repo, _ = _repo(tmp_path)
+    with open(repo / ".git" / "config", "a") as handle:
+        handle.write('[remote "origin"]\n\tpromisor =\n\turl = /nowhere.git\n')
+    prove_ancestry(str(repo))
