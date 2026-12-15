@@ -469,6 +469,29 @@ def test_a_workflow_only_fast_forward_to_main_is_allowed(tmp_path):
     assert "P4 main scope" in result.stdout
 
 
+def test_creating_main_is_refused_even_with_a_stale_tracking_ref(tmp_path):
+    """P4: a local tracking ref cannot supply the comparison base git did not report."""
+    repo, base = _repo(tmp_path)
+    _git(repo, "remote", "add", "origin", "https://example.invalid/r.git")
+    _git(repo, "update-ref", "refs/remotes/origin/main", base)
+    _git(repo, "checkout", "-q", "-b", BRANCH.removeprefix("refs/heads/"), base)
+    wf = repo / WORKFLOW
+    wf.parent.mkdir(parents=True, exist_ok=True)
+    wf.write_text("name: authorisation\n")
+    head = _commit(repo, "workflow")
+    store = tmp_path / "v.json"
+    identity = destination_identifier("https://example.invalid/r.git", str(repo))
+    _clear(store, [base, head])
+    # Even the stale base has cleared its checkpoint, so it cannot mask a fallback.
+    _cleared_checkpoint(store, base, identity, "refs/heads/main")
+    result = _hook(repo, f"HEAD {head} refs/heads/main {ZERO}\n", store)
+    assert result.returncode == 1
+    assert (
+        "push refused: a push that creates main has no comparison base, "
+        "so what it carries cannot be established" in result.stderr
+    )
+
+
 def test_another_path_on_main_is_refused_and_named(tmp_path):
     repo, base = _repo(tmp_path)
     (repo / "src").mkdir()
