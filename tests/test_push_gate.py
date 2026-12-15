@@ -464,7 +464,7 @@ def test_a_blank_line_between_records_is_malformed(tmp_path):
 
 def test_an_observation_survives_a_refusal_raised_while_deciding(tmp_path):
     """I02/I12: the record of what git reported must not be lost with the refusal."""
-    repo, base = _repo(tmp_path)
+    repo, _base = _repo(tmp_path)
     (repo / "README.md").write_text("one\n")
     head = _commit(repo, "one")
     store = tmp_path / "v.json"
