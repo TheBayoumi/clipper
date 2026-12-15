@@ -619,10 +619,21 @@ half is not reachable through the gate, because the gate never writes verdict ro
 the severity of H06 sits in the gate path, where it duplicates H01, not in a
 duplicate verdict row.
 
-**H07, reproduced as a suite gap.** I mutated `_digest` to return the raw value
-instead of a digest, which breaks the rule that the gate never prints what it
-rejected. All five gate suites stayed green - 140 passed - with the only failure
-being the integrity-manifest test, which failed because the file changed without a
-manifest update, not because any test noticed the leak. The digest-only rule is
-therefore unpinned: nothing in the suite fails if it is removed. That is one
-concrete instance of H07's claim, and it is worth a test of its own.
+**H07, reproduced as a suite gap, then corrected.** I mutated `_digest` to return
+the raw value instead of a digest, which breaks the rule that the gate never prints
+what it rejected. All five gate suites stayed green - 140 passed - with the only
+failure being the integrity-manifest test, which failed because the file changed
+without a manifest update, not because any test noticed the leak.
+
+The reviewer then pointed out why that proved less than I claimed: `_digest` had no
+callers. The destination refusal computes its digest inline, a few lines away, and
+the mutation I ran was on dead code. So the honest statement is that the suite did
+not catch a mutation in an uncalled helper - a real gap, but not the gap I
+described. The rule that matters is the inline one, and once the reviewer's new
+tests were in place I mutated that inline digest to print the raw value and the
+hook test failed on the assertion that the credential is absent from the output.
+Both mutations now fail, so the rule is pinned where it is actually used.
+
+Two tests were added by the reviewer for this: a hook-level test that puts a
+password-shaped token inside a destination and asserts it never reaches stdout or
+stderr while the refusal still happens, and a unit test on the helper itself.

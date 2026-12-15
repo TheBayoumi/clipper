@@ -401,6 +401,29 @@ def test_the_hook_refuses_an_unreadable_destination_without_a_traceback(tmp_path
     assert "Traceback" not in refused.stderr
 
 
+def test_a_rejected_destination_never_prints_its_credential(tmp_path):
+    repo, base = _repo(tmp_path)
+    secret = "PW_DIGEST_ONLY_7a9c4e"  # noqa: S105 - a test token, not a credential
+    destination = f"https://user:{secret}@host:bad/repo.git"
+    result = _hook(
+        repo, f"HEAD {base} {BRANCH} {ZERO}\n", tmp_path / "v.json", destination=destination
+    )
+    assert result.returncode == 1
+    assert "cannot be read as a repository" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert secret not in result.stdout
+    assert secret not in result.stderr
+
+
+def test_digest_helper_never_returns_rejected_text():
+    from scripts.push_gate import _digest
+
+    secret = "PW_DIGEST_ONLY_7a9c4e"  # noqa: S105 - a test token, not a credential
+    # _digest currently has no callers; this pins the helper, not the hook.
+    # The hook test above separately pins the actual refusal output.
+    assert secret not in _digest(secret)
+
+
 def test_an_empty_destination_is_refused():
     """Section 4's table has no row for nothing: a missing destination refuses."""
     with pytest.raises(Refusal):
