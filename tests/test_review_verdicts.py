@@ -8,7 +8,6 @@ so the ones that matter were run against the unfixed code first.
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
@@ -25,12 +24,12 @@ from scripts.review_verdicts import (
     instant,
     latest,
     load,
+    locked,
     migrate,
     record,
     record_range,
     require_clear,
     require_clear_after,
-    resolve_range,
     save,
     transaction,
 )
@@ -939,22 +938,64 @@ def test_a_closed_freeze_keeps_a_usable_reason(tmp_path):
         load(store)
 
 
-def test_a_store_that_cannot_be_written_is_a_refusal(tmp_path):
+def test_a_write_path_that_fails_is_a_refusal(tmp_path, monkeypatch):
     """I15: no filesystem failure on the write path escapes as a traceback."""
-    if os.geteuid() == 0:
-        pytest.skip("root ignores directory permissions")
-    store = tmp_path / "locked" / "v.json"
-    store.parent.mkdir()
-    store.parent.chmod(0o500)
-    try:
-        with pytest.raises(Refusal, match="cannot be written"):
-            save(store, _minimal())
-    finally:
-        store.parent.chmod(0o700)
+    import scripts.review_verdicts as rv
+
+    def refuse(*args, **kwargs):
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(rv.tempfile, "mkstemp", refuse)
+    with pytest.raises(Refusal, match="cannot be written"):
+        save(tmp_path / "v.json", _minimal())
 
 
-def test_a_recorded_range_persists_the_set_it_showed(tmp_path):
-    """I13: the set is resolved once and persisted as that set, not re-enumerated."""
+def test_a_store_directory_that_cannot_be_created_is_a_refusal(tmp_path, monkeypatch):
+    """The mkdir in save() was outside the boundary the mkstemp guard drew."""
+    import pathlib
+
+    store = tmp_path / "sub" / "v.json"
+    real = pathlib.Path.mkdir
+
+    def refuse(self, *args, **kwargs):
+        if self == store.parent:
+            raise PermissionError(13, "denied")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "mkdir", refuse)
+    with pytest.raises(Refusal, match="directory cannot be created"):
+        save(store, _minimal())
+
+
+def test_a_lock_that_cannot_be_taken_is_a_refusal(tmp_path, monkeypatch):
+    """Contention is handled; a lock that cannot be taken at all was not."""
+    import scripts.review_verdicts as rv
+
+    def refuse(*args, **kwargs):
+        raise OSError(13, "denied")
+
+    monkeypatch.setattr(rv.fcntl, "flock", refuse)
+    with pytest.raises(Refusal, match="lock cannot be taken"), locked(tmp_path / "v.json"):
+        pass
+
+
+def test_a_lock_that_cannot_be_released_is_a_refusal(tmp_path, monkeypatch):
+    import scripts.review_verdicts as rv
+
+    real = rv.fcntl.flock
+
+    def flaky(fd, op):
+        if op == rv.fcntl.LOCK_UN:
+            raise OSError(5, "io")
+        return real(fd, op)
+
+    monkeypatch.setattr(rv.fcntl, "flock", flaky)
+    with pytest.raises(Refusal, match="cannot be released"), locked(tmp_path / "v.json"):
+        pass
+
+
+def test_the_reported_range_is_the_persisted_range(tmp_path):
+    """I13: one resolution feeds the printed set and the rows, and it is printed first."""
     repo = tmp_path / "repo"
     repo.mkdir()
     git = ["git", "-C", str(repo)]
@@ -977,10 +1018,14 @@ def test_a_recorded_range_persists_the_set_it_showed(tmp_path):
     tip = subprocess.run(
         [*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
     ).stdout.strip()
-    assert resolve_range(base, tip, str(repo)) == [tip, middle]
-
     store = tmp_path / "v.json"
-    record_range(
+    shown: list[list[str]] = []
+
+    def report(commits: list[str]) -> None:
+        assert not store.exists(), "the range was reported after the store changed"
+        shown.append(commits)
+
+    recorded = record_range(
         store,
         base,
         tip,
@@ -988,6 +1033,80 @@ def test_a_recorded_range_persists_the_set_it_showed(tmp_path):
         "CLEAR",
         "range read",
         repo=str(repo),
-        resolved=[tip],
+        report=report,
     )
-    assert list(load(store)["verdicts"]) == [tip]
+    assert shown == [[tip, middle]]
+    assert recorded == [tip, middle]
+    assert sorted(load(store)["verdicts"]) == sorted(recorded)
+
+
+def test_the_record_range_command_prints_the_set_it_persists(tmp_path):
+    """I13: the path an operator actually runs shows the set before it records it."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = ["git", "-C", str(repo)]
+    subprocess.run([*git, "init", "-q", "-b", "main"], check=True, capture_output=True)
+    subprocess.run([*git, "config", "user.email", "t@example.invalid"], check=True)
+    subprocess.run([*git, "config", "user.name", "t"], check=True)
+    (repo / "a").write_text("a\n")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "one"], check=True, capture_output=True)
+    base = subprocess.run(
+        [*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    (repo / "a").write_text("b\n")
+    subprocess.run([*git, "commit", "-qam", "two"], check=True, capture_output=True)
+    tip = subprocess.run(
+        [*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    store = tmp_path / "v.json"
+    run = subprocess.run(
+        [
+            sys.executable,
+            "scripts/review_verdicts.py",
+            "--store",
+            str(store),
+            "record-range",
+            "--base",
+            base,
+            "--tip",
+            tip,
+            "--reviewer",
+            sorted(REVIEWERS)[0],
+            "--verdict",
+            "CLEAR",
+            "--source",
+            "range read",
+            "--repo",
+            str(repo),
+        ],
+        cwd=str(Path(__file__).resolve().parents[1]),
+        capture_output=True,
+        text=True,
+    )
+    assert run.returncode == 0, run.stderr
+    printed = [line.strip() for line in run.stdout.splitlines() if line.startswith("  ")]
+    assert printed == [tip], run.stdout
+    assert list(load(store)["verdicts"]) == printed
+    assert run.stdout.index(tip) < run.stdout.index("recorded"), run.stdout
+
+
+def test_a_post_push_clear_from_the_other_reviewer_cannot_satisfy_the_checkpoint(tmp_path):
+    """The policy is the same after the push as before it."""
+    store = tmp_path / "v.json"
+    record(store, SHA, "open_code_review", "CLEAR", source="ocr run", phase="post_push")
+    with pytest.raises(Refusal, match="chatgpt_web"):
+        require_clear_after(store, SHA, "post_push", _stamp(-60))
+
+
+def test_the_required_reviewer_alone_clears_the_post_push_checkpoint(tmp_path):
+    """What discriminates the one-reviewer policy from the old two-reviewer rule.
+
+    Without this the previous test passes under either policy, because the reviewer
+    it omits is missing from both loops: it would go red for the wrong reason and
+    green for the wrong reason.
+    """
+    store = tmp_path / "v.json"
+    record(store, SHA, "chatgpt_web", "CLEAR", source="review thread", phase="post_push")
+    require_clear_after(store, SHA, "post_push", _stamp(-60))

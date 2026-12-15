@@ -416,6 +416,10 @@ scripts/review_verdicts.py, and REVIEWER_SET_DECISION beside it carries the
 words, the reason and the revisit condition, asserted by
 test_the_required_set_is_one_reviewer_by_the_owners_instruction.
 
+Any sentence in these documents that says a commit was cleared by both reviewers is
+superseded by this section: where only ChatGPT web is required, one reviewer cleared
+it, and saying two would claim a verdict that does not exist.
+
 ## What the gate suite being green does not cover
 
 The gate's own suites (tests/test_push_gate.py, tests/test_review_verdicts.py,

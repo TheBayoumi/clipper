@@ -39,7 +39,7 @@ import os
 import re
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -249,10 +249,20 @@ def locked(store: Path) -> Iterator[None]:
                         "unserialized"
                     ) from None
                 time.sleep(LOCK_POLL_SECONDS)
+            except OSError as exc:
+                # Contention is not the only way flock fails; a lock that cannot be
+                # taken at all is a refusal, not a traceback.
+                raise Refusal("the store lock cannot be taken", store=store, error=exc) from exc
         try:
             yield
-        finally:
+        except BaseException:
+            with contextlib.suppress(OSError):
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            raise
+        try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError as exc:
+            raise Refusal("the store lock cannot be released", store=store, error=exc) from exc
 
 
 @contextlib.contextmanager
@@ -466,7 +476,10 @@ def save(store: Path, data: dict[str, Any]) -> None:
     store and no call site whose correctness decides whether the schema holds.
     """
     validate(store, data)
-    store.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        store.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise Refusal("the store directory cannot be created", store=store, error=exc) from exc
     try:
         handle, temp_name = tempfile.mkstemp(
             dir=str(store.parent), prefix=store.name, suffix=".tmp"
@@ -961,15 +974,6 @@ def _commits_in_range(base: str, tip: str, repo: str | None) -> list[str]:
     return commits
 
 
-def resolve_range(base: str, tip: str, repo: str | None) -> list[str]:
-    """The commit set a range resolves to, before anything is recorded.
-
-    The reviewer approves this set, so it is resolved once, shown, and then
-    persisted as the same set - never re-enumerated after the fact.
-    """
-    return _commits_in_range(base, tip, repo)
-
-
 def record_range(
     store: Path,
     base: str,
@@ -981,7 +985,7 @@ def record_range(
     effort: str | None = None,
     phase: str = "pre_push",
     repo: str | None = None,
-    resolved: list[str] | None = None,
+    report: Callable[[list[str]], None] | None = None,
 ) -> list[str]:
     """Record one verdict per commit in the range, in one transaction.
 
@@ -989,7 +993,7 @@ def record_range(
     they read, and the gate never reconstructs the range afterwards: it reads
     per-commit rows.
     """
-    commits = resolved if resolved is not None else _commits_in_range(base, tip, repo)
+    commits = _commits_in_range(base, tip, repo)
     if not commits:
         raise Refusal("the range introduces no commit", range=f"{base}..{tip}")
     if reviewer not in REVIEWERS:
@@ -1000,6 +1004,10 @@ def record_range(
         raise Refusal(f"phase is not one of {', '.join(PHASES)}", phase=phase)
     if not source.strip():
         raise Refusal("a verdict needs a source: the thread, run or review it came from")
+    if report is not None:
+        # Before the store changes, not after: the set a reviewer is asked to
+        # approve is shown first, and the rows written below are those same commits.
+        report(commits)
     stamp = _now()
     with transaction(store) as data:
         for sha in commits:
@@ -1066,10 +1074,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"recorded {args.reviewer}={row['verdict']} for {args.sha}")
             return 0
         if args.command == "record-range":
-            commits = resolve_range(args.base, args.tip, args.repo)
-            print(f"{args.base}..{args.tip} resolves to {len(commits)} commit(s):")
-            for sha in commits:
-                print(f"  {sha}")
             record_range(
                 args.store,
                 args.base,
@@ -1081,7 +1085,10 @@ def main(argv: list[str] | None = None) -> int:
                 args.effort,
                 args.phase,
                 args.repo,
-                resolved=commits,
+                report=lambda commits: (
+                    print(f"{args.base}..{args.tip} resolves to {len(commits)} commit(s):"),
+                    [print(f"  {sha}") for sha in commits],
+                ),
             )
             print(f"recorded {args.reviewer}={args.verdict} for exactly that set")
             return 0
