@@ -1,20 +1,18 @@
 #!/usr/bin/env bash
-# Stage 7's pre-push gate. Enable it in a clone with:
-#   git config core.hooksPath tools/hooks
-# It reads the refs git is about to push from stdin and refuses any commit with
-# no CLEAR pre-push verdict, any deletion of main, any deletion of a branch whose
-# tip has not cleared its post-push review, and any push that would overtake the
-# post-push review of the checkpoint before it. It never reads HEAD.
+# The push gate. The only enforcement point in this repository.
 #
-# It does NOT enforce the freeze (scripts/review_freeze.py) or the main path
-# scope (scripts/push_scope_check.py): both were cut from this gate on
-# 15 December 2026 and are kept for the next stage. See
-# docs/stage7-review-gate.md before reading this hook as coverage of either.
+# git runs this and passes: $1 the remote as git names it, $2 the destination, and
+# on stdin one record per ref: <local ref> <local sha> <remote ref> <remote sha>.
+# Everything the gate decides comes from those, and from the store. It contacts no
+# remote and it reads no file from the remote.
+#
+# The design is docs/gate-design-2026-12-15-r5.md, accepted at ff9fb25. Section 8a
+# of that document is the acceptance contract.
 set -uo pipefail
 repo_root="$(git rev-parse --show-toplevel)"
 
-# Prefer the repository's own interpreter: the checks use 3.11+ syntax, and a
-# bare python3 on a machine with 3.10 fails on an import rather than a verdict.
+# Prefer the repository's own interpreter: the gate uses 3.11+ syntax, and a bare
+# python3 on a machine with 3.10 fails on an import rather than a verdict.
 if [ -n "${CLIPPER_PYTHON:-}" ]; then
     python_bin="$CLIPPER_PYTHON"
 elif [ -x "$repo_root/.venv312/bin/python" ]; then
@@ -28,7 +26,6 @@ if [ -n "${CLIPPER_VERDICT_STORE:-}" ]; then
     store_args=(--store "$CLIPPER_VERDICT_STORE")
 fi
 
-# The refs git supplies are passed to the checker untouched: no shell parsing,
-# no rebuilding, no normalising. The Python side splits them on LF and ASCII
-# spaces and refuses anything malformed.
-exec "$python_bin" "$repo_root/scripts/pre_push_check.py" "${store_args[@]}" --hook-mode
+# git's arguments are passed through untouched. The gate parses the records itself.
+exec "$python_bin" "$repo_root/scripts/push_gate.py" "${store_args[@]}" \
+    --remote-label "$1" --destination "$2"

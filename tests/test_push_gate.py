@@ -1,0 +1,388 @@
+"""The gate: one path, five promises, and the records git actually supplies.
+
+Each test is written against the design at `ff9fb25`. The hook is exercised as an
+executable, with git's own records, because a unit test that calls the decision
+function directly cannot catch a shell-level defect in the hook.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from scripts.push_gate import (
+    destination_identifier,
+    parse_records,
+)
+from scripts.review_verdicts import REVIEWERS, Refusal, load, observe, receipt_time, record
+
+ROOT = Path(__file__).resolve().parents[1]
+HOOK = ROOT / "tools" / "hooks" / "pre-push"
+WORKFLOW = ".github/workflows/production-authorisation.yml"
+ZERO = "0" * 40
+BRANCH = "refs/heads/review/unified-tts-cleanup"
+
+
+# ---------------------------------------------------------------- fixtures
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=repo, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+def _commit(repo: Path, message: str) -> str:
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _repo(tmp_path: Path) -> tuple[Path, str]:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "t@example.invalid")
+    _git(repo, "config", "user.name", "t")
+    # The hook resolves its scripts from the repository it runs in, so the fixture
+    # repository carries them as symlinks to the real ones.
+    (repo / "scripts").symlink_to(ROOT / "scripts")
+    (repo / "tools").symlink_to(ROOT / "tools")
+    (repo / ".gitignore").write_text("scripts/\ntools/\n")
+    (repo / "README.md").write_text("start\n")
+    base = _commit(repo, "base")
+    return repo, base
+
+
+def _hook(repo: Path, stdin: str, store: Path, destination: str = "https://example.invalid/r.git"):
+    return subprocess.run(
+        ["bash", str(HOOK), "origin", destination],
+        cwd=repo,
+        input=stdin,
+        capture_output=True,
+        text=True,
+        check=False,
+        env={
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "CLIPPER_PYTHON": sys.executable,
+            "CLIPPER_VERDICT_STORE": str(store),
+        },
+    )
+
+
+def _clear(store: Path, shas, phase: str = "pre_push") -> None:
+    if isinstance(shas, str):
+        shas = [shas]
+    for sha in shas:
+        for reviewer in REVIEWERS:
+            record(store, sha, reviewer, "CLEAR", source="test", phase=phase)
+
+
+def _cleared_checkpoint(store: Path, sha: str, destination: str, ref: str) -> None:
+    """Observe a commit as a ref's tip, then clear its post-push review after that."""
+    import time
+
+    observe(store, destination, ref, sha)
+    time.sleep(0.01)
+    _clear(store, sha, phase="post_push")
+
+
+# ---------------------------------------------------------------- grammar
+
+
+def test_a_malformed_record_is_refused():
+    with pytest.raises(Refusal, match="40 hex characters"):
+        parse_records(f"HEAD {ZERO[:39]}x refs/heads/a {ZERO}")
+    with pytest.raises(Refusal, match="4 non-empty fields"):
+        parse_records(f"HEAD {'a' * 40} refs/heads/a  {ZERO}")
+
+
+def test_a_deletion_must_be_marked_and_marked_ones_must_be_zero():
+    with pytest.raises(Refusal, match="must carry an all-zero local sha"):
+        parse_records(f"(delete) {'a' * 40} refs/heads/a {ZERO}")
+    with pytest.raises(Refusal, match="must be marked"):
+        parse_records(f"HEAD {ZERO} refs/heads/a {ZERO}")
+
+
+def test_two_records_for_one_ref_are_refused():
+    with pytest.raises(Refusal, match="two records name"):
+        parse_records(
+            f"HEAD {'a' * 40} refs/heads/x {'b' * 40}\n(delete) {ZERO} refs/heads/x {'b' * 40}"
+        )
+
+
+def test_gits_real_source_descriptors_are_accepted():
+    """HEAD, a revision expression, a tag ref and (delete) are all legitimate."""
+    for local_ref in ("HEAD", "HEAD~1", "a" * 40, "refs/heads/x", "refs/tags/v1"):
+        records = parse_records(f"{local_ref} {'a' * 40} refs/heads/x {'b' * 40}")
+        assert records[0].local_ref == local_ref
+    assert parse_records(f"(delete) {ZERO} refs/heads/x {'b' * 40}")[0].local_sha == ZERO
+
+
+def test_an_empty_stream_is_a_no_op_push_not_a_malformed_record(tmp_path):
+    repo, _ = _repo(tmp_path)
+    result = _hook(repo, "", tmp_path / "v.json")
+    assert result.returncode == 0
+    assert "moves no ref" in result.stdout
+
+
+# ---------------------------------------------------------------- destination identity
+
+
+def test_userinfo_is_part_of_the_identity():
+    """Two accounts on one host can be two repositories."""
+    alice = destination_identifier("ssh://alice@host/~/repository.git")
+    bob = destination_identifier("ssh://bob@host/~/repository.git")
+    assert alice != bob
+
+
+def test_the_same_local_destination_resolves_to_one_identity(tmp_path):
+    repo, _ = _repo(tmp_path)
+    assert destination_identifier("../repo", str(repo)) == destination_identifier(
+        str(repo.resolve()), str(repo)
+    )
+
+
+def test_a_path_a_url_and_an_ssh_form_never_collide():
+    path = destination_identifier("/srv/repo.git")
+    url = destination_identifier("file:///srv/repo.git")
+    ssh = destination_identifier("host:/srv/repo.git")
+    assert len({path, url, ssh}) == 3
+
+
+# ---------------------------------------------------------------- P1
+
+
+def test_an_unreviewed_commit_in_the_range_is_refused_then_allowed(tmp_path):
+    repo, base = _repo(tmp_path)
+    (repo / "README.md").write_text("one\n")
+    head = _commit(repo, "one")
+    store = tmp_path / "v.json"
+    _cleared_checkpoint(
+        store, base, destination_identifier("https://example.invalid/r.git", str(repo)), BRANCH
+    )
+
+    refused = _hook(repo, f"HEAD {head} {BRANCH} {base}\n", store)
+    assert refused.returncode == 1
+    assert "not clear" in refused.stderr
+
+    _clear(store, [head])
+    allowed = _hook(repo, f"HEAD {head} {BRANCH} {base}\n", store)
+    assert allowed.returncode == 0, allowed.stderr
+    assert "P1 1 commit(s)" in allowed.stdout
+
+
+def test_the_success_line_names_only_the_checks_that_ran(tmp_path):
+    repo, base = _repo(tmp_path)
+    (repo / "README.md").write_text("one\n")
+    head = _commit(repo, "one")
+    store = tmp_path / "v.json"
+    identity = destination_identifier("https://example.invalid/r.git", str(repo))
+    _cleared_checkpoint(store, base, identity, BRANCH)
+    _clear(store, [head])
+    result = _hook(repo, f"HEAD {head} {BRANCH} {base}\n", store)
+    assert result.returncode == 0, result.stderr
+    assert "P4" not in result.stdout  # this push is not to main
+    assert "and nothing else" in result.stdout
+
+
+# ---------------------------------------------------------------- P2
+
+
+def test_advancing_past_an_unobserved_checkpoint_is_refused(tmp_path):
+    repo, base = _repo(tmp_path)
+    (repo / "README.md").write_text("one\n")
+    head = _commit(repo, "one")
+    store = tmp_path / "v.json"
+    _clear(store, [head, base])
+    result = _hook(repo, f"HEAD {head} {BRANCH} {base}\n", store)
+    assert result.returncode == 1
+    # The gate observes the checkpoint as it decides, so its first sight of it is a
+    # receipt with no clearance after it: the bootstrap refusal, which is the same
+    # refusal as an unobserved checkpoint and just as fail-closed.
+    assert "nothing clear since that observation" in result.stderr
+
+
+def test_a_checkpoint_cleared_only_before_its_observation_is_refused(tmp_path):
+    repo, base = _repo(tmp_path)
+    (repo / "README.md").write_text("one\n")
+    head = _commit(repo, "one")
+    store = tmp_path / "v.json"
+    identity = destination_identifier("https://example.invalid/r.git", str(repo))
+    _clear(store, [head, base])
+    _clear(store, base, phase="post_push")  # cleared while nothing had observed it
+    observe(store, identity, BRANCH, base)
+    result = _hook(repo, f"HEAD {head} {BRANCH} {base}\n", store)
+    assert result.returncode == 1
+    assert "post_push" in result.stderr or "post-push" in result.stderr
+
+
+def test_a_retry_after_a_refusal_keeps_the_checkpoint_observation(tmp_path):
+    """The refused push must not reset the clock and invalidate the reviews just obtained."""
+    repo, base = _repo(tmp_path)
+    (repo / "README.md").write_text("one\n")
+    head = _commit(repo, "one")
+    store = tmp_path / "v.json"
+    identity = destination_identifier("https://example.invalid/r.git", str(repo))
+    _clear(store, [head])
+    first = _hook(repo, f"HEAD {head} {BRANCH} {base}\n", store)
+    assert first.returncode == 1
+    data = load(store)
+    before = receipt_time(data, identity, BRANCH, base)
+    _clear(store, base, phase="post_push")
+    second = _hook(repo, f"HEAD {head} {BRANCH} {base}\n", store)
+    assert second.returncode == 0, second.stderr
+    assert receipt_time(load(store), identity, BRANCH, base) == before
+
+
+# ---------------------------------------------------------------- P3
+
+
+def test_a_frozen_ref_is_refused_and_another_ref_is_not(tmp_path):
+    repo, base = _repo(tmp_path)
+    (repo / "README.md").write_text("one\n")
+    head = _commit(repo, "one")
+    store = tmp_path / "v.json"
+    identity = destination_identifier("https://example.invalid/r.git", str(repo))
+    _cleared_checkpoint(store, base, identity, BRANCH)
+    _clear(store, [head])
+    from scripts.review_verdicts import open_freeze
+
+    open_freeze(store, "overall review", BRANCH)
+    frozen = _hook(repo, f"HEAD {head} {BRANCH} {base}\n", store)
+    assert frozen.returncode == 1
+    assert "frozen" in frozen.stderr
+    other = _hook(repo, f"HEAD {head} refs/heads/other {base}\n", store)
+    assert "frozen" not in other.stderr
+
+
+# ---------------------------------------------------------------- P4
+
+
+def _main_push(repo: Path, store: Path, base: str, head: str):
+    return _hook(repo, f"HEAD {head} refs/heads/main {base}\n", store)
+
+
+def test_a_workflow_only_fast_forward_to_main_is_allowed(tmp_path):
+    repo, base = _repo(tmp_path)
+    wf = repo / WORKFLOW
+    wf.parent.mkdir(parents=True, exist_ok=True)
+    wf.write_text("name: authorisation\n")
+    head = _commit(repo, "workflow")
+    store = tmp_path / "v.json"
+    identity = destination_identifier("https://example.invalid/r.git", str(repo))
+    _cleared_checkpoint(store, base, identity, "refs/heads/main")
+    _clear(store, [head])
+    result = _main_push(repo, store, base, head)
+    assert result.returncode == 0, result.stderr
+    assert "P4 main scope" in result.stdout
+
+
+def test_another_path_on_main_is_refused_and_named(tmp_path):
+    repo, base = _repo(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "src" / "code.py").write_text("x = 1\n")
+    head = _commit(repo, "code")
+    store = tmp_path / "v.json"
+    identity = destination_identifier("https://example.invalid/r.git", str(repo))
+    _cleared_checkpoint(store, base, identity, "refs/heads/main")
+    _clear(store, [head])
+    result = _main_push(repo, store, base, head)
+    assert result.returncode == 1
+    assert "src/code.py" in result.stderr
+
+
+def test_a_non_fast_forward_to_main_is_refused(tmp_path):
+    """The destination holds a commit that is not in the pushed history."""
+    repo, base = _repo(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "side", base)
+    (repo / "README.md").write_text("side\n")
+    side = _commit(repo, "side")
+    _git(repo, "checkout", "-q", "main")
+    (repo / "README.md").write_text("main moves on\n")
+    remote_tip = _commit(repo, "main moves on")
+    store = tmp_path / "v.json"
+    identity = destination_identifier("https://example.invalid/r.git", str(repo))
+    _cleared_checkpoint(store, remote_tip, identity, "refs/heads/main")
+    _clear(store, [side])
+    result = _main_push(repo, store, remote_tip, side)
+    assert result.returncode == 1
+    assert "not a fast-forward" in result.stderr
+
+
+def test_a_merge_commit_on_main_is_refused(tmp_path):
+    repo, base = _repo(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "side", base)
+    (repo / WORKFLOW).parent.mkdir(parents=True, exist_ok=True)
+    (repo / WORKFLOW).write_text("name: authorisation\n")
+    _commit(repo, "workflow on side")
+    _git(repo, "checkout", "-q", "main")
+    (repo / "README.md").write_text("main\n")
+    _commit(repo, "main moves on")
+    _git(repo, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+    head = _git(repo, "rev-parse", "HEAD")
+    store = tmp_path / "v.json"
+    identity = destination_identifier("https://example.invalid/r.git", str(repo))
+    _cleared_checkpoint(store, base, identity, "refs/heads/main")
+
+    commits = _git(repo, "rev-list", f"{base}..{head}").split()
+    _clear(store, commits)
+    result = _main_push(repo, store, base, head)
+    assert result.returncode == 1
+    assert "merge commit" in result.stderr
+
+
+# ---------------------------------------------------------------- deletion
+
+
+def test_deleting_main_is_refused(tmp_path):
+    repo, base = _repo(tmp_path)
+    store = tmp_path / "v.json"
+    result = _hook(repo, f"(delete) {ZERO} refs/heads/main {base}\n", store)
+    assert result.returncode == 1
+    assert "may not be deleted" in result.stderr
+
+
+def test_deleting_a_branch_whose_tip_has_not_cleared_is_refused(tmp_path):
+    repo, base = _repo(tmp_path)
+    store = tmp_path / "v.json"
+    result = _hook(repo, f"(delete) {ZERO} {BRANCH} {base}\n", store)
+    assert result.returncode == 1
+    assert "nothing clear since that observation" in result.stderr
+
+
+def test_deleting_a_branch_whose_tip_has_cleared_is_allowed(tmp_path):
+    repo, base = _repo(tmp_path)
+    store = tmp_path / "v.json"
+    identity = destination_identifier("https://example.invalid/r.git", str(repo))
+    _cleared_checkpoint(store, base, identity, BRANCH)
+    result = _hook(repo, f"(delete) {ZERO} {BRANCH} {base}\n", store)
+    assert result.returncode == 0, result.stderr
+
+
+# ---------------------------------------------------------------- generations
+
+
+def test_a_returning_tip_opens_a_new_generation_and_needs_fresh_reviews(tmp_path):
+    store = tmp_path / "v.json"
+    identity = "dest"
+    observe(store, identity, BRANCH, "a" * 40)
+    observe(store, identity, BRANCH, "b" * 40)
+    observe(store, identity, BRANCH, "a" * 40)
+    generations = load(store)["observations"]["generations"]
+    assert [g["ordinal"] for g in generations] == [1, 2, 3]
+    assert [g["closed"] for g in generations] == [True, True, False]
+    current = generations[-1]
+    assert current["tip"] == "a" * 40
+    assert receipt_time(load(store), identity, BRANCH, "a" * 40) == current["observed_at"]
+
+
+def test_the_same_tip_repeated_keeps_the_generation_and_its_timestamp(tmp_path):
+    store = tmp_path / "v.json"
+    first = observe(store, "dest", BRANCH, "a" * 40)
+    second = observe(store, "dest", BRANCH, "a" * 40)
+    assert first["ordinal"] == second["ordinal"] == 1
+    assert first["observed_at"] == second["observed_at"]

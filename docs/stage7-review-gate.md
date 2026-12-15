@@ -161,3 +161,29 @@ outside the repository: a push URL carrying a token printed into a log, a store
 entry keyed by one commit and claiming another, timestamps compared as strings
 (so a missing one became "None" and sorted freshest), and full-SHA validation in
 the store. The rest are recorded here as open and are the next round's work.
+
+## Implemented: the single-path gate, 15 December 2026
+
+The gate described above was replaced. The owner's decision of 15 December was
+that all five controls stay and are enforced from one path, and the design for
+that is `docs/gate-design-2026-12-15-r5.md`, accepted at `ff9fb25`.
+
+What exists now, and all that exists:
+
+- `tools/hooks/pre-push` calls `scripts/push_gate.py` with git's own arguments.
+- `scripts/push_gate.py` is the only enforcement point. It reads the ref records
+  from stdin, takes the destination from git's `$2`, and decides P1 (every commit
+  the push introduces carries both exact-SHA pre-push verdicts), P2 (the prior
+  tip's current observation carries both post-push verdicts after it), P3 (a
+  frozen ref does not move), P4 (main is fast-forward only, no merges, every
+  introduced commit path-checked) and P5 (no raw destination in a message or the
+  store).
+- `scripts/review_verdicts.py` is the store: one lock, one transaction, three
+  sections, complete validation, explicit migration.
+- `scripts/pre_push_check.py`, `scripts/post_push_check.py`,
+  `scripts/review_freeze.py` and `scripts/push_scope_check.py` are deleted. Their
+  behaviour lives inside the one path; there is no second entry point, and no
+  command that can approve a push outside a push.
+
+The section above, "The cut of 15 December 2026", records the state between the
+cut and this implementation. It is history, not the current gate.

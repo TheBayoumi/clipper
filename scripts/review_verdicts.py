@@ -1,37 +1,50 @@
-"""Record review verdicts per commit, and refuse a push that lacks one.
+"""The verdict store: the record the push gate reads and the only thing a person writes.
 
-The owner's rule, 11 December 2026: "We need it to be both, first we review then
-push and another review happens kn the pushed code."
+Two things live here, in one file, behind one lock:
 
-The reviewer set is two, hardcoded at his instruction: open-code-review and
-ChatGPT web. His words, 15 December 2026, message
-phonemsg-01M9W3ZMZ8S6HMNSR4EM6XJZZW: "So update the hardcoded rule for 2
-reviewer instead of 3, and no exceptions". Codex is no longer in the required
-set. Two reviewers is a smaller set, not a weaker gate: both verdicts, on the
-exact pushed SHA, in both phases, with the no-overtaking rule unchanged.
+- **Verdicts**, per commit, per reviewer, per phase. A person writes these.
+- **Observations**, per destination and ref: the generations the gate has seen,
+  and the receipts for the commits that were reported as a ref's tip. Only the
+  gate writes these.
 
-From 15 December 2026 the push gate is this record plus
-`scripts/pre_push_check.py`, and nothing else: the freeze
-(`scripts/review_freeze.py`) and the main path scope
-(`scripts/push_scope_check.py`) are no longer enforced by it. Both are kept for
-the next stage. docs/stage7-review-gate.md carries the decision.
+The rules this module enforces, all of them from the design at `ff9fb25`:
 
-A verdict is stored against the full 40-character commit SHA. An abbreviated SHA
-is refused: the owner's objection was that no verdict pointed at a commit that
-still existed, and a prefix is exactly how that happens.
+- One lock, one transaction: read, validate, modify, replace atomically. A lock
+  that cannot be taken is a refusal, never a skip.
+- Complete validation on every load. A store that is not exactly what the schema
+  says is refused, never partially read.
+- Duplicate keys are refused at any level, because a merged store that keeps the
+  last value can hide an older CLEAR behind a newer history.
+- Timestamps are instants: parsed, timezone-aware, and compared as instants. A
+  verdict stamped after the moment it is compared against does not count.
+- The latest verdict is the latest by instant, and a tie between CLEAR and NOT
+  CLEAR resolves to NOT CLEAR.
+- Generations are the observation model: one current generation per destination
+  and ref, ordinals strictly increasing, a closed generation never current again.
 """
 
 from __future__ import annotations
 
-import argparse
+import contextlib
 import json
+import os
 import re
-import sys
+import tempfile
+import time
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+try:  # pragma: no cover - the platform either has it or the gate refuses to run
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
+
 STORE_DEFAULT = Path("docs/review-verdicts.json")
+LOCK_SUFFIX = ".lock"
+
+SCHEMA = 2
 
 # Two, hardcoded at his instruction - "update the hardcoded rule for 2 reviewer
 # instead of 3, and no exceptions", phonemsg-01M9W3ZMZ8S6HMNSR4EM6XJZZW.
@@ -41,59 +54,139 @@ REVIEWERS: dict[str, str] = {
 }
 
 VERDICTS = ("CLEAR", "NOT CLEAR")
-
 PHASES = ("pre_push", "post_push")
 
 SHA_RE = re.compile(r"[0-9a-f]{40}")
+ZERO_SHA = "0" * 40
 
-# The one key in the store that is not a commit entry. It holds the moments a
-# pushed tip was first observed, and it is read by post_push_check, not by the
-# verdict lookup.
-CONFIRMATIONS_KEY = "push_confirmations"
+# The sections of the store. `verdicts` is keyed by commit SHA; `observations`
+# holds the generation list; `freeze` is a single object.
+SECTIONS = ("verdicts", "observations", "freeze")
+
+LOCK_TIMEOUT_SECONDS = 5.0
+LOCK_POLL_SECONDS = 0.05
 
 
 class Refusal(Exception):
     """A refusal that names what is missing."""
 
 
+# --------------------------------------------------------------------------
+# timestamps
+
+
 def instant(value: object, *, where: str) -> datetime:
     """One stored timestamp, read as an instant on a real timeline.
 
-    The store is a JSON file a person can edit, which is exactly the store this
-    gate has to survive. A missing timestamp becomes the string "None", and
-    "None" sorts after every ISO date, so an unvalidated comparison treats a row
-    with no time at all as the freshest one in the file. A timestamp with no UTC
-    offset is refused for the same reason: it would be compared as though its
-    offset were zero, and 10:00+02:00 would look later than 09:00+00:00 when it
-    is an hour earlier.
+    A missing timestamp becomes the string "None", and "None" sorts after every
+    ISO date, so an unvalidated comparison treats a row with no time at all as
+    the freshest one in the file. A timestamp with no UTC offset is refused for
+    the same reason: it would be compared as though its offset were zero.
     """
     if not isinstance(value, str) or not value.strip():
-        raise Refusal(f"{where}: recorded_at is missing, so its instant is unknown")
+        raise Refusal(f"{where}: the timestamp is missing, so its instant is unknown")
     try:
         parsed = datetime.fromisoformat(value)
     except ValueError as exc:
-        raise Refusal(f"{where}: recorded_at {value!r} is not an ISO 8601 timestamp") from exc
+        raise Refusal(f"{where}: {value!r} is not an ISO 8601 timestamp") from exc
     if parsed.tzinfo is None:
-        raise Refusal(f"{where}: recorded_at {value!r} carries no UTC offset")
+        raise Refusal(f"{where}: {value!r} carries no UTC offset")
     return parsed
 
 
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="microseconds")
+
+
+# --------------------------------------------------------------------------
+# locking and the transaction
+
+
+@contextlib.contextmanager
+def transaction(store: Path) -> Iterator[dict[str, Any]]:
+    """Read, validate, modify and replace the store under one exclusive lock.
+
+    The lock is `flock` on a lock file that is never replaced: the kernel releases
+    it when the process exits, so a dead process cannot hold it, and there is no
+    stale-lock state to recover from. A lock that cannot be taken within the
+    bounded wait is a refusal - the gate never proceeds without it.
+    """
+    if fcntl is None:  # pragma: no cover
+        raise Refusal(
+            "this platform has no file locking, so the store cannot be serialized; "
+            "the gate refuses to run unserialized"
+        )
+    store.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = store.with_name(store.name + LOCK_SUFFIX)
+    with open(lock_path, "a+") as handle:
+        deadline = datetime.now(UTC).timestamp() + LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if datetime.now(UTC).timestamp() >= deadline:
+                    raise Refusal(
+                        f"{lock_path} is held by another writer and did not free within "
+                        f"{LOCK_TIMEOUT_SECONDS:.0f}s; refusing rather than proceeding "
+                        "unserialized"
+                    ) from None
+                time.sleep(LOCK_POLL_SECONDS)
+        try:
+            data = load(store)
+            before = json.dumps(data, sort_keys=True)
+            yield data
+            if json.dumps(data, sort_keys=True) != before:
+                save(store, data)
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    seen: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in seen:
+            raise Refusal(f"the store repeats the key {key!r}; a merged store must not keep one")
+        seen[key] = value
+    return seen
+
+
+# --------------------------------------------------------------------------
+# load and validate
+
+
 def load(store: Path) -> dict[str, Any]:
+    """The whole store, validated. Anything unexpected is a refusal."""
     if not store.exists():
-        return {}
+        return {"schema": SCHEMA, "verdicts": {}, "observations": {"generations": []}}
     try:
-        data = json.loads(store.read_text())
+        raw = store.read_text()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Refusal(f"cannot read {store}: {exc}") from exc
+    try:
+        data = json.loads(raw, object_pairs_hook=_no_duplicate_keys)
     except json.JSONDecodeError as exc:
         raise Refusal(f"{store} is not valid JSON: {exc}") from exc
     if not isinstance(data, dict):
-        raise Refusal(f"{store} is not a JSON object keyed by commit SHA")
-    for sha, entry in data.items():
-        if sha == CONFIRMATIONS_KEY:
-            continue
-        # Full SHA validation, both halves: the key is a full 40-character SHA,
-        # and the entry agrees with the key it is filed under. Both gates look an
-        # entry up by its key, so an entry whose own sha names a different commit
-        # would credit the wrong commit with the other one's verdicts.
+        raise Refusal(f"{store} is not a JSON object")
+    schema = data.get("schema")
+    if schema != SCHEMA:
+        raise Refusal(
+            f"{store} has schema {schema!r}; this gate reads schema {SCHEMA}. "
+            "Run the migration; the gate does not migrate on its own"
+        )
+    verdicts = data.setdefault("verdicts", {})
+    if not isinstance(verdicts, dict):
+        raise Refusal(f"{store}: verdicts is not an object")
+    _validate_verdicts(store, verdicts)
+    observations = data.setdefault("observations", {"generations": []})
+    _validate_observations(store, observations)
+    _validate_freeze(store, data.get("freeze"))
+    return data
+
+
+def _validate_verdicts(store: Path, verdicts: dict[str, Any]) -> None:
+    for sha, entry in verdicts.items():
         if not SHA_RE.fullmatch(sha):
             raise Refusal(
                 f"{store}: {sha!r} is not a full 40-character commit SHA, so no verdict "
@@ -107,45 +200,286 @@ def load(store: Path) -> dict[str, Any]:
         if filed_as != sha:
             raise Refusal(
                 f"{store}: entry {sha} claims to be commit {filed_as}; a verdict belongs to "
-                "the commit it is filed under, and both gates look the entry up by its key"
+                "the commit it is filed under, and the gate looks entries up by their key"
             )
-        verdicts = entry.get("verdicts")
-        if verdicts is None:
-            # An absent or null verdicts field is an empty history, not a reason
-            # to crash: record() writes into it and both checks read from it, and
-            # a KeyError or AttributeError is not a refusal.
-            verdicts = {}
-            entry["verdicts"] = verdicts
-        if not isinstance(verdicts, dict):
+        rows_by_reviewer = entry.get("verdicts")
+        if rows_by_reviewer is None:
+            rows_by_reviewer = {}
+            entry["verdicts"] = rows_by_reviewer
+        if not isinstance(rows_by_reviewer, dict):
             raise Refusal(f"{store}: entry {sha} has a non-object verdicts field")
-        for reviewer, history in verdicts.items():
-            if not isinstance(history, list):
+        for reviewer, rows in rows_by_reviewer.items():
+            if reviewer not in REVIEWERS:
+                raise Refusal(f"{store}: {sha} carries rows for unknown reviewer {reviewer!r}")
+            if not isinstance(rows, list):
                 raise Refusal(f"{store}: {sha}/{reviewer} history is not a list")
-            for row in history:
-                if not isinstance(row, dict):
-                    raise Refusal(f"{store}: {sha}/{reviewer} has a non-object row")
-                if "verdict" not in row:
-                    raise Refusal(f"{store}: {sha}/{reviewer} has a row with no verdict")
-                source = row.get("source")
-                if not isinstance(source, str) or not source.strip():
-                    # record() refuses a verdict with no provenance; a hand-edited
-                    # row must not be able to count without it.
-                    raise Refusal(f"{store}: {sha}/{reviewer} has a row with no review source")
-                if row["verdict"] not in VERDICTS:
-                    raise Refusal(f"{store}: {sha}/{reviewer} has verdict {row['verdict']!r}")
-                # F08: a row with no phase, or an unknown one, belongs to no gate.
-                if row.get("phase") not in PHASES:
-                    raise Refusal(
-                        f"{store}: {sha}/{reviewer} has a row whose phase is "
-                        f"{row.get('phase')!r}, which is not one of {', '.join(PHASES)}"
-                    )
-                instant(row.get("recorded_at"), where=f"{store}: {sha}/{reviewer} row")
-    return data
+            for row in rows:
+                _validate_row(store, sha, reviewer, row)
+
+
+def _validate_row(store: Path, sha: str, reviewer: str, row: object) -> None:
+    if not isinstance(row, dict):
+        raise Refusal(f"{store}: {sha}/{reviewer} has a non-object row")
+    if "verdict" not in row:
+        raise Refusal(f"{store}: {sha}/{reviewer} has a row with no verdict")
+    if row["verdict"] not in VERDICTS:
+        raise Refusal(f"{store}: {sha}/{reviewer} has verdict {row['verdict']!r}")
+    if row.get("phase") not in PHASES:
+        raise Refusal(
+            f"{store}: {sha}/{reviewer} has a row whose phase is {row.get('phase')!r}, "
+            f"which is not one of {', '.join(PHASES)}"
+        )
+    source = row.get("source")
+    if not isinstance(source, str) or not source.strip():
+        raise Refusal(f"{store}: {sha}/{reviewer} has a row with no review source")
+    instant(row.get("recorded_at"), where=f"{store}: {sha}/{reviewer} row")
+
+
+def _validate_observations(store: Path, observations: object) -> None:
+    if not isinstance(observations, dict):
+        raise Refusal(f"{store}: observations is not an object")
+    generations = observations.get("generations")
+    if not isinstance(generations, list):
+        raise Refusal(f"{store}: observations.generations is not a list")
+    current: dict[tuple[str, str], int] = {}
+    highest: dict[tuple[str, str], int] = {}
+    for generation in generations:
+        if not isinstance(generation, dict):
+            raise Refusal(f"{store}: an observation generation is not an object")
+        destination = generation.get("destination")
+        ref = generation.get("ref")
+        ordinal = generation.get("ordinal")
+        if not isinstance(destination, str) or not destination:
+            raise Refusal(f"{store}: a generation has no destination identifier")
+        if not isinstance(ref, str) or not ref.startswith("refs/"):
+            raise Refusal(f"{store}: a generation has no destination ref")
+        if not isinstance(ordinal, int) or ordinal < 1:
+            raise Refusal(f"{store}: {ref} has a generation ordinal that is not a positive integer")
+        pair = (destination, ref)
+        if ordinal <= highest.get(pair, 0):
+            raise Refusal(
+                f"{store}: {ref} has generation {ordinal} after {highest.get(pair)}; ordinals "
+                "must strictly increase per destination and ref"
+            )
+        highest[pair] = ordinal
+        tip = generation.get("tip")
+        if tip is not None and (not isinstance(tip, str) or not SHA_RE.fullmatch(tip)):
+            raise Refusal(f"{store}: {ref} generation {ordinal} has a tip that is not a full SHA")
+        instant(generation.get("observed_at"), where=f"{store}: {ref} generation {ordinal}")
+        closed = generation.get("closed")
+        if not isinstance(closed, bool):
+            raise Refusal(f"{store}: {ref} generation {ordinal} has no boolean closed flag")
+        receipts = generation.get("receipts")
+        if not isinstance(receipts, dict):
+            raise Refusal(f"{store}: {ref} generation {ordinal} has no receipts object")
+        for commit, observed_at in receipts.items():
+            if not SHA_RE.fullmatch(commit):
+                raise Refusal(f"{store}: {ref} generation {ordinal} has a receipt for {commit!r}")
+            instant(observed_at, where=f"{store}: {ref} generation {ordinal} receipt")
+        if tip is not None and tip not in receipts:
+            raise Refusal(
+                f"{store}: {ref} generation {ordinal} reports tip {tip} without a receipt for it"
+            )
+        if not closed:
+            if pair in current:
+                raise Refusal(
+                    f"{store}: {ref} has two current generations ({current[pair]} and {ordinal})"
+                )
+            current[pair] = ordinal
+    for (destination, ref), ordinal in current.items():
+        newest = max(
+            g["ordinal"]
+            for g in generations
+            if g.get("destination") == destination and g.get("ref") == ref
+        )
+        if ordinal != newest:
+            raise Refusal(
+                f"{store}: {ref} has current generation {ordinal} but a later one exists; "
+                "a closed generation cannot be current"
+            )
+
+
+def _validate_freeze(store: Path, freeze: object) -> None:
+    if freeze is None:
+        return
+    if not isinstance(freeze, dict):
+        raise Refusal(f"{store}: freeze is not an object")
+    state = freeze.get("state")
+    if state not in ("open", "closed"):
+        raise Refusal(f"{store}: freeze state {state!r} is not open or closed")
+    scope = freeze.get("scope")
+    if not isinstance(scope, str) or not scope.strip():
+        raise Refusal(f"{store}: freeze has no scope, so what it covers is unknown")
+    if scope != "*" and not scope.startswith("refs/"):
+        raise Refusal(f"{store}: freeze scope {scope!r} is neither * nor a full ref")
+    if state == "open":
+        if not isinstance(freeze.get("reason"), str) or not freeze["reason"].strip():
+            raise Refusal(f"{store}: an open freeze has no reason")
+        instant(freeze.get("opened_at"), where=f"{store}: freeze opened_at")
+    else:
+        instant(freeze.get("closed_at"), where=f"{store}: freeze closed_at")
 
 
 def save(store: Path, data: dict[str, Any]) -> None:
+    """Replace the store atomically: a temporary file in the same directory, then a rename."""
     store.parent.mkdir(parents=True, exist_ok=True)
-    store.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    handle, temp_name = tempfile.mkstemp(dir=str(store.parent), prefix=store.name, suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w") as stream:
+            stream.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, store)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp_name)
+        raise
+
+
+# --------------------------------------------------------------------------
+# verdicts
+
+
+def latest(rows: list[dict[str, Any]], *, where: str) -> dict[str, Any] | None:
+    """The latest row by its own instant. A tie between CLEAR and NOT CLEAR is NOT CLEAR."""
+    if not rows:
+        return None
+    ordered = sorted(rows, key=lambda row: instant(row.get("recorded_at"), where=where))
+    newest = ordered[-1]
+    newest_instant = instant(newest.get("recorded_at"), where=where)
+    tied = [
+        row for row in ordered if instant(row.get("recorded_at"), where=where) == newest_instant
+    ]
+    if len(tied) > 1 and any(row["verdict"] != "CLEAR" for row in tied):
+        return next(row for row in tied if row["verdict"] != "CLEAR")
+    return newest
+
+
+def _rows(store: Path, data: dict[str, Any], sha: str, reviewer: str, phase: str) -> list:
+    entry = data.get("verdicts", {}).get(sha, {})
+    rows = entry.get("verdicts", {}).get(reviewer) or []
+    return [row for row in rows if row.get("phase") == phase]
+
+
+def missing(store: Path, shas: str | list[str], phase: str = "pre_push") -> list[str]:
+    """Reviewers with no current CLEAR verdict in this phase for these commits."""
+    wanted = [shas] if isinstance(shas, str) else list(shas)
+    for sha in wanted:
+        if not SHA_RE.fullmatch(sha):
+            raise Refusal(f"{sha!r} is not a full 40-character commit SHA")
+    data = load(store)
+    absent: list[str] = []
+    for reviewer in REVIEWERS:
+        for sha in wanted:
+            rows = _rows(store, data, sha, reviewer, phase)
+            newest = latest(rows, where=f"{store}: {sha}/{reviewer}")
+            if newest is None or newest["verdict"] != "CLEAR":
+                if reviewer not in absent:
+                    absent.append(reviewer)
+                break
+    return absent
+
+
+def missing_in(data: dict[str, Any], shas: str | list[str], phase: str = "pre_push") -> list[str]:
+    """Reviewers with no current CLEAR verdict in this phase, on data already loaded."""
+    wanted = [shas] if isinstance(shas, str) else list(shas)
+    for sha in wanted:
+        if not SHA_RE.fullmatch(sha):
+            raise Refusal(f"{sha!r} is not a full 40-character commit SHA")
+    absent: list[str] = []
+    for reviewer in REVIEWERS:
+        for sha in wanted:
+            entry = data.get("verdicts", {}).get(sha, {})
+            rows = [
+                row
+                for row in (entry.get("verdicts", {}).get(reviewer) or [])
+                if row.get("phase") == phase
+            ]
+            newest = latest(rows, where=f"{sha}/{reviewer}")
+            if newest is None or newest["verdict"] != "CLEAR":
+                if reviewer not in absent:
+                    absent.append(reviewer)
+                break
+    return absent
+
+
+def require_clear_in(data: dict[str, Any], shas: str | list[str], phase: str = "pre_push") -> None:
+    """The gate's P1 check, on data already in a transaction."""
+    wanted = [shas] if isinstance(shas, str) else list(shas)
+    absent = missing_in(data, wanted, phase)
+    if not absent:
+        return
+    what = "push refused" if phase == "pre_push" else "continuing refused"
+    lines = [
+        f"{what} for {len(wanted)} commit(s): no CLEAR {phase} verdict from "
+        f"{len(absent)} required reviewer(s)"
+    ]
+    for reviewer in absent:
+        for sha in wanted:
+            entry = data.get("verdicts", {}).get(sha, {})
+            rows = [
+                row
+                for row in (entry.get("verdicts", {}).get(reviewer) or [])
+                if row.get("phase") == phase
+            ]
+            newest = latest(rows, where=f"{sha}/{reviewer}")
+            if newest is None or newest["verdict"] != "CLEAR":
+                lines.append(f"  {sha}: {REVIEWERS[reviewer]} ({reviewer}) is not clear")
+    raise Refusal("\n".join(lines))
+
+
+def require_clear(store: Path, shas: str | list[str], phase: str = "pre_push") -> None:
+    wanted = [shas] if isinstance(shas, str) else list(shas)
+    absent = missing(store, wanted, phase)
+    if not absent:
+        return
+    what = "push refused" if phase == "pre_push" else "continuing refused"
+    lines = [
+        f"{what} for {len(wanted)} commit(s): no CLEAR {phase} verdict from "
+        f"{len(absent)} required reviewer(s)"
+    ]
+    data = load(store)
+    for reviewer in absent:
+        for sha in wanted:
+            rows = _rows(store, data, sha, reviewer, phase)
+            newest = latest(rows, where=f"{store}: {sha}/{reviewer}")
+            if newest is None or newest["verdict"] != "CLEAR":
+                lines.append(f"  {sha}: {REVIEWERS[reviewer]} ({reviewer}) is not clear")
+    raise Refusal("\n".join(lines))
+
+
+def require_clear_after(store: Path, sha: str, phase: str, observed_at: str) -> None:
+    """Like require_clear, but only verdicts recorded after `observed_at` count."""
+    require_clear_after_in(load(store), sha, phase, observed_at)
+
+
+def require_clear_after_in(data: dict[str, Any], sha: str, phase: str, observed_at: str) -> None:
+    """P2's clearance test, on data already in a transaction."""
+    if not SHA_RE.fullmatch(sha):
+        raise Refusal(f"{sha!r} is not a full 40-character commit SHA")
+    threshold = instant(observed_at, where=f"the observation of {sha}")
+    now = datetime.now(UTC)
+    absent: list[str] = []
+    for reviewer in REVIEWERS:
+        entry = data.get("verdicts", {}).get(sha, {})
+        rows = [
+            row
+            for row in (entry.get("verdicts", {}).get(reviewer) or [])
+            if row.get("phase") == phase
+            and threshold < instant(row.get("recorded_at"), where=f"{sha}/{reviewer}") <= now
+        ]
+        newest = latest(rows, where=f"{sha}/{reviewer}")
+        if newest is None or newest["verdict"] != "CLEAR":
+            absent.append(reviewer)
+    if not absent:
+        return
+    lines = [
+        f"continuing refused for {sha}: no CLEAR {phase} verdict recorded after "
+        f"{observed_at} from {len(absent)} required reviewer(s)"
+    ]
+    for reviewer in absent:
+        lines.append(f"  {reviewer}: nothing clear since that observation")
+    raise Refusal("\n".join(lines))
 
 
 def record(
@@ -158,6 +492,7 @@ def record(
     effort: str | None = None,
     phase: str = "pre_push",
 ) -> dict[str, Any]:
+    """Record one reviewer's verdict for one commit, in one transaction."""
     if not SHA_RE.fullmatch(sha):
         raise Refusal(f"{sha!r} is not a full 40-character commit SHA")
     if reviewer not in REVIEWERS:
@@ -171,112 +506,289 @@ def record(
         raise Refusal(f"phase {phase!r} is not one of {', '.join(PHASES)}")
     if not source.strip():
         raise Refusal("a verdict needs a source: the thread, run or review it came from")
-
-    data = load(store)
-    entry = data.setdefault(sha, {"sha": sha, "verdicts": {}})
-    history = entry["verdicts"].setdefault(reviewer, [])
-    record_row: dict[str, Any] = {
+    row: dict[str, Any] = {
         "phase": phase,
         "verdict": verdict,
         "source": source,
-        "recorded_at": datetime.now(UTC).isoformat(timespec="microseconds"),
+        "recorded_at": _now(),
     }
     if model:
-        record_row["model"] = model
+        row["model"] = model
     if effort:
-        record_row["effort"] = effort
-    history.append(record_row)
-    save(store, data)
-    return record_row
+        row["effort"] = effort
+    with transaction(store) as data:
+        entry = data["verdicts"].setdefault(sha, {"sha": sha, "verdicts": {}})
+        entry["verdicts"].setdefault(reviewer, []).append(row)
+    return row
 
 
-def missing(store: Path, sha: str, phase: str = "pre_push") -> list[str]:
-    """Reviewers with no CLEAR verdict in this phase for this exact commit."""
-    if not SHA_RE.fullmatch(sha):
-        raise Refusal(f"{sha!r} is not a full 40-character commit SHA")
-    data = load(store)
-    entry = data.get(sha, {})
-    verdicts = entry.get("verdicts", {})
-    out: list[str] = []
-    for reviewer in REVIEWERS:
-        history = [
-            row for row in (verdicts.get(reviewer) or []) if row.get("phase", "pre_push") == phase
-        ]
-        # The latest verdict is the latest by its own instant, not by its position
-        # in the list: a history is a JSON array anyone can reorder, and reading it
-        # by position lets an earlier CLEAR outrank a later NOT CLEAR.
-        latest = (
-            max(history, key=lambda row: instant(row.get("recorded_at"), where=f"{reviewer} row"))[
-                "verdict"
-            ]
-            if history
-            else None
-        )
-        if latest != "CLEAR":
-            out.append(reviewer)
-    return out
+# --------------------------------------------------------------------------
+# observations: generations and receipts
 
 
-def require_clear(store: Path, sha: str, phase: str = "pre_push") -> None:
-    absent = missing(store, sha, phase)
-    if not absent:
+def _generation_pair(destination: str, ref: str) -> dict[str, Any]:
+    return {"destination": destination, "ref": ref}
+
+
+def current_generation(data: dict[str, Any], destination: str, ref: str) -> dict[str, Any] | None:
+    for generation in data["observations"]["generations"]:
+        if (
+            generation.get("destination") == destination
+            and generation.get("ref") == ref
+            and not generation.get("closed")
+        ):
+            return generation
+    return None
+
+
+def observe_generation(
+    data: dict[str, Any],
+    destination: str,
+    ref: str,
+    reported_tip: str | None,
+) -> dict[str, Any]:
+    """Apply one git report to the generation state, on data already in a transaction.
+
+    `reported_tip` is git's `<remote sha>`, or None when it is all-zero (the
+    destination reported no such ref). `local sha` is deliberately absent here: it
+    says what the push proposes, never what the destination holds.
+    """
+    if reported_tip is not None and not SHA_RE.fullmatch(reported_tip):
+        raise Refusal(f"{reported_tip!r} is not a full 40-character commit SHA")
+    if True:
+        generations = data["observations"]["generations"]
+        current = current_generation(data, destination, ref)
+        if current is None:
+            ordinal = 1 + max(
+                [
+                    g["ordinal"]
+                    for g in generations
+                    if g.get("destination") == destination and g.get("ref") == ref
+                ]
+                or [0]
+            )
+            generation = {
+                **_generation_pair(destination, ref),
+                "ordinal": ordinal,
+                "tip": reported_tip,
+                "observed_at": _now(),
+                "closed": False,
+                "receipts": {},
+            }
+            if reported_tip is not None:
+                generation["receipts"][reported_tip] = generation["observed_at"]
+            generations.append(generation)
+            return generation
+        if current.get("tip") == reported_tip:
+            return current
+        current["closed"] = True
+        ordinal = current["ordinal"] + 1
+        generation = {
+            **_generation_pair(destination, ref),
+            "ordinal": ordinal,
+            "tip": reported_tip,
+            "observed_at": _now(),
+            "closed": False,
+            "receipts": {},
+        }
+        if reported_tip is not None:
+            generation["receipts"][reported_tip] = generation["observed_at"]
+        generations.append(generation)
+        return generation
+
+
+def observe(
+    store: Path,
+    destination: str,
+    ref: str,
+    reported_tip: str | None,
+) -> dict[str, Any]:
+    """Apply one git report inside its own transaction."""
+    with transaction(store) as data:
+        return observe_generation(data, destination, ref, reported_tip)
+
+
+def receipt_time(data: dict[str, Any], destination: str, ref: str, commit: str) -> str | None:
+    """When this commit was last reported as that ref's tip in the current generation."""
+    generation = current_generation(data, destination, ref)
+    if generation is None:
+        return None
+    return generation.get("receipts", {}).get(commit)
+
+
+# --------------------------------------------------------------------------
+# freeze
+
+
+def freeze_status(data: dict[str, Any]) -> dict[str, Any] | None:
+    freeze = data.get("freeze")
+    return freeze if isinstance(freeze, dict) and freeze.get("state") == "open" else None
+
+
+def require_not_frozen(data: dict[str, Any], ref: str) -> None:
+    """Refuse when an open freeze covers this ref, at this instant."""
+    freeze = freeze_status(data)
+    if freeze is None:
         return
-    what = "push refused" if phase == "pre_push" else "continuing refused"
-    lines = [
-        f"{what} for {sha}: no CLEAR {phase} verdict from "
-        + str(len(absent))
-        + " required reviewer(s)"
-    ]
-    for reviewer in absent:
-        lines.append(f"  missing or not clear: {REVIEWERS[reviewer]} ({reviewer})")
-    raise Refusal("\n".join(lines))
-
-
-def require_clear_after(store: Path, sha: str, phase: str, not_before: str) -> None:
-    """Like require_clear, but only verdicts recorded after `not_before` count."""
-    if not SHA_RE.fullmatch(sha):
-        raise Refusal(f"{sha!r} is not a full 40-character commit SHA")
-    threshold = instant(not_before, where=f"the moment {sha} was observed on the remote")
-    data = load(store)
-    entry = data.get(sha, {})
-    verdicts = entry.get("verdicts", {}) if isinstance(entry, dict) else {}
-    now = datetime.now(UTC)
-    absent: list[str] = []
-    for reviewer in REVIEWERS:
-        rows = [
-            row
-            for row in (verdicts.get(reviewer) or [])
-            if row["phase"] == phase
-            and instant(row.get("recorded_at"), where=f"{store}: {sha}/{reviewer} row") > threshold
-        ]
-        # A verdict stamped after this instant is not evidence that the review
-        # happened before it: it is a clock that disagrees with this one, and a
-        # fast clock would otherwise let a review approve a push before the review
-        # was given. It does not count.
-        rows = [
-            row
-            for row in rows
-            if instant(row.get("recorded_at"), where=f"{store}: {sha}/{reviewer} row") <= now
-        ]
-        latest = (
-            max(rows, key=lambda row: instant(row.get("recorded_at"), where=f"{reviewer} row"))
-            if rows
-            else None
-        )
-        if latest is None or latest["verdict"] != "CLEAR":
-            absent.append(reviewer)
-    if not absent:
+    scope = freeze["scope"]
+    if scope not in ("*", ref):
         return
-    lines = [
-        f"continuing refused for {sha}: no CLEAR {phase} verdict recorded after "
-        f"{not_before} from {len(absent)} required reviewer(s)"
-    ]
-    for reviewer in absent:
-        lines.append(f"  missing or not clear since the push was observed: {REVIEWERS[reviewer]}")
-    raise Refusal("\n".join(lines))
+    raise Refusal(
+        f"push refused: {scope} is frozen since {freeze.get('opened_at')} for an overall "
+        f"review - {freeze.get('reason')}. close the freeze when that review finishes."
+    )
+
+
+def open_freeze(store: Path, reason: str, scope: str) -> dict[str, Any]:
+    if not reason.strip():
+        raise Refusal("a freeze needs a reason: what overall review is reading the branch")
+    if scope != "*" and not scope.startswith("refs/"):
+        raise Refusal(f"freeze scope {scope!r} is neither * nor a full ref")
+    with transaction(store) as data:
+        existing = freeze_status(data)
+        if existing is not None:
+            raise Refusal(
+                f"a freeze is already open on {existing['scope']} since "
+                f"{existing.get('opened_at')} - {existing.get('reason')}. close it first."
+            )
+        freeze = {
+            "state": "open",
+            "scope": scope,
+            "reason": reason,
+            "opened_at": _now(),
+        }
+        data["freeze"] = freeze
+        return freeze
+
+
+def close_freeze(store: Path, note: str) -> dict[str, Any]:
+    if not note.strip():
+        raise Refusal("closing a freeze needs a note: what finished")
+    with transaction(store) as data:
+        freeze = freeze_status(data)
+        if freeze is None:
+            raise Refusal("no freeze is open")
+        freeze["state"] = "closed"
+        freeze["closed_at"] = _now()
+        freeze["note"] = note
+        data["freeze"] = freeze
+        return freeze
+
+
+# --------------------------------------------------------------------------
+# migration
+
+
+def migrate(store: Path) -> dict[str, int]:
+    """Bring an older store to this schema, under the lock.
+
+    Historical verdict rows keep their exact-SHA meaning after validation.
+    Historical observation rows are **discarded**: in the format this store used,
+    the destination appeared in the observation's key as well as its value, so
+    keeping either would keep a credential in a tracked file. They were never
+    enforcement evidence, so nothing the gate needs is lost.
+    """
+    if not store.exists():
+        raise Refusal(f"no store at {store} to migrate")
+    try:
+        raw = json.loads(store.read_text(), object_pairs_hook=_no_duplicate_keys)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Refusal(f"cannot read {store}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise Refusal(f"{store} is not valid JSON: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise Refusal(f"{store} is not a JSON object")
+    dropped = 0
+    verdicts: dict[str, Any] = {}
+    for sha, entry in raw.items():
+        if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
+            # Not a commit entry: the old observations, or anything else. Dropped.
+            dropped += 1
+            continue
+        verdicts[sha] = entry
+    migrated = {"schema": SCHEMA, "verdicts": verdicts, "observations": {"generations": []}}
+    _validate_verdicts(store, migrated["verdicts"])
+    save(store, migrated)
+    return {"commits_kept": len(verdicts), "entries_dropped": dropped}
+
+
+# --------------------------------------------------------------------------
+# the person-facing CLI: recording, migrating, and reading. It cannot approve.
+
+
+def _commits_in_range(base: str, tip: str, repo: str | None) -> list[str]:
+    """The commits git introduces between base and tip, with replacement objects off."""
+    import subprocess
+
+    if not SHA_RE.fullmatch(base) or not SHA_RE.fullmatch(tip):
+        raise Refusal("a range needs two full 40-character commit SHAs")
+    result = subprocess.run(
+        ["git", "--no-replace-objects", "rev-list", f"{base}..{tip}"],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=repo,
+    )
+    if result.returncode != 0:
+        raise Refusal(f"cannot enumerate {base}..{tip}: {result.stderr.strip()}")
+    commits = [line.strip() for line in result.stdout.split("\n") if line.strip()]
+    if tip not in commits:
+        commits.append(tip)
+    return commits
+
+
+def record_range(
+    store: Path,
+    base: str,
+    tip: str,
+    reviewer: str,
+    verdict: str,
+    source: str,
+    model: str | None = None,
+    effort: str | None = None,
+    phase: str = "pre_push",
+    repo: str | None = None,
+) -> list[str]:
+    """Record one verdict per commit in the range, in one transaction.
+
+    The range is resolved once, the commit set is what the reviewer is asserting
+    they read, and the gate never reconstructs the range afterwards: it reads
+    per-commit rows.
+    """
+    commits = _commits_in_range(base, tip, repo)
+    if not commits:
+        raise Refusal(f"{base}..{tip} introduces no commit")
+    if reviewer not in REVIEWERS:
+        raise Refusal(f"{reviewer!r} is not one of the required reviewers")
+    if verdict not in VERDICTS:
+        raise Refusal(f"verdict {verdict!r} is not one of {', '.join(VERDICTS)}")
+    if phase not in PHASES:
+        raise Refusal(f"phase {phase!r} is not one of {', '.join(PHASES)}")
+    if not source.strip():
+        raise Refusal("a verdict needs a source: the thread, run or review it came from")
+    stamp = _now()
+    with transaction(store) as data:
+        for sha in commits:
+            row: dict[str, Any] = {
+                "phase": phase,
+                "verdict": verdict,
+                "source": source,
+                "recorded_at": stamp,
+                "range": f"{base}..{tip}",
+            }
+            if model:
+                row["model"] = model
+            if effort:
+                row["effort"] = effort
+            entry = data["verdicts"].setdefault(sha, {"sha": sha, "verdicts": {}})
+            entry["verdicts"].setdefault(reviewer, []).append(row)
+    return commits
 
 
 def main(argv: list[str] | None = None) -> int:
+    import argparse
+    import sys
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--store", default=str(STORE_DEFAULT), type=Path)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -290,9 +802,19 @@ def main(argv: list[str] | None = None) -> int:
     rec.add_argument("--effort")
     rec.add_argument("--phase", default="pre_push", choices=PHASES)
 
-    chk = sub.add_parser("check", help="exit non-zero unless every required reviewer is CLEAR")
-    chk.add_argument("--sha", required=True)
-    chk.add_argument("--phase", default="pre_push", choices=PHASES)
+    rng = sub.add_parser("record-range", help="record one verdict per commit in a range")
+    rng.add_argument("--base", required=True)
+    rng.add_argument("--tip", required=True)
+    rng.add_argument("--reviewer", required=True, choices=sorted(REVIEWERS))
+    rng.add_argument("--verdict", required=True, choices=VERDICTS)
+    rng.add_argument("--source", required=True)
+    rng.add_argument("--model")
+    rng.add_argument("--effort")
+    rng.add_argument("--phase", default="pre_push", choices=PHASES)
+    rng.add_argument("--repo", default=None)
+
+    sub.add_parser("migrate", help="bring an older store to this schema, discarding observations")
+    sub.add_parser("status", help="print what the store holds; approves nothing")
 
     args = parser.parse_args(argv)
     try:
@@ -309,8 +831,40 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(f"recorded {args.reviewer}={row['verdict']} for {args.sha}")
             return 0
-        require_clear(args.store, args.sha, args.phase)
-        print(f"{args.sha} carries a CLEAR {args.phase} verdict from every required reviewer")
+        if args.command == "record-range":
+            commits = record_range(
+                args.store,
+                args.base,
+                args.tip,
+                args.reviewer,
+                args.verdict,
+                args.source,
+                args.model,
+                args.effort,
+                args.phase,
+                args.repo,
+            )
+            print(f"recorded {args.reviewer}={args.verdict} for {len(commits)} commit(s)")
+            for sha in commits:
+                print(f"  {sha}")
+            return 0
+        if args.command == "migrate":
+            counts = migrate(args.store)
+            print(
+                f"migrated {args.store}: {counts['commits_kept']} commit(s) kept, "
+                f"{counts['entries_dropped']} non-commit entr(ies) discarded"
+            )
+            return 0
+        data = load(args.store)
+        generations = data["observations"]["generations"]
+        open_generations = [g for g in generations if not g.get("closed")]
+        freeze = freeze_status(data)
+        print(f"commits with verdicts: {len(data['verdicts'])}")
+        print(f"observation generations: {len(generations)} ({len(open_generations)} current)")
+        print(
+            "freeze: "
+            + ("none" if freeze is None else f"{freeze['scope']} since {freeze['opened_at']}")
+        )
         return 0
     except Refusal as refusal:
         print(str(refusal), file=sys.stderr)

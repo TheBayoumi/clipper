@@ -1,0 +1,482 @@
+"""The push gate: one path, five promises.
+
+This is the only executable that decides whether a push may proceed. git runs it
+through `tools/hooks/pre-push`, which passes git's own arguments: the ref records
+on stdin, the remote as `$1`, and the destination as `$2`. Nothing else in the
+tree can approve, refuse or record a push.
+
+The design this implements is `docs/gate-design-2026-12-15-r5.md`, accepted at
+commit `ff9fb25`. Section 8a of that document is the acceptance contract; the
+promises are:
+
+- **P1** every commit in the required locally enumerated range, including the
+  proposed tip, has both exact-SHA pre-push CLEAR verdicts.
+- **P2** the prior tip's current observed generation has both post-push CLEAR
+  verdicts recorded after its observation.
+- **P3** a ref that is frozen at the decision instant is refused.
+- **P4** main updates are fast-forward only, introduced merges are refused, and
+  every introduced commit's path comparison contains no unauthorised change.
+- **P5** the gate does not emit or persist raw destination arguments and does not
+  forward git diagnostics.
+
+The gate never contacts a remote. What git reports is the input; what git next
+reports is the only evidence a commit landed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import re
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts.review_verdicts import (
+    STORE_DEFAULT,
+    ZERO_SHA,
+    Refusal,
+    close_freeze,
+    freeze_status,
+    load,
+    observe_generation,
+    open_freeze,
+    receipt_time,
+    require_clear_after_in,
+    require_clear_in,
+    require_not_frozen,
+    transaction,
+)
+
+# The one path main may carry, from the owner's rule that main stays out of scope
+# except for the authorisation workflow.
+MAIN_ALLOWED: tuple[str, ...] = (".github/workflows/production-authorisation.yml",)
+
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+SCP_STYLE = re.compile(r"^[^/@\s]+@[^/:\s]+:")
+DESTINATION_LABEL = "the push destination"
+
+
+# --------------------------------------------------------------------------
+# input grammar
+
+
+class Record(tuple):
+    """One `<local ref> <local sha> <remote ref> <remote sha>` record from git."""
+
+    __slots__ = ()
+
+    def __new__(cls, local_ref: str, local_sha: str, remote_ref: str, remote_sha: str):
+        return super().__new__(cls, (local_ref, local_sha, remote_ref, remote_sha))
+
+    local_ref = property(lambda self: self[0])
+    local_sha = property(lambda self: self[1])
+    remote_ref = property(lambda self: self[2])
+    remote_sha = property(lambda self: self[3])
+
+
+def parse_records(text: str) -> list[Record]:
+    """Split git's pre-push records on LF and each record on ASCII spaces only.
+
+    `str.splitlines()` also splits on U+2028 and friends, which git permits in ref
+    names, so a ref containing one would be cut into fragments. A malformed record
+    is a refusal, not a skip.
+    """
+    records: list[Record] = []
+    seen: set[str] = set()
+    for line in text.split("\n"):
+        if not line.strip():
+            continue
+        parts = line.split(" ")
+        if len(parts) != 4 or any(not field for field in parts):
+            raise Refusal(f"malformed pre-push record, expected 4 non-empty fields: {line!r}")
+        local_ref, local_sha, remote_ref, remote_sha = parts
+        if not remote_ref.startswith("refs/"):
+            raise Refusal(
+                f"pre-push record names {remote_ref!r}, which is not a full destination ref"
+            )
+        for label, sha in (("local", local_sha), ("remote", remote_sha)):
+            if sha != ZERO_SHA and not SHA_RE.fullmatch(sha):
+                raise Refusal(
+                    f"pre-push record has a {label} sha that is not 40 hex characters: {sha!r}"
+                )
+        deletion_marker = local_ref == "(delete)"
+        if deletion_marker and local_sha != ZERO_SHA:
+            raise Refusal("a (delete) record must carry an all-zero local sha")
+        if local_sha == ZERO_SHA and not deletion_marker:
+            raise Refusal(
+                f"an all-zero local sha must be marked (delete); this record says {local_ref!r}"
+            )
+        if remote_ref in seen:
+            raise Refusal(
+                f"two records name {remote_ref}; one push cannot both move and delete a ref"
+            )
+        seen.add(remote_ref)
+        records.append(Record(local_ref, local_sha, remote_ref, remote_sha))
+    return records
+
+
+# --------------------------------------------------------------------------
+# destination identity
+
+
+def destination_identifier(spec: str, repo: str | None = None) -> str:
+    """A stable, opaque identity for the destination, with nothing printable in it.
+
+    The descriptor keeps every component that can select a repository - userinfo,
+    port, path and query - because treating two repositories as one identity reuses
+    a clearance across them, while treating one repository as two only costs an
+    extra review. The kind is part of the hash, so a path, a URL and an SSH short
+    form can never collide.
+    """
+    if "://" in spec:
+        parts = urlsplit(spec)
+        scheme = parts.scheme.lower()
+        userinfo, _, hostport = parts.netloc.rpartition("@")
+        host, _, port = hostport.partition(":")
+        netloc = (userinfo + "@" if userinfo else "") + host.lower()
+        if port:
+            netloc += ":" + port
+        kind = "url"
+        descriptor = f"{scheme}://{netloc}{parts.path}"
+        if parts.query:
+            descriptor += "?" + parts.query
+    elif SCP_STYLE.match(spec):
+        kind = "ssh"
+        descriptor = spec
+    else:
+        kind = "path"
+        base = Path(repo) if repo else Path.cwd()
+        descriptor = (
+            str((base / spec).resolve()) if not spec.startswith("/") else str(Path(spec).resolve())
+        )
+    return hashlib.sha256((kind + "\n" + descriptor).encode("utf-8")).hexdigest()
+
+
+def label(spec: str) -> str:
+    """How the destination is named in a message: never the argument itself."""
+    return DESTINATION_LABEL
+
+
+# --------------------------------------------------------------------------
+# git, read-only
+
+
+def _git(repo: str | None, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "--no-replace-objects", *args],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=repo,
+    )
+
+
+def is_commit(sha: str, repo: str | None) -> bool:
+    result = _git(repo, "cat-file", "-t", sha)
+    return result.returncode == 0 and result.stdout.strip() == "commit"
+
+
+def is_ancestor(ancestor: str, descendant: str, repo: str | None) -> bool:
+    result = _git(repo, "merge-base", "--is-ancestor", ancestor, descendant)
+    return result.returncode == 0
+
+
+def parent_of(sha: str, repo: str | None) -> str | None:
+    result = _git(repo, "rev-list", "--parents", "-n", "1", sha)
+    if result.returncode != 0:
+        return None
+    fields = result.stdout.split()
+    return fields[1] if len(fields) > 1 else None
+
+
+def is_merge(sha: str, repo: str | None) -> bool:
+    result = _git(repo, "rev-list", "--parents", "-n", "1", sha)
+    if result.returncode != 0:
+        return False
+    return len(result.stdout.split()) > 2
+
+
+def introduced_commits(remote_sha: str | None, local_sha: str, repo: str | None) -> list[str]:
+    """Every commit this push introduces, plus the tip itself.
+
+    A successful `rev-list` is not evidence of complete ancestry - a shallow clone
+    answers zero while enumerating only what it has - so a shallow repository is
+    refused unless the range is empty.
+    """
+    shallow = _git(repo, "rev-parse", "--is-shallow-repository")
+    if shallow.returncode == 0 and shallow.stdout.strip() == "true":
+        raise Refusal(
+            "push refused: this is a shallow repository, so the range a push introduces "
+            "cannot be enumerated; fetch the full history first"
+        )
+    commits: list[str] = []
+    if remote_sha is not None:
+        result = _git(repo, "rev-list", f"{remote_sha}..{local_sha}")
+        if result.returncode != 0:
+            raise Refusal(
+                f"push refused: cannot enumerate {remote_sha}..{local_sha}: {result.stderr.strip()}"
+            )
+        commits = [line.strip() for line in result.stdout.split("\n") if line.strip()]
+    else:
+        result = _git(repo, "rev-list", local_sha)
+        if result.returncode != 0:
+            raise Refusal(f"push refused: cannot enumerate the history of {local_sha}")
+        commits = [line.strip() for line in result.stdout.split("\n") if line.strip()]
+    if local_sha not in commits:
+        commits.append(local_sha)
+    return commits
+
+
+def changed_paths(base: str, sha: str, repo: str | None) -> list[str]:
+    """The paths one commit changes, with every setting that could hide one disabled."""
+    result = subprocess.run(
+        [
+            "git",
+            "--no-replace-objects",
+            "diff",
+            "--name-only",
+            "--no-relative",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+            base,
+            sha,
+            "--",
+        ],
+        capture_output=True,
+        check=False,
+        cwd=repo,
+    )
+    if result.returncode != 0:
+        stderr = result.stderr.decode("utf-8", "replace").strip()
+        raise Refusal(f"push refused: cannot read {base}..{sha}: {stderr}")
+    return [part.decode("utf-8", "replace") for part in result.stdout.split(b"\0") if part]
+
+
+# --------------------------------------------------------------------------
+# the decision
+
+
+def _refuse_advance(
+    data: dict,
+    record: Record,
+    destination: str,
+    repo: str | None,
+    refusals: list[str],
+) -> list[str]:
+    """P1, P2 and P4 for one advancing record. Returns the checks that ran."""
+    checks: list[str] = []
+    local_sha = record.local_sha
+    remote_sha = None if record.remote_sha == ZERO_SHA else record.remote_sha
+
+    if not is_commit(local_sha, repo):
+        refusals.append(f"push refused for {local_sha}: not a commit in this repository")
+        return checks
+
+    commits = introduced_commits(remote_sha, local_sha, repo)
+    try:
+        require_clear_in(data, commits)
+        checks.append(f"P1 {len(commits)} commit(s)")
+    except Refusal as refusal:
+        refusals.append(str(refusal))
+
+    if remote_sha is not None:
+        observed_at = receipt_time(data, destination, record.remote_ref, remote_sha)
+        if observed_at is None:
+            refusals.append(
+                f"push refused: {remote_sha} is the tip {record.remote_ref} replaces, and "
+                "this gate has no observation of it; a post-push review cannot be ordered "
+                "against a push nobody saw"
+            )
+        else:
+            try:
+                require_clear_after_in(data, remote_sha, "post_push", observed_at)
+                checks.append("P2 checkpoint")
+            except Refusal as refusal:
+                refusals.append(f"push refused: the checkpoint before this one. {refusal}")
+
+    if record.remote_ref == "refs/heads/main":
+        if remote_sha is None:
+            refusals.append(
+                "push refused: a push that creates main has no comparison base, so what it "
+                "carries cannot be established"
+            )
+            return checks
+        if not is_ancestor(remote_sha, local_sha, repo):
+            refusals.append(
+                f"push refused: {remote_sha} is not an ancestor of {local_sha}, so this is not a "
+                "fast-forward and main may not be rewritten"
+            )
+            return checks
+        outside: list[str] = []
+        for commit in commits:
+            if is_merge(commit, repo):
+                refusals.append(
+                    f"push refused: {commit} is a merge commit and main may not carry one"
+                )
+                continue
+            parent = parent_of(commit, repo)
+            if parent is None:
+                refusals.append(
+                    f"push refused: {commit} has no parent, so its path comparison cannot be made"
+                )
+                continue
+            for path in changed_paths(parent, commit, repo):
+                if path not in MAIN_ALLOWED:
+                    outside.append(path)
+        if outside:
+            refusals.append(
+                "push refused: a push to main may carry only "
+                + ", ".join(MAIN_ALLOWED)
+                + f", and this one changes {len(outside)} other path(s): "
+                + ", ".join(outside[:20])
+                + (" ..." if len(outside) > 20 else "")
+            )
+        else:
+            checks.append("P4 main scope")
+    return checks
+
+
+def decide(
+    data: dict,
+    records: list[Record],
+    destination: str,
+    repo: str | None,
+) -> tuple[list[str], list[str]]:
+    """Refusal texts and the checks that ran, for every record git supplied."""
+    refusals: list[str] = []
+    checks: list[str] = []
+    for record in records:
+        # P3 first, at the decision instant, before anything is written.
+        try:
+            require_not_frozen(data, record.remote_ref)
+            checks.append(f"P3 {record.remote_ref}")
+        except Refusal as refusal:
+            refusals.append(str(refusal))
+            continue
+
+        # The observation is written whatever the decision is: it records what was
+        # seen, not what was allowed.
+        observe_generation(
+            data,
+            destination,
+            record.remote_ref,
+            None if record.remote_sha == ZERO_SHA else record.remote_sha,
+        )
+
+        if record.local_sha == ZERO_SHA:
+            if record.remote_ref == "refs/heads/main":
+                refusals.append(f"push refused: {record.remote_ref} may not be deleted")
+                continue
+            deleted_tip = record.remote_sha
+            observed_at = receipt_time(data, destination, record.remote_ref, deleted_tip)
+            if observed_at is None:
+                refusals.append(
+                    f"push refused: deleting {record.remote_ref} would drop {deleted_tip}, which "
+                    "this gate has no observation of"
+                )
+                continue
+            try:
+                require_clear_after_in(data, deleted_tip, "post_push", observed_at)
+                checks.append(f"P2 deletion {record.remote_ref}")
+            except Refusal as refusal:
+                refusals.append(
+                    f"push refused: deleting {record.remote_ref} would drop a checkpoint whose "
+                    f"post-push review has not cleared. {refusal}"
+                )
+            continue
+
+        checks.extend(_refuse_advance(data, record, destination, repo, refusals))
+    return refusals, checks
+
+
+# --------------------------------------------------------------------------
+# CLI
+
+
+def hook(store: Path, remote_label: str, destination: str, stdin_text: str) -> int:
+    """The one enforcement path. Returns the process exit code."""
+    del remote_label  # a label only; never identity, never printed
+    if not stdin_text.strip():
+        # git supplies an empty stream for a no-op push. Nothing moves, so nothing
+        # is checked, and that is a success rather than a malformed record.
+        print("nothing to check: this push moves no ref")
+        return 0
+    try:
+        records = parse_records(stdin_text)
+    except Refusal as refusal:
+        print(str(refusal), file=sys.stderr)
+        return 1
+    repo = _git(None, "rev-parse", "--show-toplevel").stdout.strip() or None
+    identity = destination_identifier(destination, repo)
+    try:
+        with transaction(store) as data:
+            refusals, checks = decide(data, records, identity, repo)
+    except Refusal as refusal:
+        print(str(refusal), file=sys.stderr)
+        return 1
+    if refusals:
+        for refusal in refusals:
+            print(refusal, file=sys.stderr)
+        print(
+            "\nthe push is refused. record the verdicts for the exact commit, then push again.",
+            file=sys.stderr,
+        )
+        return 1
+    print(
+        f"{len(records)} ref(s) checked: " + ", ".join(sorted(set(checks))) + " - and nothing else"
+    )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--store", default=str(STORE_DEFAULT), type=Path)
+    parser.add_argument("--remote-label", default="")
+    parser.add_argument("--destination", default="")
+    sub = parser.add_subparsers(dest="command")
+    freeze = sub.add_parser("freeze", help="open, close or read the freeze state")
+    freeze.add_argument("action", choices=("open", "close", "status"))
+    freeze.add_argument("--reason", default="")
+    freeze.add_argument("--scope", default="*")
+    freeze.add_argument("--note", default="")
+    sub.add_parser("status", help="print what the store holds; approves nothing")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "freeze":
+            if args.action == "open":
+                state = open_freeze(args.store, args.reason, args.scope)
+                print(f"frozen {state['scope']} since {state['opened_at']}: {state['reason']}")
+                return 0
+            if args.action == "close":
+                state = close_freeze(args.store, args.note)
+                print(f"freeze closed at {state['closed_at']}")
+                return 0
+            state = freeze_status(load(args.store))
+            print(
+                "no freeze is open"
+                if state is None
+                else f"{state['scope']} since {state['opened_at']}"
+            )
+            return 0
+        if args.command == "status":
+            data = load(args.store)
+            generations = data["observations"]["generations"]
+            print(f"commits with verdicts: {len(data['verdicts'])}")
+            print(f"observation generations: {len(generations)}")
+            return 0
+    except Refusal as refusal:
+        print(str(refusal), file=sys.stderr)
+        return 1
+
+    text = sys.stdin.read()
+    return hook(args.store, args.remote_label, args.destination, text)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

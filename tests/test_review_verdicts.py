@@ -1,313 +1,360 @@
-"""The verdict record must refuse a push for a reason, and name the reason."""
+"""The store: what it accepts, what it refuses, and what a transaction guarantees.
+
+Each test here is written against the design at `ff9fb25`, section 5, and against
+the promise it defends. A test that passes against a broken store is not a test,
+so the ones that matter were run against the unfixed code first.
+"""
 
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
-from scripts.review_verdicts import REVIEWERS, Refusal, main, missing, record, require_clear
+from scripts.review_verdicts import (
+    REVIEWERS,
+    SCHEMA,
+    Refusal,
+    instant,
+    latest,
+    load,
+    migrate,
+    record,
+    record_range,
+    require_clear,
+    require_clear_after,
+    transaction,
+)
 
 SHA = "a" * 40
 OTHER = "b" * 40
 
 
-def _clear_all(store):
+def _stamp(delta_seconds: int = 0) -> str:
+    return (datetime.now(UTC) + timedelta(seconds=delta_seconds)).isoformat(timespec="microseconds")
+
+
+def _clear_all(store, sha: str = SHA, phase: str = "pre_push") -> None:
     for reviewer in REVIEWERS:
-        record(
-            store, SHA, reviewer, "CLEAR", source="review thread", model="GPT-6.2", effort="High"
-        )
+        record(store, sha, reviewer, "CLEAR", source="review thread", phase=phase)
 
 
-def test_all_three_clear_permits_the_push(tmp_path):
-    store = tmp_path / "verdicts.json"
-    _clear_all(store)
-    assert missing(store, SHA) == []
-    require_clear(store, SHA)
+def _write(store, data) -> None:
+    store.write_text(json.dumps(data))
 
 
-def test_absent_reviewer_is_named_in_the_refusal(tmp_path):
-    store = tmp_path / "verdicts.json"
-    record(store, SHA, "chatgpt_web", "CLEAR", source="thread")
-    assert missing(store, SHA) == ["open_code_review"]
-    with pytest.raises(Refusal) as excinfo:
-        require_clear(store, SHA)
-    assert "open-code-review" in str(excinfo.value)
-    assert "chatgpt_web" not in str(excinfo.value)
+def _minimal(**overrides):
+    data = {"schema": SCHEMA, "verdicts": {}, "observations": {"generations": []}}
+    data.update(overrides)
+    return data
 
 
-def test_not_clear_blocks_even_when_the_others_are_clear(tmp_path):
-    store = tmp_path / "verdicts.json"
-    _clear_all(store)
-    record(store, SHA, "open_code_review", "NOT CLEAR", source="second round")
-    assert missing(store, SHA) == ["open_code_review"]
-    with pytest.raises(Refusal):
-        require_clear(store, SHA)
+# ---------------------------------------------------------------- the schema
 
 
-def test_the_latest_verdict_for_a_reviewer_wins(tmp_path):
-    store = tmp_path / "verdicts.json"
-    record(store, SHA, "chatgpt_web", "NOT CLEAR", source="round 1")
-    record(store, SHA, "chatgpt_web", "CLEAR", source="round 2")
-    record(store, SHA, "open_code_review", "CLEAR", source="run")
-    record(store, SHA, "open_code_review", "CLEAR", source="run")
-    require_clear(store, SHA)
-    record(store, SHA, "chatgpt_web", "NOT CLEAR", source="round 3 on the same SHA")
-    assert missing(store, SHA) == ["chatgpt_web"]
+def test_a_missing_store_is_an_empty_store(tmp_path):
+    data = load(tmp_path / "absent.json")
+    assert data["schema"] == SCHEMA
+    assert data["verdicts"] == {}
+    assert data["observations"]["generations"] == []
 
 
-def test_a_verdict_for_one_commit_does_not_authorise_another(tmp_path):
-    store = tmp_path / "verdicts.json"
-    _clear_all(store)
-    assert missing(store, OTHER) == list(REVIEWERS)
-    with pytest.raises(Refusal):
-        require_clear(store, OTHER)
+def test_a_store_without_the_current_schema_is_refused(tmp_path):
+    store = tmp_path / "v.json"
+    _write(store, {"verdicts": {}})
+    with pytest.raises(Refusal, match="Run the migration"):
+        load(store)
 
 
-def test_abbreviated_sha_is_refused(tmp_path):
-    store = tmp_path / "verdicts.json"
-    with pytest.raises(Refusal) as excinfo:
-        record(store, "a" * 8, "open_code_review", "CLEAR", source="run")
-    assert "40-character" in str(excinfo.value)
-    with pytest.raises(Refusal):
-        missing(store, "a" * 8)
-
-
-def test_unknown_reviewer_is_refused(tmp_path):
-    store = tmp_path / "verdicts.json"
-    with pytest.raises(Refusal) as excinfo:
-        record(store, SHA, "a_colleague", "CLEAR", source="slack")
-    assert "not one of the required reviewers" in str(excinfo.value)
-
-
-def test_a_verdict_needs_a_source(tmp_path):
-    store = tmp_path / "verdicts.json"
-    with pytest.raises(Refusal):
-        record(store, SHA, "open_code_review", "CLEAR", source="  ")
-
-
-def test_history_is_kept_not_overwritten(tmp_path):
-    store = tmp_path / "verdicts.json"
-    record(store, SHA, "open_code_review", "NOT CLEAR", source="round 1")
-    record(store, SHA, "open_code_review", "CLEAR", source="round 2")
-    history = json.loads(store.read_text())[SHA]["verdicts"]["open_code_review"]
-    assert [row["verdict"] for row in history] == ["NOT CLEAR", "CLEAR"]
-
-
-def test_cli_check_exits_nonzero_and_names_the_missing_reviewer(tmp_path, capsys):
-    store = tmp_path / "verdicts.json"
-    record(store, SHA, "chatgpt_web", "CLEAR", source="thread")
-    assert main(["--store", str(store), "check", "--sha", SHA]) == 1
-    err = capsys.readouterr().err
-    assert "open-code-review" in err
-    record(store, SHA, "open_code_review", "CLEAR", source="run")
-    assert main(["--store", str(store), "check", "--sha", SHA]) == 0
-    assert "every required reviewer" in capsys.readouterr().out
-
-
-# The four corrections of 15 December 2026. Each one is a store a person can
-# write by hand, which is the store this gate has to survive.
+def test_a_duplicate_key_is_refused_at_any_level(tmp_path):
+    """A merged store that keeps the last value can hide an older CLEAR behind a newer history."""
+    store = tmp_path / "v.json"
+    store.write_text(
+        f'{{"schema": {SCHEMA}, "verdicts": {{"{SHA}": {{"sha": "{SHA}", "verdicts": '
+        f'{{"chatgpt_web": [], "chatgpt_web": []}}}}}}, "observations": {{"generations": []}}}}'
+    )
+    with pytest.raises(Refusal, match="repeats the key"):
+        load(store)
 
 
 def test_an_entry_that_claims_another_commit_is_refused(tmp_path):
-    """A verdict belongs to the commit it is filed under, and the key is the lookup.
-
-    An entry keyed by A whose own sha says B would credit A with B's verdicts:
-    both gates look the entry up by the key and never read the nested field.
-    """
-    store = tmp_path / "verdicts.json"
-    store.write_text(
-        json.dumps(
-            {
-                SHA: {
-                    "sha": OTHER,
-                    "verdicts": {
-                        reviewer: [
-                            {
-                                "phase": "pre_push",
-                                "verdict": "CLEAR",
-                                "source": "review thread",
-                                "recorded_at": "2026-12-15T06:00:00+00:00",
-                            }
-                        ]
-                        for reviewer in REVIEWERS
-                    },
-                }
-            }
-        )
-    )
+    store = tmp_path / "v.json"
+    _write(store, _minimal(verdicts={SHA: {"sha": OTHER, "verdicts": {}}}))
     with pytest.raises(Refusal, match="claims to be commit"):
-        missing(store, SHA)
+        load(store)
 
 
-def test_a_store_key_that_is_not_a_full_sha_is_refused(tmp_path):
-    store = tmp_path / "verdicts.json"
-    store.write_text(json.dumps({"a1b2c3d": {"sha": "a1b2c3d", "verdicts": {}}}))
+def test_a_key_that_is_not_a_full_sha_is_refused(tmp_path):
+    store = tmp_path / "v.json"
+    _write(store, _minimal(verdicts={"abc": {"sha": "abc", "verdicts": {}}}))
     with pytest.raises(Refusal, match="full 40-character commit SHA"):
-        missing(store, SHA)
+        load(store)
 
 
-def test_an_entry_without_its_own_sha_is_refused(tmp_path):
-    store = tmp_path / "verdicts.json"
-    store.write_text(json.dumps({SHA: {"verdicts": {}}}))
-    with pytest.raises(Refusal, match="does not carry its own full commit SHA"):
-        missing(store, SHA)
+def test_a_row_with_no_source_or_no_phase_is_refused(tmp_path):
+    for row in (
+        {"verdict": "CLEAR", "phase": "pre_push", "recorded_at": _stamp()},
+        {"verdict": "CLEAR", "source": "s", "recorded_at": _stamp()},
+        {"verdict": "CLEAR", "phase": "pre_push", "source": " ", "recorded_at": _stamp()},
+    ):
+        store = tmp_path / "v.json"
+        _write(store, _minimal(verdicts={SHA: {"sha": SHA, "verdicts": {"chatgpt_web": [row]}}}))
+        with pytest.raises(Refusal):
+            load(store)
 
 
-def test_a_verdict_with_no_timestamp_is_refused(tmp_path):
-    """A null timestamp becomes the string "None", which sorts as the freshest.
+def test_an_unreadable_or_undecodable_store_is_a_refusal_not_a_traceback(tmp_path):
+    store = tmp_path / "v.json"
+    store.write_bytes(b"\xff\xfe not utf-8")
+    with pytest.raises(Refusal, match="cannot read"):
+        load(store)
 
-    Refused at load, so no comparison can be made against a row whose instant is
-    unknown.
-    """
-    store = tmp_path / "verdicts.json"
-    store.write_text(
-        json.dumps(
-            {
-                SHA: {
-                    "sha": SHA,
-                    "verdicts": {
-                        "chatgpt_web": [
-                            {
-                                "phase": "pre_push",
-                                "verdict": "CLEAR",
-                                "source": "review thread",
-                                "recorded_at": None,
-                            }
-                        ]
-                    },
+
+# ---------------------------------------------------------------- timestamps
+
+
+def test_a_missing_or_offsetless_timestamp_is_refused(tmp_path):
+    for recorded_at in (None, "2026-12-15T06:00:00", "not a time"):
+        store = tmp_path / "v.json"
+        _write(
+            store,
+            _minimal(
+                verdicts={
+                    SHA: {
+                        "sha": SHA,
+                        "verdicts": {
+                            "chatgpt_web": [
+                                {
+                                    "verdict": "CLEAR",
+                                    "phase": "pre_push",
+                                    "source": "s",
+                                    "recorded_at": recorded_at,
+                                }
+                            ]
+                        },
+                    }
                 }
-            }
+            ),
         )
-    )
-    with pytest.raises(Refusal, match="recorded_at is missing"):
-        missing(store, SHA)
+        with pytest.raises(Refusal):
+            load(store)
 
 
-def test_a_timestamp_with_no_offset_is_refused(tmp_path):
-    store = tmp_path / "verdicts.json"
-    store.write_text(
-        json.dumps(
-            {
-                SHA: {
-                    "sha": SHA,
-                    "verdicts": {
-                        "chatgpt_web": [
-                            {
-                                "phase": "pre_push",
-                                "verdict": "CLEAR",
-                                "source": "review thread",
-                                "recorded_at": "2026-12-15T06:00:00",
-                            }
-                        ]
-                    },
-                }
-            }
-        )
-    )
-    with pytest.raises(Refusal, match="carries no UTC offset"):
-        missing(store, SHA)
+def test_timestamps_compare_as_instants_not_as_strings():
+    early = instant("2026-12-14T10:00:00+02:00", where="t")  # 08:00 UTC
+    late = instant("2026-12-14T09:00:00+00:00", where="t")
+    assert early < late
 
 
-def test_timestamps_compare_as_instants_not_as_strings(tmp_path):
-    """10:00+02:00 is 08:00 UTC, so it is not after an observation at 09:00 UTC.
+def test_the_latest_verdict_is_the_latest_by_instant_and_a_tie_is_not_clear():
+    clear = {
+        "verdict": "CLEAR",
+        "phase": "pre_push",
+        "source": "s",
+        "recorded_at": "2026-12-14T09:00:00+00:00",
+    }
+    not_clear = {
+        "verdict": "NOT CLEAR",
+        "phase": "pre_push",
+        "source": "s",
+        "recorded_at": "2026-12-14T10:00:00+00:00",
+    }
+    assert latest([not_clear, clear], where="t")["verdict"] == "NOT CLEAR"
+    same = dict(clear)
+    same["verdict"] = "NOT CLEAR"
+    assert latest([clear, same], where="t")["verdict"] == "NOT CLEAR"
 
-    Compared as strings, "2026-12-14T10:00:00+02:00" sorts after
-    "2026-12-14T09:00:00+00:00" and would clear a verdict an hour too early.
-    """
-    from scripts.review_verdicts import require_clear_after
 
-    store = tmp_path / "verdicts.json"
-    for reviewer in REVIEWERS:
-        record(store, SHA, reviewer, "CLEAR", source="review thread", phase="post_push")
+def test_a_verdict_stamped_in_the_future_does_not_count(tmp_path):
+    store = tmp_path / "v.json"
+    _clear_all(store, phase="post_push")
     data = json.loads(store.read_text())
     for reviewer in REVIEWERS:
-        data[SHA]["verdicts"][reviewer][0]["recorded_at"] = "2026-12-14T10:00:00+02:00"
-    store.write_text(json.dumps(data))
+        data["verdicts"][SHA]["verdicts"][reviewer][0]["recorded_at"] = "2099-01-01T00:00:00+00:00"
+    _write(store, data)
     with pytest.raises(Refusal):
-        require_clear_after(store, SHA, "post_push", "2026-12-14T09:00:00+00:00")
-    require_clear_after(store, SHA, "post_push", "2026-12-14T07:00:00+00:00")
+        require_clear_after(store, SHA, "post_push", _stamp(-60))
 
 
-def test_an_out_of_order_history_is_read_by_instant_not_by_position(tmp_path):
-    """A later NOT CLEAR must not be outranked by an earlier CLEAR.
+# ---------------------------------------------------------------- verdicts
 
-    The history is a JSON array anyone can reorder, so position is not order. A
-    10:00 NOT CLEAR followed by a 09:00 CLEAR used to pass on the strength of the
-    last element alone.
-    """
-    store = tmp_path / "verdicts.json"
-    for reviewer in REVIEWERS:
-        record(store, SHA, reviewer, "CLEAR", source="review thread")
-    data = json.loads(store.read_text())
-    for reviewer in REVIEWERS:
-        data[SHA]["verdicts"][reviewer] = [
-            {
-                "phase": "pre_push",
-                "verdict": "NOT CLEAR",
-                "source": "review thread",
-                "recorded_at": "2026-12-15T10:00:00+00:00",
-            },
-            {
-                "phase": "pre_push",
-                "verdict": "CLEAR",
-                "source": "review thread",
-                "recorded_at": "2026-12-15T09:00:00+00:00",
-            },
-        ]
-    store.write_text(json.dumps(data))
+
+def test_both_reviewers_clear_permits_and_one_missing_names_it(tmp_path):
+    store = tmp_path / "v.json"
+    record(store, SHA, "chatgpt_web", "CLEAR", source="thread")
+    with pytest.raises(Refusal) as refused:
+        require_clear(store, SHA)
+    assert "open-code-review" in str(refused.value)
+    record(store, SHA, "open_code_review", "CLEAR", source="ocr run")
+    require_clear(store, SHA)
+
+
+def test_a_not_clear_after_a_clear_blocks(tmp_path):
+    store = tmp_path / "v.json"
+    _clear_all(store)
+    record(store, SHA, "chatgpt_web", "NOT CLEAR", source="second pass")
     with pytest.raises(Refusal):
         require_clear(store, SHA)
 
 
-def test_a_verdict_stamped_in_the_future_does_not_count(tmp_path):
-    """A fast clock must not approve a push before the review was given."""
-    from scripts.review_verdicts import require_clear_after
+def test_every_commit_in_a_range_needs_its_own_row(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = ["git", "-C", str(repo)]
+    subprocess.run([*git, "init", "-q", "-b", "main"], check=True, capture_output=True)
+    subprocess.run([*git, "config", "user.email", "t@example.invalid"], check=True)
+    subprocess.run([*git, "config", "user.name", "t"], check=True)
+    (repo / "a").write_text("a\n")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "one"], check=True, capture_output=True)
+    base = subprocess.run(
+        [*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    (repo / "a").write_text("b\n")
+    subprocess.run([*git, "commit", "-qam", "two"], check=True, capture_output=True)
+    tip = subprocess.run(
+        [*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
 
-    store = tmp_path / "verdicts.json"
-    for reviewer in REVIEWERS:
-        record(store, SHA, reviewer, "CLEAR", source="review thread", phase="post_push")
-    data = json.loads(store.read_text())
-    for reviewer in REVIEWERS:
-        data[SHA]["verdicts"][reviewer][0]["recorded_at"] = "2099-01-01T00:00:00+00:00"
-    store.write_text(json.dumps(data))
+    store = tmp_path / "v.json"
+    commits = record_range(store, base, tip, "chatgpt_web", "CLEAR", "range read", repo=str(repo))
+    assert len(commits) == 1 and tip in commits
     with pytest.raises(Refusal):
-        require_clear_after(store, SHA, "post_push", "2026-12-15T06:00:00+00:00")
+        require_clear(store, commits)  # only one reviewer so far
+    record_range(store, base, tip, "open_code_review", "CLEAR", "range read", repo=str(repo))
+    require_clear(store, commits)
 
 
-def test_absent_or_null_verdicts_is_an_empty_history_not_a_crash(tmp_path):
-    """record() writes into it and both checks read from it: it must not raise
-    KeyError or AttributeError."""
-    store = tmp_path / "verdicts.json"
-    store.write_text(json.dumps({SHA: {"sha": SHA}}))
-    assert missing(store, SHA) == sorted(REVIEWERS)
-    record(store, SHA, "chatgpt_web", "CLEAR", source="review thread")
-    assert missing(store, SHA) == ["open_code_review"]
-    store.write_text(json.dumps({SHA: {"sha": SHA, "verdicts": None}}))
-    assert missing(store, SHA) == sorted(REVIEWERS)
+def test_a_range_that_introduces_nothing_still_records_the_tip(tmp_path):
+    """A rollback moves the ref without introducing a commit, and the tip still needs a row."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = ["git", "-C", str(repo)]
+    subprocess.run([*git, "init", "-q", "-b", "main"], check=True, capture_output=True)
+    subprocess.run([*git, "config", "user.email", "t@example.invalid"], check=True)
+    subprocess.run([*git, "config", "user.name", "t"], check=True)
+    (repo / "a").write_text("a\n")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "one"], check=True, capture_output=True)
+    tip = subprocess.run(
+        [*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    store = tmp_path / "v.json"
+    commits = record_range(store, tip, tip, "chatgpt_web", "CLEAR", "tip only", repo=str(repo))
+    assert commits == [tip]
 
 
-def test_a_row_with_a_blank_source_does_not_count(tmp_path):
-    store = tmp_path / "verdicts.json"
+# ---------------------------------------------------------------- transactions
+
+
+def test_a_held_lock_refuses_rather_than_proceeding_unserialized(tmp_path):
+    store = tmp_path / "v.json"
+    store.write_text(json.dumps(_minimal()))
+    lock_path = store.with_name(store.name + ".lock")
+    holder = (
+        "import fcntl, sys, time\n"
+        "f = open(sys.argv[1], 'a+')\n"
+        "fcntl.flock(f.fileno(), fcntl.LOCK_EX)\n"
+        "print('held', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", holder, str(lock_path)], stdout=subprocess.PIPE, text=True
+    )
+    try:
+        assert process.stdout.readline().strip() == "held"
+        with pytest.raises(Refusal, match="held by another writer"), transaction(store):
+            pass
+    finally:
+        process.kill()
+        process.wait()
+
+
+def test_a_dead_process_cannot_hold_the_lock(tmp_path):
+    """flock is released by the kernel, so there is no stale lock to recover from."""
+    store = tmp_path / "v.json"
+    store.write_text(json.dumps(_minimal()))
+    lock_path = store.with_name(store.name + ".lock")
+    holder = (
+        "import fcntl, sys, time\n"
+        "f = open(sys.argv[1], 'a+')\n"
+        "fcntl.flock(f.fileno(), fcntl.LOCK_EX)\n"
+        "print('held', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", holder, str(lock_path)], stdout=subprocess.PIPE, text=True
+    )
+    assert process.stdout.readline().strip() == "held"
+    process.kill()
+    process.wait()
+    with transaction(store) as data:
+        data["verdicts"] = {}
+
+
+def test_two_writers_do_not_lose_each_others_updates(tmp_path):
+    store = tmp_path / "v.json"
+    script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from scripts.review_verdicts import record\n"
+        "record(Path(sys.argv[1]), sys.argv[2], sys.argv[3], 'CLEAR', source='parallel')\n"
+    )
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", script, str(store), SHA if i % 2 else OTHER, reviewer],
+            cwd=str(Path(__file__).resolve().parents[1]),
+        )
+        for i, reviewer in enumerate(["chatgpt_web", "open_code_review"] * 4)
+    ]
+    for proc in procs:
+        assert proc.wait() == 0
+    data = load(store)
+    total = sum(
+        len(rows) for entry in data["verdicts"].values() for rows in entry["verdicts"].values()
+    )
+    # Eight writers, eight rows: a lost update would show up here as a smaller total.
+    assert total == 8
+
+
+# ---------------------------------------------------------------- migration
+
+
+def test_migration_keeps_verdicts_and_discards_observations_and_their_credentials(tmp_path):
+    store = tmp_path / "v.json"
     store.write_text(
         json.dumps(
             {
                 SHA: {
                     "sha": SHA,
                     "verdicts": {
-                        reviewer: [
+                        "chatgpt_web": [
                             {
-                                "phase": "pre_push",
                                 "verdict": "CLEAR",
-                                "source": "   ",
-                                "recorded_at": "2026-12-14T06:00:00+00:00",
+                                "phase": "pre_push",
+                                "source": "thread",
+                                "recorded_at": _stamp(),
                             }
                         ]
-                        for reviewer in REVIEWERS
                     },
-                }
+                },
+                "push_confirmations": {
+                    "https://x-access-token:SEKRET@host/r.git\nrefs/heads/x\n" + SHA: {
+                        "tip": SHA,
+                        "destination": "https://x-access-token:SEKRET@host/r.git",
+                        "observed_at": _stamp(),
+                    }
+                },
             }
         )
     )
-    with pytest.raises(Refusal, match="no review source"):
-        missing(store, SHA)
+    counts = migrate(store)
+    assert counts["commits_kept"] == 1
+    written = store.read_text()
+    assert "SEKRET" not in written
+    assert "x-access-token" not in written
+    assert load(store)["verdicts"][SHA]["sha"] == SHA
