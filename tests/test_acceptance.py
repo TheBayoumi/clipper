@@ -21,6 +21,7 @@ def _write_live_run(
         (root / directory).mkdir(parents=True, exist_ok=True)
 
     rendered = []
+    attempts = []
     qc = []
     boundary_qc = []
     campaign_policy_qc = []
@@ -90,6 +91,14 @@ def _write_live_run(
                 "multimodal_policy_review_decision": "PASS",
             }
         )
+        attempts.append(
+            {
+                "attempt": 1,
+                "queue": "primary",
+                "concept_id": concept_id,
+                "plan_id": plan_id,
+            }
+        )
         editorial_qc.append(
             {
                 "plan_id": plan_id,
@@ -137,6 +146,7 @@ def _write_live_run(
                 "unrendered_or_rejected": eligible - accepted,
             }
         },
+        "render_attempts": attempts,
         "rendered_clips": rendered,
         "submission_shortlist": list(rendered),
         "technical_qc": qc,
@@ -483,4 +493,28 @@ def test_a_report_naming_another_plan_keeps_no_valid_digest(tmp_path: Path) -> N
     _save_manifest(tmp_path, manifest)
 
     with pytest.raises(ValueError, match="exactly one PASS multimodal-editorial-QC"):
+        validate_live_run(tmp_path)
+
+
+def test_an_independently_consistent_plan_concept_substitution_is_refused(
+    tmp_path: Path,
+) -> None:
+    """FP-38: reports and rendered entries can agree with each other and still be wrong."""
+    _write_live_run(tmp_path, eligible=2)
+    manifest = _manifest(tmp_path)
+    first, second = manifest["rendered_clips"][0], manifest["rendered_clips"][1]
+    first["concept_id"], second["concept_id"] = second["concept_id"], first["concept_id"]
+    for report in ("technical_qc", "boundary_qc", "campaign_policy_qc", "editorial_qc"):
+        row_a, row_b = manifest[report][0], manifest[report][1]
+        row_a["concept_id"], row_b["concept_id"] = (
+            row_b["concept_id"],
+            row_a["concept_id"],
+        )
+    for entry in manifest["submission_shortlist"]:
+        for rendered_entry in manifest["rendered_clips"]:
+            if entry["plan_id"] == rendered_entry["plan_id"]:
+                entry["concept_id"] = rendered_entry["concept_id"]
+    _save_manifest(tmp_path, manifest)
+
+    with pytest.raises(ValueError, match="different concept than its attempt"):
         validate_live_run(tmp_path)

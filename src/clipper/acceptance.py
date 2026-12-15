@@ -157,6 +157,29 @@ def validate_live_run(
         )
     if distinct_finalist_count != rendered_count or distinct_shortlist_count != rendered_count:
         raise ValueError("actual distinct-concept counts do not match one-output-per-concept yield")
+    # FP-38: the plan-to-concept pair is established by the render attempts, an
+    # independent record of what each plan actually rendered, so a report and a
+    # rendered entry cannot agree with each other and disagree with the run.
+    attempts = manifest.get("render_attempts")
+    if not isinstance(attempts, list):
+        raise ValueError("render attempt ledger is missing")
+    if rendered_count and not attempts:
+        raise ValueError("render attempt ledger is empty for an accepted yield")
+    attempt_concepts: dict[str, str] = {}
+    for attempt in attempts:
+        if not isinstance(attempt, dict):
+            raise ValueError("render attempt ledger entry is not an object")
+        plan_id = str(attempt.get("plan_id") or "")
+        if plan_id in concepts_by_plan:
+            recorded = str(attempt.get("concept_id") or "")
+            if recorded != concepts_by_plan[plan_id]:
+                raise ValueError(
+                    f"accepted plan renders a different concept than its attempt: {plan_id}"
+                )
+            attempt_concepts[plan_id] = recorded
+    if set(attempt_concepts) != rendered_plans:
+        raise ValueError("render attempt ledger does not cover every accepted plan")
+
 
     run_metadata = manifest.get("run_metadata") or {}
     if not isinstance(run_metadata, dict):
