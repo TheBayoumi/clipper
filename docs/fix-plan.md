@@ -494,19 +494,33 @@ moved, review it again".
 ### What a fix would have to do, in prose
 
 **H02, identity.** The identity has to be computed from what git resolves the
-destination to, not from how it was spelled: a filesystem path and its `file://`
-URL reduce to one canonical path, and the same reduction has to cover `ssh://`,
-`https://` and a named remote for one repository, or the defect simply reappears
-in a different pair. The harder half is migration. The store keeps digests only,
-never the destination text, so existing generations cannot be re-keyed to a new
-identity - there is nothing left to recompute them from. That leaves two honest
-options and no third: treat generations recorded under the old rule as readable
-history that can never satisfy P2 under the new identity, so the first push after
-the change re-observes; or refuse to read a store whose generations predate the
-change and require an explicit migration step that re-observes every live ref.
-Either way the fix must say what happens to the two open generations a store
-built under the old rule already holds, and neither option may silently drop
-them.
+destination to, not from how it was spelled. The transports and spellings that
+have to land on one identity for one repository, named explicitly so a later
+reader knows what was considered and what was not:
+
+- an absolute filesystem path, and the same path with `file://`
+- `ssh://host/path`, and the scp-style `host:path` git accepts for the same
+  destination
+- `https://host/path`
+- a named remote (`origin`), which resolves through the remote's URL to one of
+  the above
+
+The path-versus-`file://` pair is the one we reproduced, and it is only that: a
+representative, not the whole set. Fixing only that pair leaves the defect intact
+for the others.
+
+**Migration, and why this one has nothing to migrate.** My first read of this was
+that a digest-only store makes re-keying impossible and therefore forces a schema
+change or a choice between two kinds of loss. That is wrong for this store, and
+the reason belongs in the record: nothing on this branch has been pushed, the
+store is a day old, and it exists only in this working environment. It is not
+authoritative anywhere, so the identity rule can simply be corrected and every
+live ref re-observed. No migration, no alias table, no reversible form of the
+destination kept for its own sake. The one requirement is that the change does
+not silently drop the open generations a store already holds: it re-observes and
+writes fresh ones, and the old ones stay readable as history rather than being
+deleted. If a store ever does become authoritative, this reasoning stops
+applying and the digest-only problem returns in full.
 
 **H01, append-only on refusal.** A refusal may append what git reported, but must
 not close a generation or open a replacement. That changes what a generation
@@ -514,7 +528,18 @@ means: a generation is currently "a period in which the ref's tip was constant",
 and the gate infers a tip change from two observations. Append-only turns the
 observations into a receipt log, and the checkpoint question becomes "is there a
 CLEAR post_push verdict after the latest receipt for this tip" rather than "after
-this generation's observed_at". The four tests that currently require a refused
+this generation's observed_at".
+
+The receipt log is a cleaner model than the one it replaces, and that is worth
+saying plainly rather than presenting this as a patch to the generation model.
+"When was this tip last seen, and has it been cleared since then" is the question
+the gate is actually asking; "which generation is current" is a derived thing
+that exists only because the store chose to represent observations as periods.
+Under the receipt log, the answer comes from the receipts directly, and a refusal
+that appends cannot move the checkpoint, because appending is not closing. That
+is also why the test churn is one file and not the suite: four tests assert the
+survival of what git reported and are untouched by the change in representation,
+and one test asserts the representation itself. The four tests that currently require a refused
 push to write - test_a_retry_after_a_refusal_keeps_the_checkpoint_observation,
 test_a_frozen_ref_still_records_what_git_reported,
 test_an_observation_survives_a_refusal_raised_while_deciding and
