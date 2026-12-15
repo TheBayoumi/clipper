@@ -1,17 +1,137 @@
 {
-  "5f55715047a109a4fafdc09e8e1bebb938a92018": {
-    "sha": "5f55715047a109a4fafdc09e8e1bebb938a92018",
-    "verdicts": {
-      "chatgpt_web": [
-        {
-          "effort": "High",
-          "model": "GPT-6.2",
-          "phase": "pre_push",
-          "recorded_at": "2026-12-15T06:00:33+00:00",
-          "source": "ChatGPT web, Clipper review thread, Stage 7 fifth submission, GPT-6.2 High",
-          "verdict": "CLEAR"
-        }
-      ]
+  "observations": {
+    "generations": []
+  },
+  "schema": 2,
+  "verdicts": {
+    "2f73d59c66dd36f2b4aabf494adb4e3b27564928": {
+      "sha": "2f73d59c66dd36f2b4aabf494adb4e3b27564928",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "phase": "pre_push",
+            "range": "c766dc1193d857f32e5a607385151d768a8105ee..3e902c9a3a56f69f7b1598398a86cfd0b60819e1",
+            "recorded_at": "2026-12-15T09:30:57.660029+00:00",
+            "source": "ChatGPT web thread round 13, reviewed c766dc1..3e902c9",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "3e902c9a3a56f69f7b1598398a86cfd0b60819e1": {
+      "sha": "3e902c9a3a56f69f7b1598398a86cfd0b60819e1",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "phase": "pre_push",
+            "range": "c766dc1193d857f32e5a607385151d768a8105ee..3e902c9a3a56f69f7b1598398a86cfd0b60819e1",
+            "recorded_at": "2026-12-15T09:30:57.660029+00:00",
+            "source": "ChatGPT web thread round 13, reviewed c766dc1..3e902c9",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "403b11b0abd298ae936606be939c4ffbd6482758": {
+      "sha": "403b11b0abd298ae936606be939c4ffbd6482758",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "phase": "pre_push",
+            "range": "c766dc1193d857f32e5a607385151d768a8105ee..f4f4b1e30f5102c5941ca5497581e8ff67c3842f",
+            "recorded_at": "2026-12-15T09:22:46.289282+00:00",
+            "source": "ChatGPT web thread round 10, reviewed c766dc1..f4f4b1e",
+            "verdict": "CLEAR"
+          },
+          {
+            "effort": "high",
+            "phase": "pre_push",
+            "range": "c766dc1193d857f32e5a607385151d768a8105ee..3e902c9a3a56f69f7b1598398a86cfd0b60819e1",
+            "recorded_at": "2026-12-15T09:30:57.660029+00:00",
+            "source": "ChatGPT web thread round 13, reviewed c766dc1..3e902c9",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "5f55715047a109a4fafdc09e8e1bebb938a92018": {
+      "sha": "5f55715047a109a4fafdc09e8e1bebb938a92018",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "High",
+            "model": "GPT-6.2",
+            "phase": "pre_push",
+            "recorded_at": "2026-12-15T06:00:33+00:00",
+            "source": "ChatGPT web, Clipper review thread, Stage 7 fifth submission, GPT-6.2 High",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "ab1a392f8879464ac5d7f3cd43f23a510448e726": {
+      "sha": "ab1a392f8879464ac5d7f3cd43f23a510448e726",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "phase": "pre_push",
+            "range": "c766dc1193d857f32e5a607385151d768a8105ee..3e902c9a3a56f69f7b1598398a86cfd0b60819e1",
+            "recorded_at": "2026-12-15T09:30:57.660029+00:00",
+            "source": "ChatGPT web thread round 13, reviewed c766dc1..3e902c9",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "f4f4b1e30f5102c5941ca5497581e8ff67c3842f": {
+      "sha": "f4f4b1e30f5102c5941ca5497581e8ff67c3842f",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "phase": "pre_push",
+            "range": "c766dc1193d857f32e5a607385151d768a8105ee..f4f4b1e30f5102c5941ca5497581e8ff67c3842f",
+            "recorded_at": "2026-12-15T09:22:46.289282+00:00",
+            "source": "ChatGPT web thread round 10, reviewed c766dc1..f4f4b1e",
+            "verdict": "CLEAR"
+          },
+          {
+            "effort": "high",
+            "phase": "pre_push",
+            "range": "c766dc1193d857f32e5a607385151d768a8105ee..3e902c9a3a56f69f7b1598398a86cfd0b60819e1",
+            "recorded_at": "2026-12-15T09:30:57.660029+00:00",
+            "source": "ChatGPT web thread round 13, reviewed c766dc1..3e902c9",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
+    },
+    "ffc961597d899342d12c194d88740e230dd69166": {
+      "sha": "ffc961597d899342d12c194d88740e230dd69166",
+      "verdicts": {
+        "chatgpt_web": [
+          {
+            "effort": "high",
+            "phase": "pre_push",
+            "range": "c766dc1193d857f32e5a607385151d768a8105ee..f4f4b1e30f5102c5941ca5497581e8ff67c3842f",
+            "recorded_at": "2026-12-15T09:22:46.289282+00:00",
+            "source": "ChatGPT web thread round 10, reviewed c766dc1..f4f4b1e",
+            "verdict": "CLEAR"
+          },
+          {
+            "effort": "high",
+            "phase": "pre_push",
+            "range": "c766dc1193d857f32e5a607385151d768a8105ee..3e902c9a3a56f69f7b1598398a86cfd0b60819e1",
+            "recorded_at": "2026-12-15T09:30:57.660029+00:00",
+            "source": "ChatGPT web thread round 13, reviewed c766dc1..3e902c9",
+            "verdict": "CLEAR"
+          }
+        ]
+      }
     }
   }
 }
