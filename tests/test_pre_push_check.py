@@ -131,7 +131,15 @@ def test_a_new_push_cannot_overtake_the_post_push_review_of_the_checkpoint(
     bare = tmp_path / "remote.git"
     subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
     subprocess.run(
-        ["git", "push", "-q", str(bare), f"{parent}:refs/heads/review/unified-tts-cleanup"],
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "push",
+            "-q",
+            str(bare),
+            f"{parent}:refs/heads/review/unified-tts-cleanup",
+        ],
         check=True,
         capture_output=True,
     )

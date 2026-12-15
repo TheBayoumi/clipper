@@ -20,7 +20,15 @@ def remote(tmp_path) -> tuple[str, str]:
         ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True
     ).stdout.strip()
     subprocess.run(
-        ["git", "push", "-q", str(bare), f"{head}:refs/heads/{BRANCH}"],
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "push",
+            "-q",
+            str(bare),
+            f"{head}:refs/heads/{BRANCH}",
+        ],
         check=True,
         capture_output=True,
     )

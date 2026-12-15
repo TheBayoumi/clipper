@@ -1,0 +1,136 @@
+"""The hook itself must pass the real remote SHA to the scope check.
+
+The direct scope-check tests cannot catch a shell-level defect in the hook: the
+base it hands over is what this exercises, against a real bare remote that has a
+real main.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+HOOK = ROOT / "tools" / "hooks" / "pre-push"
+WORKFLOW = ".github/workflows/production-authorisation.yml"
+ZERO = "0" * 40
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=repo, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+def _commit(repo: Path, message: str) -> str:
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _hook(repo: Path, stdin: str, store: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(HOOK), "origin", str(repo.parent / "remote.git")],
+        cwd=repo,
+        input=stdin,
+        capture_output=True,
+        text=True,
+        check=False,
+        env={
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "CLIPPER_PYTHON": str(ROOT / ".venv312" / "bin" / "python"),
+            "CLIPPER_VERDICT_STORE": str(store),
+        },
+    )
+
+
+def _clear(store: Path, sha: str) -> None:
+    for reviewer in ("chatgpt_web", "codex", "open_code_review"):
+        subprocess.run(
+            [
+                str(ROOT / ".venv312" / "bin" / "python"),
+                str(ROOT / "scripts" / "review_verdicts.py"),
+                "--store",
+                str(store),
+                "record",
+                "--sha",
+                sha,
+                "--reviewer",
+                reviewer,
+                "--verdict",
+                "CLEAR",
+                "--source",
+                "hook test",
+            ],
+            check=True,
+            capture_output=True,
+        )
+
+
+def _repo(tmp_path: Path) -> tuple[Path, str]:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "t@example.invalid")
+    _git(repo, "config", "user.name", "t")
+    # The hook resolves its scripts from the repository it runs in, so the
+    # fixture repository carries them as symlinks to the real ones.
+    (repo / "scripts").symlink_to(ROOT / "scripts")
+    (repo / "tools").symlink_to(ROOT / "tools")
+    (repo / "README.md").write_text("start\n")
+    base = _commit(repo, "base")
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "push",
+            "-q",
+            str(bare),
+            f"{base}:refs/heads/main",
+        ],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    return repo, base
+
+
+def test_a_workflow_only_main_push_passes_the_real_base(tmp_path):
+    repo, base = _repo(tmp_path)
+    wf = repo / WORKFLOW
+    wf.parent.mkdir(parents=True, exist_ok=True)
+    wf.write_text("name: authorisation\n")
+    head = _commit(repo, "workflow")
+    store = tmp_path / "verdicts.json"
+    _clear(store, head)
+    result = _hook(repo, f"refs/heads/main {head} refs/heads/main {base}\n", store)
+    assert result.returncode == 0, result.stderr
+    assert "carries only" in result.stdout
+
+
+def test_a_main_push_carrying_another_path_fails(tmp_path):
+    repo, base = _repo(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "src" / "code.py").write_text("x = 1\n")
+    head = _commit(repo, "code")
+    store = tmp_path / "verdicts.json"
+    _clear(store, head)
+    result = _hook(repo, f"refs/heads/main {head} refs/heads/main {base}\n", store)
+    assert result.returncode == 1
+    assert "src/code.py" in result.stderr
+
+
+def test_an_all_zero_remote_sha_is_refused_rather_than_passed_through(tmp_path):
+    repo, _ = _repo(tmp_path)
+    wf = repo / WORKFLOW
+    wf.parent.mkdir(parents=True, exist_ok=True)
+    wf.write_text("name: authorisation\n")
+    head = _commit(repo, "workflow")
+    store = tmp_path / "verdicts.json"
+    _clear(store, head)
+    result = _hook(repo, f"refs/heads/main {head} refs/heads/main {ZERO}\n", store)
+    assert result.returncode == 1
+    assert "cannot be established" in result.stderr
