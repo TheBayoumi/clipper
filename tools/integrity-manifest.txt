@@ -206,6 +206,7 @@ tests/test_book_local_cpu_smoke.py
 tests/test_book_modal_cpu_launcher.py
 tests/test_book_owner_approval.py
 tests/test_book_public_rehearsal.py
+tests/test_book_review_identity.py
 tests/test_book_shot_review.py
 tests/test_books_acquisition.py
 tests/test_books_argument_batching.py

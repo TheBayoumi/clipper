@@ -1455,6 +1455,23 @@ def _read_recovery_artifact(path: Path, budget: int) -> bytes:
         raise PrivateHostStop("private recovery artifact absent, unsafe, or oversized") from None
 
 
+def verified_review_bytes(review_obj: object, review_id: str) -> str:
+    """The review bytes a stored approval record carries, proven to be its own (FP-39).
+
+    The record copies the digest it was written with, so a replaced review body
+    would keep its identity. Recomputing over the bytes the record carries is the
+    check; the copy is only a claim.
+    """
+    stored = review_obj.get("review_bytes") if isinstance(review_obj, dict) else None
+    if not isinstance(stored, str):
+        raise PrivateHostStop("hybrid final human approval record carries no review bytes")
+    if hashlib.sha256(stored.encode("utf-8")).hexdigest() != review_id:
+        raise PrivateHostStop("hybrid final human approval bytes do not match their identity")
+    if json.loads(stored) != review_obj.get("review"):
+        raise PrivateHostStop("hybrid final human approval record disagrees with its bytes")
+    return stored
+
+
 def _parse_recovery_artifact(raw: bytes) -> Any:
     """Never leak a lower-layer parser failure or private text in recovery errors."""
     try:
@@ -2151,6 +2168,7 @@ def _hybrid_output_manifest(
             raise PrivateHostStop("hybrid final human review digest missing")
         review_path = final_path.parent / f"human-review-{review_id}.json"
         review_obj = _parse_recovery_artifact(_read_recovery_artifact(review_path, 250_000))
+        verified_review_bytes(review_obj, review_id)
         if (
             not isinstance(review_obj, dict)
             or review_obj.get("review_sha256") != review_id

@@ -2547,6 +2547,7 @@ def evaluate_chapter(
         {
             "schema": REVIEW_SCHEMA,
             "review": reviewer,
+            "review_bytes": review_bytes.decode("utf-8", "strict"),
             "semantic_intervention": "HUMAN_ATTESTED_NOT_INDEPENDENTLY_PROVEN",
             "review_sha256": review_sha,
             "publish_eligible": False,
@@ -3507,6 +3508,10 @@ def _evaluate_hybrid_chapter(
         {
             "schema": chapter_hybrid.REVIEW_SCHEMA,
             "review": review,
+            # FP-39: the bytes the identity was taken from travel with the
+            # record, so a reader can recompute the digest instead of trusting
+            # the copy of it.
+            "review_bytes": review_bytes.decode("utf-8", "strict"),
             "semantic_intervention": "HUMAN_ATTESTED_NOT_INDEPENDENTLY_PROVEN",
             "review_sha256": review_sha,
             "publish_eligible": False,
