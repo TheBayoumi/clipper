@@ -30,6 +30,12 @@ jobs:
           cache: pip
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -e ".[dev]"
+      # Thirteen tests import `modal` transitively, and the job installed less
+      # than the tests require. The `modal` extra itself cannot be installed
+      # alongside `dev`: it pins huggingface-hub>=1.24,<2 while dev's
+      # transformers==4.57.3 pins huggingface-hub<1.0, so `.[dev,modal]` is
+      # unsatisfiable. The package alone is what the tests import.
+      - run: python -m pip install "modal==1.5.5"
       - name: Install pinned public CPU-only Torch for tokenizer adapter checks
         run: |
           python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 'torch==2.6.0+cpu'

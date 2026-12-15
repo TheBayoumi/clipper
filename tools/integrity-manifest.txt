@@ -58,6 +58,11 @@ scripts/modal_wan_s2v.py
 scripts/modal_workspace_guard.py
 scripts/niche_video.py
 scripts/ocr_opener_benchmark.py
+scripts/post_push_check.py
+scripts/pre_push_check.py
+scripts/push_scope_check.py
+scripts/review_freeze.py
+scripts/review_verdicts.py
 scripts/smoke_e2e.py
 scripts/storyboard_acceptance.py
 scripts/trellis_image_to_3d.py
@@ -398,12 +403,15 @@ tests/test_phase_b_contract_edges.py
 tests/test_phase_k_cross_content_validation.py
 tests/test_pipeline.py
 tests/test_pipeline_visual_context_concurrency.py
+tests/test_post_push_check.py
 tests/test_pre_hilp_runtime_trigger_contract.py
+tests/test_pre_push_check.py
 tests/test_producer_inventory.py
 tests/test_production_request.py
 tests/test_production_workflow_contract.py
 tests/test_provider_capacity_edges.py
 tests/test_provider_runtime_contract.py
+tests/test_push_scope_check.py
 tests/test_qc.py
 tests/test_quality_batch.py
 tests/test_quality_moments.py
@@ -412,6 +420,8 @@ tests/test_render.py
 tests/test_repository_integrity.py
 tests/test_response_identity.py
 tests/test_resume.py
+tests/test_review_freeze.py
+tests/test_review_verdicts.py
 tests/test_rigged_character_proof.py
 tests/test_rights.py
 tests/test_run_identity.py

@@ -1,0 +1,145 @@
+"""The pre-push check must verify the commit that moves, not the one checked out."""
+
+from __future__ import annotations
+
+import subprocess
+
+import pytest
+
+from scripts.pre_push_check import main, shas_from_hook_stdin
+from scripts.review_verdicts import REVIEWERS, record
+
+ZERO = "0" * 40
+
+
+def _git(*args: str) -> str:
+    return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
+@pytest.fixture
+def head_and_parent() -> tuple[str, str]:
+    head = _git("rev-parse", "HEAD")
+    parent = _git("rev-parse", "HEAD~1")
+    assert head != parent
+    return head, parent
+
+
+def _clear(store, sha: str) -> None:
+    for reviewer in REVIEWERS:
+        record(store, sha, reviewer, "CLEAR", source="review thread")
+
+
+def test_hook_checks_the_pushed_sha_not_head(tmp_path, head_and_parent, capsys):
+    head, parent = head_and_parent
+    store = tmp_path / "verdicts.json"
+    _clear(store, head)
+    code = main(
+        ["--store", str(store)],
+        stdin_lines=[f"refs/heads/topic {parent} refs/heads/topic {ZERO}"],
+    )
+    assert code == 1
+    err = capsys.readouterr().err
+    assert parent in err
+    assert head not in err
+
+
+def test_a_deletion_only_push_is_allowed(tmp_path, capsys):
+    store = tmp_path / "verdicts.json"
+    code = main(["--store", str(store)], stdin_lines=[f"(delete) {ZERO} refs/heads/gone abc123"])
+    assert code == 0
+    assert "deletion" in capsys.readouterr().out
+
+
+def test_each_unreviewed_commit_in_a_multi_ref_push_is_refused(tmp_path, head_and_parent, capsys):
+    head, parent = head_and_parent
+    store = tmp_path / "verdicts.json"
+    _clear(store, head)
+    code = main(
+        ["--store", str(store)],
+        stdin_lines=[
+            f"refs/heads/a {head} refs/heads/a {ZERO}",
+            f"refs/heads/b {parent} refs/heads/b {ZERO}",
+        ],
+    )
+    assert code == 1
+    assert parent in capsys.readouterr().err
+
+
+def test_a_sha_that_is_not_a_commit_here_is_refused(tmp_path, capsys):
+    store = tmp_path / "verdicts.json"
+    absent = "c" * 40
+    code = main(["--store", str(store), "--sha", absent])
+    assert code == 1
+    assert "no such commit in this repository" in capsys.readouterr().err
+
+
+def test_no_input_at_all_is_an_error(tmp_path, capsys):
+    store = tmp_path / "verdicts.json"
+    assert main(["--store", str(store)], stdin_lines=[]) == 1
+    assert "no commit to check" in capsys.readouterr().err
+
+
+def test_a_clear_commit_is_allowed_by_sha(tmp_path, head_and_parent, capsys):
+    head, _ = head_and_parent
+    store = tmp_path / "verdicts.json"
+    _clear(store, head)
+    assert main(["--store", str(store), "--sha", head]) == 0
+    out = capsys.readouterr().out
+    assert "CLEAR verdict from the reviewers" in out
+    for display in REVIEWERS.values():
+        assert display in out
+
+
+def test_hook_stdin_deduplicates_and_skips_deletions():
+    sha = "d" * 40
+    lines = [
+        f"refs/heads/a {sha} refs/heads/a {ZERO}",
+        f"refs/heads/b {sha} refs/heads/b {ZERO}",
+        f"(delete) {ZERO} refs/heads/c {ZERO}",
+    ]
+    assert shas_from_hook_stdin(lines) == [sha]
+
+
+def test_a_deletion_only_push_does_not_bypass_an_active_freeze(tmp_path, capsys):
+    from scripts.review_freeze import open_freeze
+
+    store = tmp_path / "verdicts.json"
+    freeze = tmp_path / "freeze.json"
+    open_freeze(freeze, "open-code-review reading the whole branch", "review/unified-tts-cleanup")
+    code = main(
+        ["--store", str(store), "--freeze", str(freeze), "--branch", "review/unified-tts-cleanup"],
+        stdin_lines=[f"(delete) {ZERO} refs/heads/old abc123"],
+    )
+    assert code == 1
+    assert "frozen" in capsys.readouterr().err
+
+
+def test_deleting_main_is_refused(tmp_path, capsys):
+    store = tmp_path / "verdicts.json"
+    code = main(
+        ["--store", str(store)],
+        stdin_lines=[f"(delete) {ZERO} refs/heads/main abc123"],
+    )
+    assert code == 1
+    assert "may not be deleted" in capsys.readouterr().err
+
+
+def test_a_new_push_cannot_overtake_the_post_push_review_of_the_checkpoint(
+    tmp_path, head_and_parent, capsys
+):
+    head, parent = head_and_parent
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+    subprocess.run(
+        ["git", "push", "-q", str(bare), f"{parent}:refs/heads/review/unified-tts-cleanup"],
+        check=True,
+        capture_output=True,
+    )
+    store = tmp_path / "verdicts.json"
+    _clear(store, head)
+    code = main(
+        ["--store", str(store), "--sha", head, "--prior", f"{bare}:review/unified-tts-cleanup"]
+    )
+    assert code == 1
+    err = capsys.readouterr().err
+    assert parent in err and "post_push" in err

@@ -21,10 +21,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.post_push_check import remote_tip  # noqa: E402
-from scripts.review_freeze import FREEZE_DEFAULT, require_not_frozen  # noqa: E402
-from scripts.review_freeze import Refusal as FreezeRefusal  # noqa: E402
-from scripts.review_verdicts import (  # noqa: E402
+from scripts.post_push_check import remote_tip
+from scripts.review_freeze import FREEZE_DEFAULT, require_not_frozen
+from scripts.review_freeze import Refusal as FreezeRefusal
+from scripts.review_verdicts import (
     REVIEWERS,
     STORE_DEFAULT,
     Refusal,
@@ -100,7 +100,7 @@ def check(
         remote, prior_branch = prior
         try:
             tip = remote_tip(remote, prior_branch)
-        except Exception as refusal:  # noqa: BLE001 - a refusal either way
+        except Exception as refusal:
             refusals.append(str(refusal))
             tip = None
         if tip and tip not in shas:
@@ -108,7 +108,9 @@ def check(
             if absent:
                 refusals.append(
                     f"push refused: the checkpoint before this one ({tip}) has no CLEAR "
-                    "post_push verdict from " + str(len(absent)) + " reviewer(s): "
+                    "post_push verdict from "
+                    + str(len(absent))
+                    + " reviewer(s): "
                     + ", ".join(REVIEWERS[r] for r in absent)
                 )
 

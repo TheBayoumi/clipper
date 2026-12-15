@@ -14,7 +14,9 @@ OTHER = "b" * 40
 
 def _clear_all(store):
     for reviewer in REVIEWERS:
-        record(store, SHA, reviewer, "CLEAR", source="review thread", model="GPT-6.2", effort="High")
+        record(
+            store, SHA, reviewer, "CLEAR", source="review thread", model="GPT-6.2", effort="High"
+        )
 
 
 def test_all_three_clear_permits_the_push(tmp_path):

@@ -18,7 +18,7 @@ import argparse
 import json
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -86,7 +86,7 @@ def record(
         "phase": phase,
         "verdict": verdict,
         "source": source,
-        "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "recorded_at": datetime.now(UTC).isoformat(timespec="seconds"),
     }
     if model:
         record_row["model"] = model
@@ -106,7 +106,9 @@ def missing(store: Path, sha: str, phase: str = "pre_push") -> list[str]:
     verdicts = entry.get("verdicts", {})
     out: list[str] = []
     for reviewer in REVIEWERS:
-        history = [row for row in (verdicts.get(reviewer) or []) if row.get("phase", "pre_push") == phase]
+        history = [
+            row for row in (verdicts.get(reviewer) or []) if row.get("phase", "pre_push") == phase
+        ]
         latest = history[-1]["verdict"] if history else None
         if latest != "CLEAR":
             out.append(reviewer)
