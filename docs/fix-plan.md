@@ -922,7 +922,17 @@ missing. A field that must be filled gets guessed; a field that can say `unknown
 the truth. So `unknown` is a legal value in every provenance field, and choosing it is
 part of recording a verdict rather than a failure to.
 
-**Schema delta.** Two, both additive:
+**Schema delta.** Two additive changes, and a bump with a migration:
+- The store's schema goes from 2 to 3, because a row's shape changes and a reader must
+  be able to tell which shape it is holding.
+- The migration fills `provenance` on every existing row with the all-unknown record and
+  marks it `legacy`, which is the honest description: the field was filled by migration,
+  not by a reviewer. Without it C refuses every row in the store as it stands - all 39
+  of them carry no provenance - and the gate refuses every push, which is the same
+  failure shape as A's deadlock and was found the same way, by running the real store
+  through the validator.
+- A row added to a schema-3 store without provenance is still refused: the migration is
+  a one-time allowance for history, not a hole for new rows.
 - `REVIEWERS` regains `"codex": "Codex"`, so the third name can be stored.
 - Each verdict row gains a required `provenance` object with seven fields, each a
   string that is either a value of the right shape or the word `unknown`:
@@ -968,7 +978,7 @@ would `KeyError` on the label lookup inside the refusal builder rather than refu
   point - a default would let a caller record a verdict without ever deciding what it
   can prove.
 
-**New tests.** Thirteen, in a stub outside the repository, all run.
+**New tests.** Fifteen, in a stub outside the repository, all run.
 1. A `codex` verdict can be recorded. (The rule becomes expressible.)
 2. Restoring the keys does not change what a push needs: a store with codex and
    open-code-review clearances and no ChatGPT one is still refused, naming ChatGPT.
@@ -985,17 +995,24 @@ would `KeyError` on the label lookup inside the refusal builder rather than refu
 12. Mutation: remove the provenance requirement and tests 5, 6, 8 and 9 fail.
 13. Mutation: require every known key and a store that satisfies his rule today is
     refused.
+14. A store written before C is migrated rather than refused: a schema-2 row with no
+    provenance validates after migration, carries the all-unknown record and is marked
+    legacy, and its clearance still counts.
+15. A row added after C without provenance is still refused, so the migration does not
+    become a hole for new rows.
 
 **The mutation results, quoted.**
 ```
-clean:                        13 passed
+clean:                        15 passed
 no effort check:              FAILED test_an_effort_in_the_model_field_is_refused
                               1 failed, 12 passed
 no provenance requirement:    FAILED test_a_row_with_no_provenance_is_refused
                               FAILED test_an_effort_in_the_model_field_is_refused
                               FAILED test_a_provenance_that_omits_a_field_is_refused
                               FAILED test_a_mode_that_is_not_one_of_the_three_is_refused
-                              4 failed, 9 passed
+                              FAILED test_a_store_written_before_c_is_migrated_rather_than_refused
+                              FAILED test_a_row_added_after_c_without_provenance_is_still_refused
+                              6 failed, 9 passed
 require every known key:      FAILED test_the_requirement_after_the_keys_is_still_one_name
                               FAILED test_unknown_is_a_legal_provenance_and_still_clears
                               2 failed, 11 passed
