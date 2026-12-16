@@ -38,6 +38,7 @@ from urllib.parse import urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.review_verdicts import (
+    REQUIRED_REVIEWERS,
     STORE_DEFAULT,
     ZERO_SHA,
     Refusal,
@@ -479,14 +480,8 @@ def changed_paths(base: str, sha: str, repo: str | None) -> list[str]:
 STORE_ONLY_PATH = str(STORE_DEFAULT)
 
 
-def _store_clears_parent(sha: str, store_path: str, parent: str, repo: str | None) -> bool:
-    """Whether the store this commit writes carries a CLEAR for its parent.
-
-    The committed store is decoded by the same function the working-tree store is
-    decoded by, and the parent's clearance is established by the same function the
-    push gate uses, so a committed store cannot carry something the gate would refuse
-    in the working tree.
-    """
+def _read_committed_store(sha: str, store_path: str, repo: str | None) -> dict:
+    """Read a regular committed blob through the working-store decoder."""
     entry = _git(repo, "ls-tree", sha, "--", store_path)
     if entry.returncode != 0:
         raise Refusal(
@@ -523,11 +518,83 @@ def _store_clears_parent(sha: str, store_path: str, parent: str, repo: str | Non
             "push refused: the verdict store a store-only commit carries is not UTF-8 text",
             sha=sha,
         ) from None
-    data = decode_store(raw, Path(store_path))
+    return decode_store(raw, Path(store_path))
+
+
+def _rows_preserved(before: dict, after: dict) -> bool:
+    """Every prior reviewer and row must remain in its original position."""
+    return all(
+        reviewer in after and after[reviewer][: len(rows)] == rows
+        for reviewer, rows in before.items()
+    )
+
+
+def _require_parent_only_delta(sha: str, parent: str, before: dict, after: dict) -> None:
+    """Only append rows for the parent, by reviewers required by this gate."""
+    prefix = f"push refused: {sha} changes only the verdict store, and that store"
+    old_verdicts, new_verdicts = before["verdicts"], after["verdicts"]
+    for key in sorted((old_verdicts.keys() | new_verdicts.keys()) - {parent}):
+        if key in old_verdicts and key in new_verdicts:
+            if old_verdicts[key] == new_verdicts[key]:
+                continue
+            preserved = _rows_preserved(
+                old_verdicts[key]["verdicts"], new_verdicts[key]["verdicts"]
+            )
+        else:
+            preserved = key not in old_verdicts
+        if not preserved:
+            raise Refusal(f"{prefix} also removes a verdict for ({_digest(key)})")
+        raise Refusal(
+            f"{prefix} also adds a verdict for a commit other than its parent ({_digest(key)})"
+        )
+
+    # Both entries, if present, have already been validated against their keys.
+    old_rows = old_verdicts.get(parent, {"verdicts": {}})["verdicts"]
+    new_rows = new_verdicts[parent]["verdicts"]
+    if not _rows_preserved(old_rows, new_rows):
+        raise Refusal(f"{prefix} also removes a verdict for ({_digest(parent)})")
+    appended = False
+    for reviewer, rows in new_rows.items():
+        if not rows:
+            raise Refusal(f"{prefix} carries an empty reviewer entry ({_digest(reviewer)})")
+        if len(rows) > len(old_rows.get(reviewer, [])):
+            if reviewer not in REQUIRED_REVIEWERS:
+                raise Refusal(
+                    f"{prefix} also adds a verdict by a reviewer who is not required "
+                    f"({_digest(reviewer)})"
+                )
+            appended = True
+    if before["observations"] != after["observations"]:
+        raise Refusal(f"{prefix} also rewrites the observation history")
+    for key in sorted((before.keys() | after.keys()) - {"verdicts", "observations"}):
+        if (
+            key not in before
+            or key not in after
+            or type(before[key]) is not type(after[key])
+            or before[key] != after[key]
+        ):
+            raise Refusal(f"{prefix} also rewrites a store field ({_digest(key)})")
+    if not appended:
+        raise Refusal(f"{prefix} adds no verdict for its parent ({_digest(parent)})")
+
+
+def _store_clears_parent(sha: str, store_path: str, parent: str, repo: str | None) -> bool:
+    """Prove parent clearance and that the store changed only to record it."""
+    data = _read_committed_store(sha, store_path, repo)
     try:
         require_clear_in(data, [parent])
     except Refusal:
         return False
+    # A missing or unreadable parent store is not an empty history. Without two
+    # validated blobs there is no delta we can prove eligible for exemption.
+    try:
+        before = _read_committed_store(parent, store_path, repo)
+    except Refusal as refusal:
+        raise Refusal(
+            f"push refused: {sha} changes only the verdict store, but its parent's "
+            f"store cannot be compared ({_digest(parent)})"
+        ) from refusal
+    _require_parent_only_delta(sha, parent, before, data)
     return True
 
 

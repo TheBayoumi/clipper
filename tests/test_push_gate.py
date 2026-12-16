@@ -919,13 +919,16 @@ def _store_repo(tmp_path: Path):
 
 def test_a_commit_that_only_records_a_verdict_moves_without_its_own(tmp_path):
     """The commit is the record of the verdict on its parent, so it needs none itself."""
-    repo, base, store, identity = _store_repo(tmp_path)
-    _clear(store, [base])
-    _cleared_checkpoint(store, base, identity, BRANCH)
-    (store.parent / (store.name + ".lock")).unlink(missing_ok=True)
+    from scripts.review_verdicts import REQUIRED_REVIEWERS
+
+    repo, base, store, identity = _parent_only_store_repo(tmp_path)
+    for reviewer in REQUIRED_REVIEWERS:
+        record(store, base, reviewer, "CLEAR", source="test")
+    store.with_name(store.name + ".lock").unlink(missing_ok=True)
     store_commit = _commit(repo, "record the verdict on base")
 
-    result = _hook(repo, f"HEAD {store_commit} {BRANCH} {base}\n", store)
+    working = _working_store(tmp_path, base, identity)
+    result = _hook(repo, f"HEAD {store_commit} {BRANCH} {base}\n", working)
     assert result.returncode == 0, result.stderr
     assert "P1 0 commit(s)" in result.stdout
     assert "1 store commit(s)" in result.stdout
@@ -970,6 +973,158 @@ def _store_text(tmp_path: Path, base: str) -> str:
     scratch = tmp_path / "scratch-store.json"
     record(scratch, base, "chatgpt_web", "CLEAR", source="test")
     return scratch.read_text()
+
+
+def _parent_only_store_repo(tmp_path: Path):
+    """Both committed blobs exist; the parent's store has no entry for itself."""
+    import json
+
+    repo, initial, store, identity = _store_repo(tmp_path)
+    store.write_text(json.dumps(load(store)))
+    record(store, initial, "chatgpt_web", "NOT CLEAR", source="historical review")
+    observe(store, identity, BRANCH, initial)
+    store.with_name(store.name + ".lock").unlink(missing_ok=True)
+    (repo / "README.md").write_text("parent with an existing verdict store\n")
+    parent = _commit(repo, "parent")
+    return repo, parent, store, identity
+
+
+def _parent_only_push(tmp_path, case):
+    import json
+
+    from scripts.review_verdicts import REQUIRED_REVIEWERS, save
+
+    repo, parent, store, identity = _parent_only_store_repo(tmp_path)
+    old = load(store)
+    unrelated = "b" * 40
+    historical = next(iter(old["verdicts"]))
+    assert unrelated not in (parent, historical)
+    for reviewer in REQUIRED_REVIEWERS:
+        record(store, parent, reviewer, "CLEAR", source="parent review")
+    if case == "unrelated_clear":
+        record(store, unrelated, REQUIRED_REVIEWERS[0], "CLEAR", source="unrelated review")
+    elif case == "parent_and_unrelated":
+        record(store, historical, REQUIRED_REVIEWERS[0], "CLEAR", source="unrelated review")
+    elif case == "two_parent_rows":
+        record(store, parent, REQUIRED_REVIEWERS[0], "CLEAR", source="second parent review")
+    elif case == "observation":
+        observe(store, identity, BRANCH, parent)
+    elif case == "unrelated_removed":
+        data = load(store)
+        del data["verdicts"][historical]
+        save(store, data)
+    elif case == "unrelated_rewritten":
+        data = load(store)
+        data["verdicts"][historical]["verdicts"]["chatgpt_web"][0]["verdict"] = "CLEAR"
+        save(store, data)
+    elif case == "wrong_parent":
+        data = load(store)
+        data["verdicts"][parent]["sha"] = unrelated
+        store.write_text(json.dumps(data))  # deliberately violates the schema relation
+    elif case == "freeze":
+        from scripts.review_verdicts import open_freeze
+
+        open_freeze(store, "test freeze", BRANCH)
+    elif case == "empty_reviewer":
+        data = load(store)
+        other = next(reviewer for reviewer in REVIEWERS if reviewer not in REQUIRED_REVIEWERS)
+        data["verdicts"][parent]["verdicts"][other] = []
+        save(store, data)
+    elif case == "nonrequired_reviewer":
+        other = next(reviewer for reviewer in REVIEWERS if reviewer not in REQUIRED_REVIEWERS)
+        record(store, parent, other, "CLEAR", source="not required")
+    store.with_name(store.name + ".lock").unlink(missing_ok=True)
+    head = _commit(repo, case)
+    working = _working_store(tmp_path, parent, identity)
+    result = _hook(repo, f"HEAD {head} {BRANCH} {parent}\n", working)
+    return result, head, unrelated, historical
+
+
+def test_a_store_only_commit_adding_unrelated_clear_is_refused(tmp_path):
+    import hashlib
+
+    result, head, unrelated, _ = _parent_only_push(tmp_path, "unrelated_clear")
+    assert result.returncode == 1, result.stdout
+    digest = hashlib.sha256(unrelated.encode()).hexdigest()[:12]
+    assert f"push refused: {head} changes only the verdict store" in result.stderr
+    assert (
+        f"also adds a verdict for a commit other than its parent (digest {digest})" in result.stderr
+    )
+    assert unrelated not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("unrelated_removed", "also removes a verdict for"),
+        ("unrelated_rewritten", "also removes a verdict for"),
+        ("observation", "also rewrites the observation history"),
+        ("parent_and_unrelated", "also adds a verdict for a commit other than its parent"),
+        ("wrong_parent", "claims to be commit"),
+        ("freeze", "also rewrites a store field"),
+        ("empty_reviewer", "carries an empty reviewer entry"),
+        ("nonrequired_reviewer", "also adds a verdict by a reviewer who is not required"),
+    ],
+)
+def test_a_store_only_commit_refuses_other_changes(tmp_path, case, message):
+    result, head, unrelated, historical = _parent_only_push(tmp_path, case)
+    assert result.returncode == 1, result.stdout
+    assert message in result.stderr
+    if case != "wrong_parent":  # existing decoder diagnostic, not the delta checker
+        assert head in result.stderr
+        assert unrelated not in result.stderr
+        assert historical not in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("case", ["first_parent_row", "two_parent_rows"])
+def test_a_store_only_commit_accepts_parent_rows(tmp_path, case):
+    result, _, _, _ = _parent_only_push(tmp_path, case)
+    assert result.returncode == 0, result.stderr
+    assert "P1 1 store commit(s)" in result.stdout
+    assert "P1 0 commit(s)" in result.stdout
+
+
+def test_a_store_only_commit_without_a_parent_blob_is_refused(tmp_path):
+    from scripts.review_verdicts import REQUIRED_REVIEWERS
+
+    repo, parent, store, identity = _store_repo(tmp_path)
+    for reviewer in REQUIRED_REVIEWERS:
+        record(store, parent, reviewer, "CLEAR", source="test")
+    store.with_name(store.name + ".lock").unlink(missing_ok=True)
+    head = _commit(repo, "first store file")
+    working = _working_store(tmp_path, parent, identity)
+    result = _hook(repo, f"HEAD {head} {BRANCH} {parent}\n", working)
+    assert result.returncode == 1, result.stdout
+    assert head in result.stderr
+    assert "store cannot be compared" in result.stderr
+
+
+@pytest.mark.parametrize("change", ["append", "rewrite", "remove", "no_append"])
+def test_parent_history_must_be_append_only(tmp_path, change):
+    """Synthetic decoded stores isolate the prefix rule from Git's self-SHA constraint."""
+    from scripts.push_gate import _require_parent_only_delta
+    from scripts.review_verdicts import REQUIRED_REVIEWERS
+
+    parent, head = "a" * 40, "c" * 40
+    store = tmp_path / "prefix.json"
+    reviewer = REQUIRED_REVIEWERS[0]
+    record(store, parent, reviewer, "NOT CLEAR", source="original")
+    before = load(store)
+    if change != "no_append":
+        record(store, parent, reviewer, "CLEAR", source="later")
+    after = load(store)
+    rows = after["verdicts"][parent]["verdicts"][reviewer]
+    if change == "rewrite":
+        rows[0]["source"] = "rewritten"
+    elif change == "remove":
+        del rows[0]
+    if change == "append":
+        _require_parent_only_delta(head, parent, before, after)
+    else:
+        message = "adds no verdict" if change == "no_append" else "also removes a verdict"
+        with pytest.raises(Refusal, match=message):
+            _require_parent_only_delta(head, parent, before, after)
 
 
 def test_a_committed_store_with_a_duplicate_key_does_not_qualify(tmp_path):
