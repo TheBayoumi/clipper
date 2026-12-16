@@ -1022,9 +1022,117 @@ itself is untouched. Nothing here makes a verdict easier to record than it is to
 screenshot per submission. In exchange the gate can express the rule it was built to
 enforce, and a later reader can tell a recorded verdict from a claimed one.
 
+### D. The anchor refreshes on every report, and a retry is identified by the push
+
+A as approved still lets a return pass when the excursion was reported under a
+different spelling of the same repository: the anchor is commit-addressed, but whether
+it refreshes is decided per destination and ref. Two amendments were tried against a
+stub and both failed. The first keyed the refresh by destination, which closes nothing
+across separated spellings. The second keyed it by ref alone, which closes that case
+and opens a worse one: an unrelated repository reporting the same ref name can suppress
+a refresh, turning a refusal into an acceptance, and a deletion reported by another
+identity leaves the pre-deletion anchor standing. Both were executed, not argued.
+
+**The rule.** `tips[commit]` is written on *every* report of that commit as any ref's
+tip, with the instant of that report. No repeat exception, no migration case, no
+destination, no ref. Nothing decides whether a refresh happens, so nothing can suppress
+one.
+
+**What keeps the retry property, since the anchor now moves on every report.** A retry
+is identified by the push, not by the report stream. The gate already knows the triple
+it is deciding on - `local_sha`, `remote_sha`, `remote_ref` - so it records the anchor
+each refusal used:
+
+```
+"attempts": {
+  "<local sha>|<remote sha>|<ref>": {
+    "anchor": "<ISO instant>",
+    "refused_at": "<ISO instant>",
+    "refusal": "<short digest of the refusal text>"
+  }
+}
+```
+
+At decision time P2 uses `min(tips[remote_sha], attempts[triple].anchor)` - the older of
+the fresh observation and the anchor the refused attempt used. An identical retried
+push therefore reuses the anchor its own refusal used, so the reviews obtained between
+the two attempts still count, and the clock does not move. A push that differs in any
+of the three fields is a different push and gets the fresh anchor.
+
+**Written only by the gate, at a refusal, and evicted.** A record is written when the
+gate refuses a push, and deleted when a push with that triple succeeds. It expires 24
+hours after `refused_at`, and the store keeps at most 32 records, dropping the oldest
+first. Expiry is checked on every read as well as evicted on every write: a record that
+outlives its window must stop counting even if nothing has written to the store since.
+The first stub written for this section enforced expiry only on write, and a test
+caught it - the record was still used a day later. After expiry the retry needs a fresh
+clearance: the cost is one review round after a gap of more than a day, and that is the
+price of not letting a refusal record live indefinitely.
+
+**Deletions and ref creation.** A deletion is a push with `remote_sha` of forty zeros
+and its record is written the same way; a created ref has no checkpoint and P2 does not
+run for it.
+
+**What this changes and what it does not.** It adds one top-level key to the store, so
+it is a gate change and needs the owner's word; it does not reopen anything already
+decided - identity stays out of the security path, the required reviewer set is
+untouched, and the refusal texts keep their shape. It is strictly more state than A and
+strictly less leniency than a ref-keyed map, because the record is per push and lives in
+the repository's own store rather than being shared across repositories.
+
+**Evidence.** Eleven tests, run against a stub outside the repository: 11 passed. Two
+mutations, each failing the tests that pin it - ignoring the attempt record fails the
+retry test and the forget-on-success test (2 failed); refreshing only on a change, which
+is A as approved, fails six, including the excursion, the unrelated-repository case, the
+deletion case and the retry-without-a-record case.
+
+**Ways this could still be wrong, listed so the reviewer has somewhere to aim.**
+1. The record is a clearance-granting artifact written by the gate itself. It only ever
+   relaxes P2, never P1, and it expires - but it is the one place where the gate writes
+   something that can make a later decision easier, and that deserves an adversarial
+   read.
+2. A refusal for a reason other than the checkpoint (P1, P3, P4) still writes a record.
+   That is intended, because the retry case is exactly "the reviews arrived, push the
+   same thing again" - but it means a record exists whose anchor was never the thing
+   that refused the push.
+3. The expiry window is a judgement: 24 hours costs a review round to a retry that
+   comes back later, and a shorter window costs more of them.
+4. The triple includes `remote_ref`, so retrying the same commits under a different ref
+   name needs a fresh clearance. Conservative, and worth stating so nobody is surprised.
+5. If a clone's store is copied to another clone, its records travel with it. The
+   records are scoped by commit and ref, so the exposure is a stale anchor, bounded by
+   expiry.
+6. `min()` is the lenient direction by construction. If `tips[remote_sha]` were ever
+   missing while a record exists, P2 would use the record's anchor alone; the no-entry
+   refusal for a commit never seen must still fire, so the record can only ever speak
+   for a commit the gate has observed.
+
+### If he chooses to carry A as it stands instead: what the hole actually lets through
+
+Plainly, and without gate vocabulary. P1 is untouched by this hole: every commit being
+pushed still needs a clearance from a required reviewer, so no unreviewed commit rides
+in on it. What the hole skips is the *fresher post-push clearance of the checkpoint*:
+after the branch has moved to another commit and come back, a push continuing from the
+old tip is allowed on the clearance granted before the excursion, when it should have
+needed one granted after.
+
+Who could use it: anyone who can push to the repository, which by the owner's own
+decision is himself and this agent - both inside the trusted boundary. Using it
+deliberately means pushing the branch to another commit and back under a second
+spelling of the same repository, then pushing the new work under the first spelling. The
+gain is one skipped review round on the checkpoint; the loss is that the checkpoint's
+clearance no longer means "reviewed after the branch last moved".
+
+Can it happen by accident: yes, and that is the honest answer. It needs only two
+spellings of one repository - an `https` remote and an `ssh` one, a local path and a
+URL, a mirror - and a branch that moved and came back, which a rebase, a revert or a
+force-push does. Nothing about that is exotic in this workflow, which is why I would not
+describe the hole as requiring an attacker.
+
 ### Are they separable?
 
-Yes, and the order is A, then B, then C. A changes what P2 reads and adds `tips`; B
+Yes, and the order is A, then B, then C, with D as a second amendment to A if he
+chooses it over carrying A's hole as a recorded finding. A changes what P2 reads and adds `tips`; B
 changes what `classify_commit()` accepts and adds a comparison between two decoded
 stores; C changes the reviewer key set and what a verdict row must carry. None needs
 another's field, and each can be reviewed, mutated and tested on its own. A goes first
