@@ -1355,6 +1355,29 @@ def test_a_clearance_needs_a_capture_instant_or_a_reply_digest(tmp_path):
     require_clear(store, SHA)
 
 
+def test_evidence_cannot_postdate_the_verdict(tmp_path):
+    """open-code-review, round six: a capture after the record is not evidence for it.
+
+    The gate orders a clearance by recorded_at, so a row whose only evidence was
+    captured after that instant would be ranked by a time at which nothing had been
+    captured yet.
+    """
+    store = tmp_path / "v.json"
+    recorded = _stamp(-7200)
+    later = _stamp(-3600)
+    row = _provenance_row(
+        recorded_at=recorded,
+        provenance=dict(_CLEAR_PROVENANCE, reply_digest="unknown", captured_at=later),
+    )
+    _write(store, _row_store(row))
+    with pytest.raises(Refusal, match="postdates the decision"):
+        load(store)
+    # The same row with the capture before the record is accepted.
+    row["provenance"] = dict(_CLEAR_PROVENANCE, reply_digest="unknown", captured_at=_stamp(-9000))
+    _write(store, _row_store(row))
+    load(store)
+
+
 def test_a_clearance_cannot_be_captured_in_the_future(tmp_path):
     """open-code-review, round five: the capture instant was parsed, never bounded.
 

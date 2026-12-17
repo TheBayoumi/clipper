@@ -223,6 +223,4 @@ def fingerprint(value: object) -> str:
     """
     import hashlib
 
-    # repr() of a string holding a lone surrogate does not encode as strict UTF-8, and
-    # naming a value must not be able to fail where naming it is the diagnostic.
-    return "digest " + hashlib.sha256(repr(value).encode("utf-8", "surrogatepass")).hexdigest()[:12]
+    return "digest " + hashlib.sha256(repr(value).encode("utf-8")).hexdigest()[:12]

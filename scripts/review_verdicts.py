@@ -490,6 +490,19 @@ def _validate_provenance(sha: str, reviewer: str, row: dict[str, Any]) -> None:
                 f"push refused: the provenance at {where} puts the capture instant in the "
                 "future, so it cannot be a record of what was sent"
             )
+        # Evidence cannot postdate the decision it supports. The gate orders a clearance
+        # by recorded_at, so a capture stamped after that instant would let a row be
+        # ranked by a time at which nothing had been captured yet.
+        recorded = row.get("recorded_at")
+        if (
+            isinstance(recorded, str)
+            and recorded.strip()
+            and captured > instant(recorded, where=f"the provenance at {where}.recorded_at")
+        ):
+            raise Refusal(
+                f"push refused: the provenance at {where} says the capture happened after "
+                "the verdict was recorded, so the evidence postdates the decision"
+            )
     # The minimum is a relation among a complete row's fields, so it is stated once and
     # called from both places that need it: here for a row that has its declared shape,
     # and by record_range for the row it is about to write, before that call reports the
