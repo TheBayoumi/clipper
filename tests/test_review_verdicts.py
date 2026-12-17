@@ -777,7 +777,10 @@ def test_no_message_prints_a_value(tmp_path):
                     for sub in ast.walk(part.value)
                 ):
                     problems.append(f"{name}: conversion !{chr(part.conversion)} on a value")
-                segment = ast.get_source_segment(source, part) or ""
+                # The field's own expression, not a source span: before PEP 701 an
+                # f-string field's positions cover the whole string, so a span would
+                # pick up the message prose and report words that are not data.
+                segment = ast.unparse(part.value)
                 for word in sensitive:
                     if word not in segment:
                         continue
