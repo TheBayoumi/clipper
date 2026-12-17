@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -89,3 +91,22 @@ def test_committed_run_20_baseline_matches_current_criteria(tmp_path: Path) -> N
     assert replay["host_default"]["beats"] == 12
     assert replay["structure_open_close"]["host_narrative_complete"] is True
     assert hybrid.MAX_HEADING_WORDS == 12
+
+
+def test_variant_comparison_is_type_clean() -> None:
+    """dict(group, **extra) widens unit_ids to bool | Any, so the module must stay mypy-clean."""
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "mypy",
+            "--no-error-summary",
+            "src/clipper/books/variant_comparison.py",
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

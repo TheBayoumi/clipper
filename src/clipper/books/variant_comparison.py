@@ -56,7 +56,7 @@ def structure_open_close(groups: Groups, by_id: dict[str, dict[str, Any]]) -> Gr
 
 def loop_last_question(groups: Groups, by_id: dict[str, dict[str, Any]]) -> Groups:
     """Loop goes on the beat holding the latest question unit in the final third."""
-    out = [dict(group, loop_ending=False) for group in groups]
+    out: Groups = [dict(group, loop_ending=False) for group in groups]
     candidate = late_question_candidate(out, by_id)
     for group in out:
         if candidate in group["unit_ids"]:
