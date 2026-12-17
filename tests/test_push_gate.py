@@ -17,7 +17,15 @@ from scripts.push_gate import (
     destination_identifier,
     parse_records,
 )
-from scripts.review_verdicts import REVIEWERS, Refusal, load, observe, receipt_time, record
+from scripts.review_verdicts import (
+    PROVENANCE_FIELDS,
+    REVIEWERS,
+    Refusal,
+    load,
+    observe,
+    receipt_time,
+)
+from scripts.review_verdicts import record as record_verdict
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "tools" / "hooks" / "pre-push"
@@ -27,6 +35,30 @@ BRANCH = "refs/heads/review/unified-tts-cleanup"
 
 
 # ---------------------------------------------------------------- fixtures
+
+
+# A clearance has to say where it came from, so the fixture says where it came from. A
+# refusal may still be recorded thinly, which is what the gate allows.
+_CLEAR_PROVENANCE = {
+    "mode": "chatgpt",
+    "model": "gpt-6.2",
+    "effort": "high",
+    "thread": "test-thread",
+    "reply_digest": "unknown",
+    "captured_at": "2026-12-16T09:00:00+00:00",
+    "capture": "test capture",
+}
+
+
+def _provenance_for(verdict: str) -> dict[str, str]:
+    if verdict == "CLEAR":
+        return dict(_CLEAR_PROVENANCE)
+    return dict.fromkeys(PROVENANCE_FIELDS, "unknown")
+
+
+def record(*args, **kwargs):
+    verdict = args[3] if len(args) > 3 else kwargs.get("verdict", "")
+    return record_verdict(*args, provenance=_provenance_for(verdict), **kwargs)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -975,13 +1007,24 @@ def _store_text(tmp_path: Path, base: str) -> str:
     return scratch.read_text()
 
 
-def _parent_only_store_repo(tmp_path: Path):
+def _parent_only_store_repo(tmp_path: Path, *, legacy_history: bool = False):
     """Both committed blobs exist; the parent's store has no entry for itself."""
     import json
+
+    from scripts.review_verdicts import PROVENANCE_FIELDS, save
 
     repo, initial, store, identity = _store_repo(tmp_path)
     store.write_text(json.dumps(load(store)))
     record(store, initial, "chatgpt_web", "NOT CLEAR", source="historical review")
+    if legacy_history:
+        # What the migration produces: a historical row with the marker and no
+        # provenance, committed before the commit under test, so it is genuinely part
+        # of the parent's store rather than something the working tree invented.
+        data = load(store)
+        row = data["verdicts"][initial]["verdicts"]["chatgpt_web"][0]
+        row["provenance"] = dict.fromkeys(PROVENANCE_FIELDS, "unknown")
+        row["legacy"] = True
+        save(store, data)
     observe(store, identity, BRANCH, initial)
     store.with_name(store.name + ".lock").unlink(missing_ok=True)
     (repo / "README.md").write_text("parent with an existing verdict store\n")
@@ -992,9 +1035,11 @@ def _parent_only_store_repo(tmp_path: Path):
 def _parent_only_push(tmp_path, case):
     import json
 
-    from scripts.review_verdicts import REQUIRED_REVIEWERS, save
+    from scripts.review_verdicts import PROVENANCE_FIELDS, REQUIRED_REVIEWERS, save
 
-    repo, parent, store, identity = _parent_only_store_repo(tmp_path)
+    repo, parent, store, identity = _parent_only_store_repo(
+        tmp_path, legacy_history=case == "legacy_preserved"
+    )
     old = load(store)
     unrelated = "b" * 40
     historical = next(iter(old["verdicts"]))
@@ -1015,7 +1060,11 @@ def _parent_only_push(tmp_path, case):
         save(store, data)
     elif case == "unrelated_rewritten":
         data = load(store)
-        data["verdicts"][historical]["verdicts"]["chatgpt_web"][0]["verdict"] = "CLEAR"
+        row = data["verdicts"][historical]["verdicts"]["chatgpt_web"][0]
+        row["verdict"] = "CLEAR"
+        # Give it the provenance a clearance has to carry, so the refusal this case is
+        # about is the one that fires rather than the provenance rule.
+        row["provenance"] = dict(_CLEAR_PROVENANCE)
         save(store, data)
     elif case == "wrong_parent":
         data = load(store)
@@ -1033,6 +1082,21 @@ def _parent_only_push(tmp_path, case):
     elif case == "nonrequired_reviewer":
         other = next(reviewer for reviewer in REVIEWERS if reviewer not in REQUIRED_REVIEWERS)
         record(store, parent, other, "CLEAR", source="not required")
+    elif case == "appended_legacy":
+        # A hand-edited store that appends a row claiming to predate the rule. The
+        # validator accepts it, because a legacy row with all seven fields unknown is
+        # what migration produces; only the transition knows it was appended.
+        data = load(store)
+        legacy_row = {
+            "verdict": "CLEAR",
+            "phase": "pre_push",
+            "source": "fabricated history",
+            "recorded_at": "2026-01-01T00:00:00+00:00",
+            "provenance": dict.fromkeys(PROVENANCE_FIELDS, "unknown"),
+            "legacy": True,
+        }
+        data["verdicts"][parent]["verdicts"][REQUIRED_REVIEWERS[0]].append(legacy_row)
+        save(store, data)
     store.with_name(store.name + ".lock").unlink(missing_ok=True)
     head = _commit(repo, case)
     working = _working_store(tmp_path, parent, identity)
@@ -1064,6 +1128,7 @@ def test_a_store_only_commit_adding_unrelated_clear_is_refused(tmp_path):
         ("freeze", "also rewrites a store field"),
         ("empty_reviewer", "carries an empty reviewer entry"),
         ("nonrequired_reviewer", "also adds a verdict by a reviewer who is not required"),
+        ("appended_legacy", "also appends a verdict that claims to predate the rule"),
     ],
 )
 def test_a_store_only_commit_refuses_other_changes(tmp_path, case, message):
@@ -1077,7 +1142,7 @@ def test_a_store_only_commit_refuses_other_changes(tmp_path, case, message):
     assert "Traceback" not in result.stderr
 
 
-@pytest.mark.parametrize("case", ["first_parent_row", "two_parent_rows"])
+@pytest.mark.parametrize("case", ["first_parent_row", "two_parent_rows", "legacy_preserved"])
 def test_a_store_only_commit_accepts_parent_rows(tmp_path, case):
     result, _, _, _ = _parent_only_push(tmp_path, case)
     assert result.returncode == 0, result.stderr

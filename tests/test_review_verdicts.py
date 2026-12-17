@@ -27,16 +27,53 @@ from scripts.review_verdicts import (
     locked,
     main,
     migrate,
-    record,
-    record_range,
     require_clear,
     require_clear_after,
     save,
     transaction,
 )
+from scripts.review_verdicts import record as record_verdict
+from scripts.review_verdicts import record_range as record_verdict_range
 
 SHA = "a" * 40
 OTHER = "b" * 40
+
+
+def _unknown_provenance():
+    return dict.fromkeys(
+        ("mode", "model", "effort", "thread", "reply_digest", "captured_at", "capture"),
+        "unknown",
+    )
+
+
+# A clearance has to say where it came from, so the fixture says where it came from. A
+# refusal may still be recorded thinly, which is what the gate allows.
+_CLEAR_PROVENANCE = {
+    "mode": "chatgpt",
+    "model": "gpt-6.2",
+    "effort": "high",
+    "thread": "review thread",
+    "reply_digest": "unknown",
+    "captured_at": "2026-12-16T09:00:00+00:00",
+    "capture": "test capture",
+}
+
+
+def _provenance_for(verdict: str) -> dict[str, str]:
+    if verdict == "CLEAR":
+        return dict(_CLEAR_PROVENANCE)
+    return _unknown_provenance()
+
+
+def record(*args, **kwargs):
+    verdict = args[3] if len(args) > 3 else kwargs.get("verdict", "")
+    return record_verdict(*args, provenance=_provenance_for(verdict), **kwargs)
+
+
+def record_range(*args, **kwargs):
+    # record_range(store, base, tip, reviewer, verdict, source, ...)
+    verdict = args[4] if len(args) > 4 else kwargs.get("verdict", "")
+    return record_verdict_range(*args, provenance=_provenance_for(verdict), **kwargs)
 
 
 def _stamp(delta_seconds: int = 0) -> str:
@@ -101,14 +138,17 @@ def test_a_key_that_is_not_a_full_sha_is_refused(tmp_path):
 
 
 def test_a_row_with_no_source_or_no_phase_is_refused(tmp_path):
+    # The provenance is valid on purpose: a row that is refused for its provenance
+    # would leave this test green without ever reaching the rule it is about.
     for row in (
         {"verdict": "CLEAR", "phase": "pre_push", "recorded_at": _stamp()},
         {"verdict": "CLEAR", "source": "s", "recorded_at": _stamp()},
         {"verdict": "CLEAR", "phase": "pre_push", "source": " ", "recorded_at": _stamp()},
     ):
         store = tmp_path / "v.json"
+        row["provenance"] = dict(_CLEAR_PROVENANCE)
         _write(store, _minimal(verdicts={SHA: {"sha": SHA, "verdicts": {"chatgpt_web": [row]}}}))
-        with pytest.raises(Refusal):
+        with pytest.raises(Refusal, match=r"(source|phase)"):
             load(store)
 
 
@@ -138,6 +178,8 @@ def test_a_missing_or_offsetless_timestamp_is_refused(tmp_path):
                                     "phase": "pre_push",
                                     "source": "s",
                                     "recorded_at": recorded_at,
+                                    # Valid provenance, so the timestamp is what refuses it.
+                                    "provenance": dict(_CLEAR_PROVENANCE),
                                 }
                             ]
                         },
@@ -145,7 +187,7 @@ def test_a_missing_or_offsetless_timestamp_is_refused(tmp_path):
                 }
             ),
         )
-        with pytest.raises(Refusal):
+        with pytest.raises(Refusal, match="recorded_at"):
             load(store)
 
 
@@ -201,6 +243,7 @@ def test_a_reviewer_the_policy_does_not_require_cannot_clear_the_gate(tmp_path):
     """Its quota was spent, not its findings accepted: the gate still waits."""
     store = tmp_path / "v.json"
     record(store, SHA, "open_code_review", "CLEAR", source="ocr run")
+    record(store, SHA, "codex", "CLEAR", source="codex run")
     with pytest.raises(Refusal, match="ChatGPT web"):
         require_clear(store, SHA)
 
@@ -208,6 +251,7 @@ def test_a_reviewer_the_policy_does_not_require_cannot_clear_the_gate(tmp_path):
 def test_the_required_set_is_one_reviewer_by_the_owners_instruction():
     """Two, hardcoded at his instruction; one now, at his later instruction."""
     assert REQUIRED_REVIEWERS == ("chatgpt_web",)
+    assert set(REVIEWERS) == {"chatgpt_web", "codex", "open_code_review"}
     assert set(REQUIRED_REVIEWERS) <= set(REVIEWERS)
     decision = REVIEWER_SET_DECISION
     assert decision["decided_at"] == "2026-12-15T11:10:12+02:00"
@@ -324,7 +368,10 @@ def test_two_writers_do_not_lose_each_others_updates(tmp_path):
         "import sys\n"
         "from pathlib import Path\n"
         "from scripts.review_verdicts import record\n"
-        "record(Path(sys.argv[1]), sys.argv[2], sys.argv[3], 'CLEAR', source='parallel')\n"
+        "record(Path(sys.argv[1]), sys.argv[2], sys.argv[3], 'CLEAR', source='parallel', "
+        "provenance={'mode': 'chatgpt', 'model': 'gpt-6.2', 'effort': 'high', "
+        "'thread': 'parallel', 'reply_digest': 'unknown', "
+        "'captured_at': '2026-12-16T09:00:00+00:00', 'capture': 'parallel'})\n"
     )
     procs = [
         subprocess.Popen(
@@ -397,12 +444,16 @@ def test_a_future_dated_clear_cannot_authorise_a_push(tmp_path):
                 "phase": "pre_push",
                 "source": "yesterday",
                 "recorded_at": "2026-12-14T09:00:00+00:00",
+                "provenance": _unknown_provenance(),
             },
             {
                 "verdict": "CLEAR",
                 "phase": "pre_push",
                 "source": "tomorrow",
                 "recorded_at": "2099-01-01T00:00:00+00:00",
+                # A future-dated clearance with everything else in order, so the bound
+                # by now is what this test is measuring.
+                "provenance": dict(_CLEAR_PROVENANCE),
             },
         ]
     _write(store, data)
@@ -765,8 +816,6 @@ def test_a_ref_needs_the_refs_prefix_and_no_nul(tmp_path):
 
 def test_a_credential_in_a_rejected_sha_never_reaches_a_message(tmp_path):
     """The counterexample the review used: a sha-shaped field carrying a token."""
-    from scripts.review_verdicts import record
-
     token_like = "sekrit-token-0123456789abcdef01234567"  # noqa: S105 - a test value, not a secret
     with pytest.raises(Refusal) as refused:
         record(tmp_path / "v.json", token_like, sorted(REVIEWERS)[0], "CLEAR", "thread")
@@ -1080,6 +1129,8 @@ def test_the_record_range_command_prints_the_set_it_persists(tmp_path):
             "CLEAR",
             "--source",
             "range read",
+            "--provenance",
+            json.dumps(_CLEAR_PROVENANCE),
             "--repo",
             str(repo),
         ],
@@ -1166,6 +1217,8 @@ def test_the_report_is_written_and_flushed_before_the_store_changes(tmp_path):
                 "CLEAR",
                 "--source",
                 "range read",
+                "--provenance",
+                json.dumps(_CLEAR_PROVENANCE),
                 "--repo",
                 str(repo),
             ]
@@ -1182,3 +1235,458 @@ def test_the_report_is_written_and_flushed_before_the_store_changes(tmp_path):
     )
     assert flushes[0] < recorded_at, "the report was flushed after the record was printed"
     assert f"  {tip}" in written[: written.index("recorded")]
+
+
+# ---------------------------------------------------------------- design C
+
+
+def _provenance_row(**changes):
+    row = {
+        "verdict": "CLEAR",
+        "phase": "pre_push",
+        "source": "review thread",
+        "recorded_at": _stamp(-60),
+        "provenance": _unknown_provenance(),
+    }
+    row.update(changes)
+    return row
+
+
+def _row_store(row, **changes):
+    return _minimal(verdicts={SHA: {"sha": SHA, "verdicts": {"chatgpt_web": [row]}}}, **changes)
+
+
+def test_a_codex_verdict_can_be_recorded(tmp_path):
+    store = tmp_path / "v.json"
+    provenance = dict(
+        _unknown_provenance(),
+        mode="codex",
+        model="GPT-6.2",
+        effort="high",
+        thread="thread-123",
+        reply_digest="sha256:" + "a" * 64,
+        captured_at=_stamp(-60),
+        capture="evidence/send.png",
+    )
+    row = record_verdict(store, SHA, "codex", "CLEAR", "thread", provenance=provenance)
+    assert row["provenance"] == provenance
+    assert load(store)["verdicts"][SHA]["verdicts"]["codex"] == [row]
+    assert "legacy" not in row
+
+
+def test_a_required_name_with_no_key_is_refused(tmp_path, monkeypatch):
+    from scripts import review_verdicts as rv
+
+    store = tmp_path / "v.json"
+    monkeypatch.setattr(rv, "REQUIRED_REVIEWERS", ("missing-reviewer",))
+    for check in (
+        lambda: require_clear(store, SHA),
+        lambda: rv.require_clear_in(load(store), SHA),
+        lambda: require_clear_after(store, SHA, "post_push", _stamp(-60)),
+    ):
+        with pytest.raises(Refusal, match="knows no such reviewer"):
+            check()
+
+
+def test_a_row_with_no_provenance_is_refused(tmp_path):
+    store = tmp_path / "v.json"
+    row = _provenance_row()
+    del row["provenance"]
+    _write(store, _row_store(row))
+    with pytest.raises(Refusal, match="records no provenance"):
+        load(store)
+
+
+def test_an_effort_in_the_model_field_is_refused(tmp_path):
+    store = tmp_path / "v.json"
+    for label in ("High", "low", "EXTRA-HIGH", "xhigh", "medium"):
+        provenance = dict(_unknown_provenance(), model=label)
+        _write(store, _row_store(_provenance_row(provenance=provenance)))
+        with pytest.raises(Refusal, match="that is an effort, not a model"):
+            load(store)
+
+
+def test_a_clearance_with_no_provenance_is_refused_and_a_refusal_with_none_is_not(tmp_path):
+    """A verdict that cannot say where it
+
+    A refusal may still be recorded thinly: a gate that cannot record a negative is
+    worse than one that records it without provenance, and refusing a refusal gains
+    nothing.
+    """
+    store = tmp_path / "v.json"
+    with pytest.raises(Refusal, match="does not say how it was obtained"):
+        record_verdict(
+            store, SHA, "chatgpt_web", "CLEAR", "thread", provenance=_unknown_provenance()
+        )
+    record_verdict(
+        store, SHA, "chatgpt_web", "NOT CLEAR", "thread", provenance=_unknown_provenance()
+    )
+    with pytest.raises(Refusal):
+        require_clear(store, SHA)
+
+
+def test_a_clearance_needs_a_capture_instant_or_a_reply_digest(tmp_path):
+    """The mode alone is not enough: something has to be checkable against what was sent.
+
+    The field that counts is the instant, not the method. A capture method of "manual"
+    with no timestamp and no digest says nothing that can be compared with what was
+    sent; the first version of this check read the method instead, and the test below
+    asserted that wrong behaviour with it.
+    """
+    store = tmp_path / "v.json"
+    provenance = dict(_unknown_provenance())
+    provenance["mode"] = "chatgpt"
+    with pytest.raises(Refusal, match="neither a capture instant nor a reply digest"):
+        record_verdict(store, SHA, "chatgpt_web", "CLEAR", "thread", provenance=provenance)
+    # A capture method is not an instant and does not stand in for one.
+    provenance["capture"] = "a screenshot at send"
+    with pytest.raises(Refusal, match="neither a capture instant nor a reply digest"):
+        record_verdict(store, SHA, "chatgpt_web", "CLEAR", "thread", provenance=provenance)
+    # An unknown mode refuses on its own, with a valid digest beside it.
+    unknown_mode = dict(_unknown_provenance(), reply_digest="sha256:" + "a" * 64)
+    with pytest.raises(Refusal, match="does not say how it was obtained"):
+        record_verdict(store, SHA, "chatgpt_web", "CLEAR", "thread", provenance=unknown_mode)
+    # An instant alone is accepted, and the method is reset so it cannot be what
+    # carries the case.
+    provenance["reply_digest"] = "unknown"
+    provenance["capture"] = "unknown"
+    provenance["captured_at"] = "2026-12-16T09:00:00+00:00"
+    record_verdict(store, SHA, "chatgpt_web", "CLEAR", "thread", provenance=provenance)
+    require_clear(store, SHA)
+
+
+def test_a_reply_digest_alone_is_enough_for_a_clearance(tmp_path):
+    """Either side of the minimum carries it, which is what the policy says."""
+    store = tmp_path / "v.json"
+    provenance = dict(_unknown_provenance())
+    provenance["mode"] = "chatgpt"
+    provenance["reply_digest"] = "sha256:" + "a" * 64
+    record_verdict(store, SHA, "chatgpt_web", "CLEAR", "thread", provenance=provenance)
+    require_clear(store, SHA)
+
+
+def test_record_range_refuses_thin_provenance_before_it_reports(tmp_path):
+    """C-F01.2: the refusal comes before the commit set is reported and before a write."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = ["git", "-C", str(repo)]
+    subprocess.run([*git, "init", "-q", "-b", "main"], check=True, capture_output=True)
+    subprocess.run([*git, "config", "user.email", "t@example.invalid"], check=True)
+    subprocess.run([*git, "config", "user.name", "t"], check=True)
+    (repo / "a").write_text("a\n")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "one"], check=True, capture_output=True)
+    base = subprocess.run(
+        [*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    (repo / "a").write_text("b\n")
+    subprocess.run([*git, "commit", "-qam", "two"], check=True, capture_output=True)
+    tip = subprocess.run(
+        [*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    store = tmp_path / "v.json"
+    reported: list[tuple[str, ...]] = []
+    provenance = dict(_unknown_provenance(), mode="chatgpt", capture="a screenshot at send")
+    with pytest.raises(Refusal, match="neither a capture instant nor a reply digest"):
+        record_verdict_range(
+            store,
+            base,
+            tip,
+            "chatgpt_web",
+            "CLEAR",
+            "range read",
+            provenance=provenance,
+            repo=str(repo),
+            report=reported.append,
+        )
+    assert reported == []
+    assert not store.exists()
+
+
+def test_a_provenance_that_omits_a_field_is_refused(tmp_path):
+    store = tmp_path / "v.json"
+    for field in _unknown_provenance():
+        provenance = _unknown_provenance()
+        del provenance[field]
+        _write(store, _row_store(_provenance_row(provenance=provenance)))
+        with pytest.raises(Refusal, match=f"does not say {field}"):
+            load(store)
+
+
+def test_a_mode_that_is_not_one_of_the_three_is_refused(tmp_path):
+    store = tmp_path / "v.json"
+    rejected = "secret-mode-label"
+    _write(
+        store, _row_store(_provenance_row(provenance=dict(_unknown_provenance(), mode=rejected)))
+    )
+    with pytest.raises(Refusal, match="which is not one of codex, chatgpt, unknown") as refusal:
+        load(store)
+    assert rejected not in str(refusal.value)
+
+
+def test_a_verdict_still_needs_its_verdict_and_phase(tmp_path):
+    store = tmp_path / "v.json"
+    for field in ("verdict", "phase"):
+        row = _provenance_row()
+        del row[field]
+        _write(store, _row_store(row))
+        with pytest.raises(Refusal, match="missing declared keys"):
+            load(store)
+
+
+def test_a_store_written_before_c_is_migrated_rather_than_refused(tmp_path):
+    store = tmp_path / "v.json"
+    row = _provenance_row(model="High", effort="high")
+    del row["provenance"]
+    old = _row_store(row, schema=2)
+    stamp = _stamp(-120)
+    old["observations"]["generations"].append(
+        {
+            "destination": "a" * 64,
+            "ref": "refs/heads/x",
+            "ordinal": 1,
+            "tip": SHA,
+            "observed_at": stamp,
+            "closed": False,
+            "receipts": {SHA: stamp},
+        }
+    )
+    # Merely changing the schema number is not a migration.
+    _write(store, dict(old, schema=SCHEMA))
+    with pytest.raises(Refusal, match="records no provenance"):
+        load(store)
+    _write(store, old)
+    with pytest.raises(Refusal, match="Run the migration"):
+        load(store)
+    assert migrate(store) == {"commits_kept": 1, "entries_dropped": 0}
+    data = load(store)
+    assert data["schema"] == 3
+    assert data["observations"] == old["observations"]
+    assert data["verdicts"][SHA]["verdicts"]["chatgpt_web"] == [
+        dict(row, legacy=True, provenance=_unknown_provenance())
+    ]
+    require_clear(store, SHA)
+    before = store.read_bytes()
+    migrate(store)
+    assert store.read_bytes() == before
+
+
+def test_a_row_added_after_c_without_provenance_is_still_refused(tmp_path):
+    store = tmp_path / "v.json"
+    record(store, SHA, "chatgpt_web", "CLEAR", "thread")
+    before = store.read_bytes()
+    data = load(store)
+    row = _provenance_row()
+    del row["provenance"]
+    data["verdicts"][SHA]["verdicts"]["chatgpt_web"].append(row)
+    with pytest.raises(Refusal, match="records no provenance"):
+        save(store, data)
+    assert store.read_bytes() == before
+    _write(store, data)
+    damaged = store.read_bytes()
+    with pytest.raises(Refusal, match="records no provenance"):
+        migrate(store)
+    assert store.read_bytes() == damaged
+
+
+def test_record_requires_provenance_as_an_argument(tmp_path):
+    store = tmp_path / "v.json"
+    with pytest.raises(TypeError, match="provenance"):
+        record_verdict(store, SHA, "chatgpt_web", "CLEAR", "thread")
+    assert not store.exists()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("reply_digest", "sha256:abc"), ("captured_at", "2026-12-15T00:00:00"), ("capture", " ")],
+)
+def test_bad_provenance_is_refused_before_recording(tmp_path, field, value):
+    store = tmp_path / "v.json"
+    # Every other field is valid, so removing the check for this one would fail here.
+    provenance = dict(_CLEAR_PROVENANCE, **{field: value})
+    with pytest.raises(Refusal):
+        record_verdict(store, SHA, "chatgpt_web", "CLEAR", "thread", provenance=provenance)
+    assert not store.exists()
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "[" * 2000 + "]" * 2000,
+        '{"mode": ' + "9" * 5000 + "}",
+    ],
+)
+def test_a_provenance_the_decoder_cannot_parse_is_a_refusal_not_a_traceback(tmp_path, capsys, raw):
+    """RecursionError and the integer string limit are not JSONDecodeError, and neither
+    is this gate's refusal, so both have to be caught rather than printed."""
+    store = tmp_path / "v.json"
+    code = main(
+        [
+            "--store",
+            str(store),
+            "record",
+            "--sha",
+            SHA,
+            "--reviewer",
+            "chatgpt_web",
+            "--verdict",
+            "CLEAR",
+            "--source",
+            "thread",
+            "--provenance",
+            raw,
+        ]
+    )
+    assert code == 1
+    err = capsys.readouterr().err
+    # Which of the two controlled refusals fires depends on whether the decoder itself
+    # fails (the oversized integer) or succeeds and hands back something that is not an
+    # object (the deep nesting). Either way it is a refusal and never a traceback.
+    assert "provenance" in err
+    assert "Traceback" not in err
+    assert not store.exists()
+
+
+def test_migration_refuses_damaged_schema_two_without_rewriting(tmp_path):
+    store = tmp_path / "v.json"
+    _write(store, _minimal(schema=2, verdicts={SHA: {"sha": SHA, "verdicts": None}}))
+    before = store.read_bytes()
+    with pytest.raises(Refusal):
+        migrate(store)
+    assert store.read_bytes() == before
+
+
+# --------------------------------------------------------------------------
+# the C findings, one test each
+
+
+def test_migration_refuses_a_schema_two_store_with_a_reviewer_it_did_not_know(tmp_path):
+    """C-F02: historical rows are judged by the contract they were written under.
+
+    codex is a reviewer this gate can record now. It was not one when schema 2 was
+    written, so a schema 2 store carrying a codex row is a store the old loader would
+    have refused, and the migration must refuse it rather than retroactively legitimise
+    it. The file is left exactly as it was.
+    """
+    store = tmp_path / "v.json"
+    data = {
+        "schema": 2,
+        "verdicts": {
+            SHA: {
+                "sha": SHA,
+                "verdicts": {
+                    "codex": [
+                        {
+                            "phase": "pre_push",
+                            "verdict": "CLEAR",
+                            "source": "thread",
+                            "recorded_at": "2026-12-16T09:00:00+00:00",
+                        }
+                    ]
+                },
+            }
+        },
+        "observations": {"generations": []},
+    }
+    original = json.dumps(data, indent=2, sort_keys=True)
+    store.write_text(original)
+    with pytest.raises(Refusal):
+        migrate(store)
+    assert store.read_text() == original
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    ["high", "HIGH", "extra-high", "extra_high", "xhigh", "x-high", "x_high", "max", "maximum"],
+)
+def test_every_effort_spelling_is_refused_in_the_model_field(tmp_path, spelling):
+    """C-F04: x-high and x_high normalise to "x high", which was not in the registry."""
+    store = tmp_path / "v.json"
+    provenance = dict(_CLEAR_PROVENANCE)
+    provenance["model"] = spelling
+    with pytest.raises(Refusal, match="that is an effort, not a model"):
+        record_verdict(store, SHA, "chatgpt_web", "CLEAR", "thread", provenance=provenance)
+
+
+def test_the_append_path_cannot_write_a_legacy_row(tmp_path):
+    """C-F03: the legacy marker is introduced by migration, not asserted by a row.
+
+    Neither recording API takes the marker, so no caller can produce a row that claims
+    to predate the rule. A row that carries it in the store without all seven fields
+    unknown is refused by the validator.
+    """
+    import inspect
+
+    assert "legacy" not in inspect.signature(record_verdict).parameters
+    assert "legacy" not in inspect.signature(record_verdict_range).parameters
+    store = tmp_path / "v.json"
+    data = _row_store(_provenance_row(provenance=_unknown_provenance()))
+    for rows in data["verdicts"][SHA]["verdicts"].values():
+        for row in rows:
+            row["legacy"] = True
+    _write(store, data)
+    # a legacy row whose provenance is all unknown is what migration produces, so it loads
+    load(store)
+    # and one that claims legacy while carrying real provenance is refused
+    for rows in data["verdicts"][SHA]["verdicts"].values():
+        for row in rows:
+            row["provenance"] = dict(_CLEAR_PROVENANCE)
+    _write(store, data)
+    with pytest.raises(Refusal, match="claims new provenance"):
+        load(store)
+
+
+def test_a_legacy_row_for_a_reviewer_schema_2_never_had_is_refused(tmp_path):
+    """No migration can produce it, so the exemption cannot reach it.
+
+    A historical row exists only for a reviewer the older schema recorded. A legacy
+    marker under any other reviewer is therefore fabricated by construction, however
+    thin its provenance, and accepting it would let an impossible history count as
+    clearance if that reviewer ever became required.
+    """
+    store = tmp_path / "v.json"
+    row = _provenance_row(provenance=_unknown_provenance(), legacy=True)
+    data = _minimal(verdicts={SHA: {"sha": SHA, "verdicts": {"chatgpt_web": [row]}}})
+    _write(store, data)
+    load(store)  # the same row under a schema-2 reviewer is what migration produces
+    data = _minimal(verdicts={SHA: {"sha": SHA, "verdicts": {"codex": [dict(row)]}}})
+    _write(store, data)
+    with pytest.raises(Refusal, match="never recorded"):
+        load(store)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"mode": "chatgpt", "mode": "codex"}',
+        # An escaped lone surrogate is a key a JSON document can carry and strict UTF-8
+        # cannot encode; naming it must still be the gate's refusal, not a traceback.
+        r'{"\ud800": "first", "\ud800": "second"}',
+    ],
+)
+def test_a_duplicate_key_in_provenance_names_the_argument(tmp_path, capsys, raw):
+    """The store decoder's message would point at the wrong input."""
+    store = tmp_path / "v.json"
+    code = main(
+        [
+            "--store",
+            str(store),
+            "record",
+            "--sha",
+            SHA,
+            "--reviewer",
+            "chatgpt_web",
+            "--verdict",
+            "CLEAR",
+            "--source",
+            "thread",
+            "--provenance",
+            raw,
+        ]
+    )
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "--provenance argument repeats a key" in err
+    assert "the store repeats a key" not in err
+    assert not store.exists()

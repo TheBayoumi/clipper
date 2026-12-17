@@ -14,7 +14,7 @@
       }
     ]
   },
-  "schema": 2,
+  "schema": 3,
   "verdicts": {
     "004d127092de15ce6ed875d59db1bdeea6fb287a": {
       "sha": "004d127092de15ce6ed875d59db1bdeea6fb287a",
@@ -22,8 +22,18 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T14:11:49.525285+00:00",
             "source": "Fresh review, batch 2, commit's own diff attached, no prior findings supplied. Reviewer inspected the attached diffs directly; repository and suite unreachable from its side, so its HEAD dispositions are judgements about the diffs, not executions. Findings: F02, F03, F04, F05, including the IPv6 destination and disabled-promisor questions I asked it to check.",
             "verdict": "NOT CLEAR"
@@ -37,8 +47,18 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T14:08:52.709563+00:00",
             "source": "Fresh review, diff attached. Fresh review of the commit's own diff, attached as <sha>.diff, in a new conversation; no prior findings supplied. Reviewer stated all five attached diffs were inspected directly, that finding ids are newly assigned, and that the complete repository and test suite were unavailable so it could not execute the suite or reproduce my mutation runs. Findings F10-F13: F10 URL canonicalization merges potentially distinct destinations (High), F11 valid IPv6 destinations rejected, F12 unvalidated references persisted before rejection (High), F13 disabled partial-clone settings cause unnecessary refusal.",
             "verdict": "NOT CLEAR"
@@ -52,7 +72,17 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T13:08:13.437817+00:00",
             "source": "Reviewer re-issued CLEAR for 0d8afa1 in the wave 4 re-issue conversation on 2026-12-15, after the fix landed at 8d66ada (a damaged verdict history is damage, and GIT_NO_LAZY_FETCH in gate children). Resolution verdict, not a re-review of the diff: the diff at 0d8afa1 still contains K2-F06, the missing GIT_NO_LAZY_FETCH for gate children. Verified at HEAD before recording: 8d66ada carries the fix, it is a descendant of 0d8afa1, and the gate suites pass (140 tests). Original NOT CLEAR row kept. Clearance basis, stated so this row is not read as more than it is: the reviewer's own fetch of 8d66ada returned nothing, which it said in its reply, so it cleared on the fix description and test evidence I supplied rather than on its own inspection of that commit.",
             "verdict": "CLEAR"
@@ -66,8 +96,18 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T13:10:11.519958+00:00",
             "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
@@ -81,8 +121,18 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T13:10:11.616739+00:00",
             "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
@@ -96,7 +146,17 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "range": "c766dc1193d857f32e5a607385151d768a8105ee..3e902c9a3a56f69f7b1598398a86cfd0b60819e1",
             "recorded_at": "2026-12-15T09:30:57.660029+00:00",
             "source": "ChatGPT web thread round 13, reviewed c766dc1..3e902c9",
@@ -111,8 +171,18 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T13:10:11.759471+00:00",
             "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
@@ -126,8 +196,18 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T14:08:52.561496+00:00",
             "source": "Fresh review, diff attached. Fresh review of the commit's own diff, attached as <sha>.diff, in a new conversation; no prior findings supplied. Reviewer stated all five attached diffs were inspected directly, that finding ids are newly assigned, and that the complete repository and test suite were unavailable so it could not execute the suite or reproduce my mutation runs. Findings F01-F04.",
             "verdict": "NOT CLEAR"
@@ -141,8 +221,18 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T14:08:52.611951+00:00",
             "source": "Fresh review, diff attached. Fresh review of the commit's own diff, attached as <sha>.diff, in a new conversation; no prior findings supplied. Reviewer stated all five attached diffs were inspected directly, that finding ids are newly assigned, and that the complete repository and test suite were unavailable so it could not execute the suite or reproduce my mutation runs. Findings F05-F07, including F07 duplicate-key hashing can raise an uncontrolled encoding exception.",
             "verdict": "NOT CLEAR"
@@ -156,7 +246,17 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "range": "c766dc1193d857f32e5a607385151d768a8105ee..3e902c9a3a56f69f7b1598398a86cfd0b60819e1",
             "recorded_at": "2026-12-15T09:30:57.660029+00:00",
             "source": "ChatGPT web thread round 13, reviewed c766dc1..3e902c9",
@@ -171,7 +271,17 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "range": "c766dc1193d857f32e5a607385151d768a8105ee..f4f4b1e30f5102c5941ca5497581e8ff67c3842f",
             "recorded_at": "2026-12-15T09:22:46.289282+00:00",
             "source": "ChatGPT web thread round 10, reviewed c766dc1..f4f4b1e",
@@ -179,7 +289,17 @@
           },
           {
             "effort": "high",
+            "legacy": true,
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "range": "c766dc1193d857f32e5a607385151d768a8105ee..3e902c9a3a56f69f7b1598398a86cfd0b60819e1",
             "recorded_at": "2026-12-15T09:30:57.660029+00:00",
             "source": "ChatGPT web thread round 13, reviewed c766dc1..3e902c9",
@@ -194,8 +314,18 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T14:11:49.625046+00:00",
             "source": "Fresh review, batch 2, commit's own diff attached, no prior findings supplied. Reviewer inspected the attached diffs directly; repository and suite unreachable from its side, so its HEAD dispositions are judgements about the diffs, not executions. Findings: F11, F12.",
             "verdict": "NOT CLEAR"
@@ -209,8 +339,18 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T13:10:11.568522+00:00",
             "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
@@ -224,8 +364,18 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T13:10:11.952903+00:00",
             "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
@@ -239,8 +389,18 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T13:10:11.664907+00:00",
             "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
@@ -254,8 +414,18 @@
         "chatgpt_web": [
           {
             "effort": "High",
+            "legacy": true,
             "model": "GPT-6.2",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T06:00:33+00:00",
             "source": "ChatGPT web, Clipper review thread, Stage 7 fifth submission, GPT-6.2 High",
             "verdict": "CLEAR"
@@ -269,8 +439,18 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T14:08:52.659959+00:00",
             "source": "Fresh review, diff attached. Fresh review of the commit's own diff, attached as <sha>.diff, in a new conversation; no prior findings supplied. Reviewer stated all five attached diffs were inspected directly, that finding ids are newly assigned, and that the complete repository and test suite were unavailable so it could not execute the suite or reproduce my mutation runs. Findings F08-F09, both High: a refusal can still prevent observation of subsequent records; generic transactions commit arbitrary changes on refusal.",
             "verdict": "NOT CLEAR"
@@ -284,15 +464,35 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T10:59:43.759468+00:00",
             "source": "Wave 1 unit 6 in the shared review thread. One finding, H06-F01: tests/test_pre_push_hook.py hardcoded .venv312/bin/python. Closed against 19c5292, the single-path rebuild that deleted that file; not waived, removed.",
             "verdict": "NOT CLEAR"
           },
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T13:20:09.440844+00:00",
             "source": "Fresh review of the commit's own diff, attached as 65b58f7.diff, in a new conversation; no prior findings supplied. Findings F01 (tests/test_pre_push_hook.py:39-43,51 hardcodes .venv312/bin/python instead of sys.executable) and F02 (the missing-base regression test supplies an all-zero remote SHA and pushes to a path without configuring origin, so it does not reproduce the remote state it claims to test). Both are dead with the deleted test module; F02 leaves open whether the replacement gate preserves the missing-base refusal, which the reviewer could not check. Reviewer stated GitHub returned 404 for the commit and the branch files, so HEAD dispositions rest on the deletion history it was given.",
             "verdict": "NOT CLEAR"
@@ -306,8 +506,18 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T14:11:49.471809+00:00",
             "source": "Fresh review, batch 2, commit's own diff attached, no prior findings supplied. Reviewer inspected the attached diffs directly; repository and suite unreachable from its side, so its HEAD dispositions are judgements about the diffs, not executions. Findings: F01.",
             "verdict": "NOT CLEAR"
@@ -321,7 +531,17 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T10:59:43.810244+00:00",
             "source": "Wave 1 unit 7 in the shared review thread. No corrective commit required.",
             "verdict": "CLEAR"
@@ -335,8 +555,18 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T13:20:09.496565+00:00",
             "source": "Fresh review of the commit's own diff, attached as 7f70d12.diff, in a new conversation; no prior findings supplied. Ten findings, R01-R10: R01 timestamp eligibility and ordering, R02 unbound push confirmation, R03 malformed confirmation accepted, R04 wrong destination verification (pushInsteadOf reproduced against real temporary repos), R05 Unicode ref fragmentation, R06 null verdict history, R07 replacement-ref object classification, R08 incomplete hook record validation, R09 filesystem and decoding failures, R10 credential exposure. HEAD dispositions given: R05 and R10's original paths dead, R01/R02/R04 reportedly resolved, R03/R07/R08/R09 replacement unverified, R06 last known live. Reviewer stated GitHub returned 404 for both the historical commit and the branch files, so it judged the diff and did not verify the replacements; the commit's claim of 64 passing tests was not independently verified.",
             "verdict": "NOT CLEAR"
@@ -350,8 +580,18 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T13:10:11.712011+00:00",
             "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
@@ -365,7 +605,17 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T13:08:13.388840+00:00",
             "source": "Reviewer re-issued CLEAR for 99ad3dc in the wave 4 re-issue conversation on 2026-12-15, after the fix landed at 8d66ada (a damaged verdict history is damage, and GIT_NO_LAZY_FETCH in gate children). Resolution verdict, not a re-review of the diff: the diff at 99ad3dc still contains K2-F03, the normalisation of a null verdicts field to an empty dictionary. Verified at HEAD before recording: 8d66ada carries the fix, it is a descendant of 99ad3dc, and the gate suites pass (140 tests). Original NOT CLEAR row kept. Clearance basis, stated so this row is not read as more than it is: the reviewer's own fetch of 8d66ada returned nothing, which it said in its reply, so it cleared on the fix description and test evidence I supplied rather than on its own inspection of that commit.",
             "verdict": "CLEAR"
@@ -379,8 +629,18 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T14:08:52.510984+00:00",
             "source": "Fresh review of the commit's own diff, attached as a100326.diff. It is the regression test for the missing-base refusal on main, written by the reviewer earlier today and applied verbatim; the mutation evidence (refusal branch made to return success cleanly, test fails on exit 0) was supplied with it. Verdict: CLEAR.",
             "verdict": "CLEAR"
@@ -394,8 +654,18 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T13:10:11.857521+00:00",
             "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
@@ -409,7 +679,17 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "range": "c766dc1193d857f32e5a607385151d768a8105ee..3e902c9a3a56f69f7b1598398a86cfd0b60819e1",
             "recorded_at": "2026-12-15T09:30:57.660029+00:00",
             "source": "ChatGPT web thread round 13, reviewed c766dc1..3e902c9",
@@ -424,7 +704,17 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T13:08:13.486515+00:00",
             "source": "Reviewer re-issued CLEAR for ade4ae6 in the wave 4 re-issue conversation on 2026-12-15, after the fix landed at 8d66ada (a damaged verdict history is damage, and GIT_NO_LAZY_FETCH in gate children). Resolution verdict, not a re-review of the diff: the diff at ade4ae6 still contains K2-F06, the missing GIT_NO_LAZY_FETCH for gate children. Verified at HEAD before recording: 8d66ada carries the fix, it is a descendant of ade4ae6, and the gate suites pass (140 tests). Original NOT CLEAR row kept. Clearance basis, stated so this row is not read as more than it is: the reviewer's own fetch of 8d66ada returned nothing, which it said in its reply, so it cleared on the fix description and test evidence I supplied rather than on its own inspection of that commit.",
             "verdict": "CLEAR"
@@ -438,8 +728,18 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T13:10:11.809076+00:00",
             "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
@@ -453,8 +753,18 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T14:11:49.573359+00:00",
             "source": "Fresh review, batch 2, commit's own diff attached, no prior findings supplied. Reviewer inspected the attached diffs directly; repository and suite unreachable from its side, so its HEAD dispositions are judgements about the diffs, not executions. Findings: F06, F07, F08, F09, F10.",
             "verdict": "NOT CLEAR"
@@ -468,7 +778,17 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T13:08:13.533857+00:00",
             "source": "Reviewer re-issued CLEAR for cb3fd30 in the wave 4 re-issue conversation on 2026-12-15, after the fix landed at 8d66ada (a damaged verdict history is damage, and GIT_NO_LAZY_FETCH in gate children). Resolution verdict, not a re-review of the diff: the diff at cb3fd30 still contains K2-F06, the missing GIT_NO_LAZY_FETCH for gate children. Verified at HEAD before recording: 8d66ada carries the fix, it is a descendant of cb3fd30, and the gate suites pass (140 tests). Original NOT CLEAR row kept. Clearance basis, stated so this row is not read as more than it is: the reviewer's own fetch of 8d66ada returned nothing, which it said in its reply, so it cleared on the fix description and test evidence I supplied rather than on its own inspection of that commit.",
             "verdict": "CLEAR"
@@ -482,8 +802,18 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T14:11:49.677763+00:00",
             "source": "Fresh review, batch 2, commit's own diff attached, no prior findings supplied. Reviewer inspected the attached diffs directly; repository and suite unreachable from its side, so its HEAD dispositions are judgements about the diffs, not executions. Findings: F13, F14, F15; F15 says the sensitive-name collection in the regression test still excludes sha, so the structural test can pass while a secret survives.",
             "verdict": "NOT CLEAR"
@@ -497,8 +827,18 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T13:10:12.001636+00:00",
             "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
@@ -512,8 +852,18 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "model": "High",
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "recorded_at": "2026-12-15T13:10:11.905054+00:00",
             "source": "Resolution verdict, not a re-review of the diff; findings resolved by 19c5292, which deleted the module they were raised against. Reviewer: ChatGPT web (Codex mode, model High), re-issue batch 2, 2026-12-15; resolution verified at HEAD 8d66ada before recording. Clearance basis, stated so this row is not read as more than it is: this is a resolution verdict on the finding, not a re-read of the commit's diff. The reviewer cleared on the resolution described to it and the test evidence supplied; the same repository-access limitation it stated for its batch-1 verdicts applied, so it did not independently fetch 19c5292.",
             "verdict": "CLEAR"
@@ -527,7 +877,17 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "range": "c766dc1193d857f32e5a607385151d768a8105ee..f4f4b1e30f5102c5941ca5497581e8ff67c3842f",
             "recorded_at": "2026-12-15T09:22:46.289282+00:00",
             "source": "ChatGPT web thread round 10, reviewed c766dc1..f4f4b1e",
@@ -535,7 +895,17 @@
           },
           {
             "effort": "high",
+            "legacy": true,
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "range": "c766dc1193d857f32e5a607385151d768a8105ee..3e902c9a3a56f69f7b1598398a86cfd0b60819e1",
             "recorded_at": "2026-12-15T09:30:57.660029+00:00",
             "source": "ChatGPT web thread round 13, reviewed c766dc1..3e902c9",
@@ -550,7 +920,17 @@
         "chatgpt_web": [
           {
             "effort": "high",
+            "legacy": true,
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "range": "c766dc1193d857f32e5a607385151d768a8105ee..f4f4b1e30f5102c5941ca5497581e8ff67c3842f",
             "recorded_at": "2026-12-15T09:22:46.289282+00:00",
             "source": "ChatGPT web thread round 10, reviewed c766dc1..f4f4b1e",
@@ -558,7 +938,17 @@
           },
           {
             "effort": "high",
+            "legacy": true,
             "phase": "pre_push",
+            "provenance": {
+              "capture": "unknown",
+              "captured_at": "unknown",
+              "effort": "unknown",
+              "mode": "unknown",
+              "model": "unknown",
+              "reply_digest": "unknown",
+              "thread": "unknown"
+            },
             "range": "c766dc1193d857f32e5a607385151d768a8105ee..3e902c9a3a56f69f7b1598398a86cfd0b60819e1",
             "recorded_at": "2026-12-15T09:30:57.660029+00:00",
             "source": "ChatGPT web thread round 13, reviewed c766dc1..3e902c9",

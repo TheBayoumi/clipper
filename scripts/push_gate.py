@@ -563,6 +563,15 @@ def _require_parent_only_delta(sha: str, parent: str, before: dict, after: dict)
                     f"{prefix} also adds a verdict by a reviewer who is not required "
                     f"({_digest(reviewer)})"
                 )
+            # The exemption is for rows that were already in the parent's store. A row
+            # this commit appends cannot be one of them, so a legacy claim here is a
+            # claim that the transition itself makes false.
+            for appended_row in rows[len(old_rows.get(reviewer, [])) :]:
+                if appended_row.get("legacy") is True:
+                    raise Refusal(
+                        f"{prefix} also appends a verdict that claims to predate the rule "
+                        f"({_digest(reviewer)})"
+                    )
             appended = True
     if before["observations"] != after["observations"]:
         raise Refusal(f"{prefix} also rewrites the observation history")

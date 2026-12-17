@@ -41,6 +41,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -72,16 +73,17 @@ except ImportError:  # pragma: no cover
 STORE_DEFAULT = Path("docs/review-verdicts.json")
 LOCK_SUFFIX = ".lock"
 
-SCHEMA = 2
+SCHEMA = 3
 # The one metadata key the pre-generation loader wrote into the store. A migration
 # drops it and nothing else it does not recognise.
 LEGACY_METADATA_KEY = "push_confirmations"
 
-# The reviewers this gate knows how to record. Recording a verdict from either is
+# The reviewers this gate knows how to record. Recording a verdict from any of them is
 # always allowed: a reviewer that ran is history, whatever the current policy asks
 # for.
 REVIEWERS: dict[str, str] = {
     "chatgpt_web": "ChatGPT web",
+    "codex": "Codex",
     "open_code_review": "open-code-review",
 }
 
@@ -123,7 +125,7 @@ LOCK_POLL_SECONDS = 0.05
 # the declared shape: every check below is derived from this, not hand-written
 
 
-ROW_SPEC = obj(
+LEGACY_ROW_SPEC = obj(
     {
         "verdict": choice(*VERDICTS),
         "phase": choice(*PHASES),
@@ -135,6 +137,43 @@ ROW_SPEC = obj(
     },
     required=("verdict", "phase", "source", "recorded_at"),
     optional=("model", "effort", "range"),
+)
+
+PROVENANCE_FIELDS = ("mode", "model", "effort", "thread", "reply_digest", "captured_at", "capture")
+PROVENANCE_SPEC = obj(
+    {field: text(nonblank=True) for field in PROVENANCE_FIELDS},
+    required=PROVENANCE_FIELDS,
+)
+EFFORT_LABELS = frozenset(
+    {
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        # x-high and x_high normalise to this, and leaving it out let those two
+        # spellings through as if they were a model name.
+        "x high",
+        "extra high",
+        "max",
+        "maximum",
+    }
+)
+REPLY_DIGEST_RE = re.compile(r"sha256:[0-9a-fA-F]{64}")
+ROW_SPEC = obj(
+    {**LEGACY_ROW_SPEC["fields"], "provenance": PROVENANCE_SPEC, "legacy": boolean()},
+    required=(*LEGACY_ROW_SPEC["required"], "provenance"),
+    optional=(*LEGACY_ROW_SPEC["optional"], "legacy"),
+)
+# The reviewers schema 2 knew. Frozen, and deliberately not REVIEWERS: the migration
+# must judge historical rows by the contract they were written under, or a reviewer
+# added to the current registry would retroactively legitimise a store the old loader
+# would have refused.
+SCHEMA_2_REVIEWERS: tuple[str, ...] = ("chatgpt_web", "open_code_review")
+LEGACY_ENTRY_SPEC = obj(
+    {"sha": text(SHA_RE), "verdicts": mapping(choice(*SCHEMA_2_REVIEWERS), seq(LEGACY_ROW_SPEC))},
+    required=("sha", "verdicts"),
 )
 
 ENTRY_SPEC = obj(
@@ -300,6 +339,7 @@ def validate(store: Path, data: dict[str, Any]) -> None:
             store=store,
             schema=data.get("schema"),
         )
+    _validate_provenance_rows(data.get("verdicts"))
     _schema(store, data, STORE_SPEC, "store")
     verdicts = data.get("verdicts")
     if not isinstance(verdicts, dict):
@@ -312,14 +352,20 @@ def validate(store: Path, data: dict[str, Any]) -> None:
     _validate_freeze(store, data.get("freeze"))
 
 
-def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+def _no_duplicate_keys(
+    pairs: list[tuple[str, Any]], *, source: str = "the store"
+) -> dict[str, Any]:
     seen: dict[str, Any] = {}
     for key, value in pairs:
         if key in seen:
-            digest = hashlib.sha256(str(key).encode("utf-8")).hexdigest()[:12]
+            # A JSON key can hold an escaped lone surrogate, and strict UTF-8 encoding
+            # of one raises UnicodeEncodeError, which is a traceback rather than this
+            # gate's refusal. The digest is only a name for the key, so it is taken over
+            # the surrogatepass encoding, which is total.
+            digest = hashlib.sha256(str(key).encode("utf-8", "surrogatepass")).hexdigest()[:12]
             raise Refusal(
-                f"the store repeats a key (digest {digest}); a merged store must not keep "
-                "one, and the key itself is not printed because it can carry a destination"
+                f"{source} repeats a key (digest {digest}); one key must appear once, and "
+                "the key itself is not printed because it can carry a destination"
             )
         seen[key] = value
     return seen
@@ -363,6 +409,7 @@ def decode_store(raw: str, store: Path) -> dict[str, Any]:
     # used to be accepted and read as unfrozen, and saved back with the typo intact.
     # A section that is missing from an existing file is a refusal, not something to
     # fill in: filling it would report a healthy empty history over a reset.
+    _validate_provenance_rows(data.get("verdicts"))
     _schema(store, data, STORE_SPEC, "store")
     verdicts = data["verdicts"]
     _validate_verdicts(store, verdicts)
@@ -372,11 +419,116 @@ def decode_store(raw: str, store: Path) -> dict[str, Any]:
     return data
 
 
-def _validate_verdicts(store: Path, verdicts: dict[str, Any]) -> None:
+def _require_clearance_provenance(
+    where: str, provenance: dict[str, Any], *, verdict: object, legacy: object
+) -> None:
+    """What a newly recorded clearance has to carry, and nothing a refusal has to.
+
+    A gate that cannot record a negative is worse than one that records it without
+    provenance, so a NOT CLEAR may be thin. A CLEAR may not: it has to say how it was
+    obtained, and carry at least one thing that can be checked against what was sent.
+    """
+    if verdict != "CLEAR" or legacy is True:
+        return
+    if provenance["mode"] == "unknown":
+        raise Refusal(
+            f"push refused: the clearance at {where} does not say how it was obtained; a "
+            "verdict that cannot say where it came from is not a clearance"
+        )
+    if provenance["captured_at"] == "unknown" and provenance["reply_digest"] == "unknown":
+        raise Refusal(
+            f"push refused: the clearance at {where} carries neither a capture instant nor "
+            "a reply digest, so nothing it says can be checked against what was sent"
+        )
+
+
+def _validate_provenance(sha: str, reviewer: str, row: dict[str, Any]) -> None:
+    # Only validated SHA/reviewer labels enter the location; rejected values stay digested.
+    where = f"{sha}/{reviewer}"
+    provenance = row.get("provenance")
+    if not isinstance(provenance, dict):
+        raise Refusal(
+            f"push refused: the verdict at {where} records no provenance; a verdict that "
+            "cannot say where it came from is not a clearance"
+        )
+    for field in PROVENANCE_FIELDS:
+        if field not in provenance:
+            raise Refusal(
+                f"push refused: the provenance at {where} does not say {field}; every field is "
+                "a value or the word unknown, chosen rather than omitted"
+            )
+    if any(not isinstance(key, str) for key in provenance):
+        raise Refusal(f"push refused: the provenance at {where} carries a non-string key")
+    schema_check(provenance, PROVENANCE_SPEC, where)
+    mode = provenance["mode"]
+    if mode not in ("codex", "chatgpt", "unknown"):
+        raise Refusal(
+            f"push refused: the provenance at {where} gives the mode as {fingerprint(mode)}, "
+            "which is not one of codex, chatgpt, unknown"
+        )
+    model = provenance["model"]
+    label = " ".join(model.casefold().replace("-", " ").replace("_", " ").split())
+    if label in EFFORT_LABELS:
+        raise Refusal(
+            f"push refused: the verdict at {where} records {fingerprint(model)} in the model "
+            "field, and that is an effort, not a model; record it as the effort and mark "
+            "the model unknown"
+        )
+    digest = provenance["reply_digest"]
+    if digest != "unknown" and not REPLY_DIGEST_RE.fullmatch(digest):
+        raise Refusal(f"push refused: the provenance at {where} has an invalid reply_digest")
+    if provenance["captured_at"] != "unknown":
+        instant(provenance["captured_at"], where=f"the provenance at {where}.captured_at")
+    # The minimum is a relation among a complete row's fields, so it is stated once and
+    # called from both places that need it: here for a row that has its declared shape,
+    # and by record_range for the row it is about to write, before that call reports the
+    # commit set or opens the transaction. Gating it on completeness here is what keeps a
+    # row that is missing a required field from being refused for the wrong reason; the
+    # structural validator names that defect instead.
+    if all(field in row for field in LEGACY_ROW_SPEC["required"]):
+        _require_clearance_provenance(
+            where, provenance, verdict=row.get("verdict"), legacy=row.get("legacy")
+        )
+    if row.get("legacy") is True:
+        # No migration can produce a historical row for a reviewer schema 2 never had, so
+        # such a row is fabricated by construction and the exemption does not reach it.
+        if reviewer not in SCHEMA_2_REVIEWERS:
+            raise Refusal(
+                f"push refused: the legacy verdict at {where} claims a history for a reviewer "
+                "the schema it predates never recorded"
+            )
+        if any(provenance[field] != "unknown" for field in PROVENANCE_FIELDS):
+            raise Refusal(f"push refused: the legacy verdict at {where} claims new provenance")
+
+    elif "legacy" in row or "model" in row or "effort" in row:
+        raise Refusal(f"push refused: the verdict at {where} carries legacy-only metadata")
+
+
+def _validate_provenance_rows(verdicts: object) -> None:
+    """Named provenance diagnostics before the generic schema check of the whole store."""
+    if not isinstance(verdicts, dict):
+        return
+    for sha, entry in verdicts.items():
+        if not isinstance(sha, str) or not SHA_RE.fullmatch(sha) or not isinstance(entry, dict):
+            continue
+        history = entry.get("verdicts")
+        if not isinstance(history, dict):
+            continue
+        for reviewer, rows in history.items():
+            if reviewer not in REVIEWERS or not isinstance(rows, list):
+                continue
+            for row in rows:
+                if isinstance(row, dict):
+                    _validate_provenance(sha, reviewer, row)
+
+
+def _validate_verdicts(
+    store: Path, verdicts: dict[str, Any], *, entry_spec: dict = ENTRY_SPEC
+) -> None:
     """The shape comes from the declaration; only the relations are written here."""
     # Missing or null history is damage, not an empty history, even during
     # migration. Only an explicit empty mapping means no reviews were recorded.
-    _schema(store, verdicts, mapping(text(SHA_RE), ENTRY_SPEC), "verdicts")
+    _schema(store, verdicts, mapping(text(SHA_RE), entry_spec), "verdicts")
     for sha, entry in verdicts.items():
         if entry["sha"] != sha:
             raise Refusal(
@@ -545,8 +697,19 @@ def _rows(store: Path, data: dict[str, Any], sha: str, reviewer: str, phase: str
     return [row for row in rows if row.get("phase") == phase]
 
 
+def _require_known_reviewers() -> None:
+    for reviewer in REQUIRED_REVIEWERS:
+        if reviewer not in REVIEWERS:
+            raise Refusal(
+                f"push refused: the gate requires a verdict from {fingerprint(reviewer)} and "
+                "knows no such reviewer, so no push could ever be cleared; add the key "
+                "before the requirement"
+            )
+
+
 def missing(store: Path, shas: str | list[str], phase: str = "pre_push") -> list[str]:
     """Reviewers with no current CLEAR verdict in this phase for these commits."""
+    _require_known_reviewers()
     wanted = [shas] if isinstance(shas, str) else list(shas)
     for sha in wanted:
         if not SHA_RE.fullmatch(sha):
@@ -566,6 +729,7 @@ def missing(store: Path, shas: str | list[str], phase: str = "pre_push") -> list
 
 def missing_in(data: dict[str, Any], shas: str | list[str], phase: str = "pre_push") -> list[str]:
     """Reviewers with no current CLEAR verdict in this phase, on data already loaded."""
+    _require_known_reviewers()
     wanted = [shas] if isinstance(shas, str) else list(shas)
     for sha in wanted:
         if not SHA_RE.fullmatch(sha):
@@ -639,6 +803,7 @@ def require_clear_after(store: Path, sha: str, phase: str, observed_at: str) -> 
 
 def require_clear_after_in(data: dict[str, Any], sha: str, phase: str, observed_at: str) -> None:
     """P2's clearance test, on data already in a transaction."""
+    _require_known_reviewers()
     if not SHA_RE.fullmatch(sha):
         raise Refusal("is not a full 40-character commit SHA", sha=sha)
     threshold = instant(observed_at, where=f"the observation of {sha}")
@@ -672,8 +837,8 @@ def record(
     reviewer: str,
     verdict: str,
     source: str,
-    model: str | None = None,
-    effort: str | None = None,
+    *,
+    provenance: dict[str, str],
     phase: str = "pre_push",
 ) -> dict[str, Any]:
     """Record one reviewer's verdict for one commit, in one transaction."""
@@ -695,11 +860,10 @@ def record(
         "verdict": verdict,
         "source": source,
         "recorded_at": _now(),
+        "provenance": provenance,
     }
-    if model:
-        row["model"] = model
-    if effort:
-        row["effort"] = effort
+    _validate_provenance(sha, reviewer, row)
+    row["provenance"] = dict(provenance)
     with transaction(store) as data:
         entry = data["verdicts"].setdefault(sha, {"sha": sha, "verdicts": {}})
         entry["verdicts"].setdefault(reviewer, []).append(row)
@@ -868,15 +1032,24 @@ def migrate(store: Path) -> dict[str, int]:
     """Bring an older store to this schema, under the lock.
 
     Historical verdict rows keep their exact-SHA meaning after validation.
-    Historical observation rows are **discarded**: in the format this store used,
+    Only pre-schema observation rows are **discarded**: in the format that store used,
     the destination appeared in the observation's key as well as its value, so
     keeping either would keep a credential in a tracked file. They were never
-    enforcement evidence, so nothing the gate needs is lost.
+    enforcement evidence, so nothing the gate needs is lost. Schema 2 observations remain intact.
     """
     if not store.exists():
         raise Refusal("there is no store to migrate", store=store)
     with locked(store):
         return _migrate_locked(store)
+
+
+def _add_legacy_provenance(verdicts: dict[str, Any]) -> None:
+    """Called only after validating an old store, never by the schema-3 loader."""
+    for entry in verdicts.values():
+        for rows in entry["verdicts"].values():
+            for row in rows:
+                row["provenance"] = dict.fromkeys(PROVENANCE_FIELDS, "unknown")
+                row["legacy"] = True
 
 
 def _migrate_locked(store: Path) -> dict[str, int]:
@@ -893,6 +1066,25 @@ def _migrate_locked(store: Path) -> dict[str, int]:
         # must not be able to empty a healthy store.
         validate(store, raw)
         return {"commits_kept": len(raw.get("verdicts", {})), "entries_dropped": 0}
+    if type(raw.get("schema")) is int and raw["schema"] == 2:
+        old_spec = obj(
+            {
+                **STORE_SPEC["fields"],
+                "schema": literal(2),
+                "verdicts": mapping(text(SHA_RE), LEGACY_ENTRY_SPEC),
+            },
+            required=STORE_SPEC["required"],
+            optional=STORE_SPEC["optional"],
+        )
+        _schema(store, raw, old_spec, "store")
+        _validate_verdicts(store, raw["verdicts"], entry_spec=LEGACY_ENTRY_SPEC)
+        _validate_observations(store, raw["observations"])
+        _validate_freeze(store, raw.get("freeze"))
+        _add_legacy_provenance(raw["verdicts"])
+        raw["schema"] = SCHEMA
+        validate(store, raw)
+        save(store, raw)
+        return {"commits_kept": len(raw["verdicts"]), "entries_dropped": 0}
     if "schema" in raw:
         raise Refusal(
             f"{store} has schema {fingerprint(raw.get('schema'))}, which this migration "
@@ -917,7 +1109,9 @@ def _migrate_locked(store: Path) -> dict[str, int]:
             )
         verdicts[sha] = entry
     migrated = {"schema": SCHEMA, "verdicts": verdicts, "observations": {"generations": []}}
-    _validate_verdicts(store, migrated["verdicts"])
+    _validate_verdicts(store, verdicts, entry_spec=LEGACY_ENTRY_SPEC)
+    _add_legacy_provenance(verdicts)
+    validate(store, migrated)
     save(store, migrated)
     return {"commits_kept": len(verdicts), "entries_dropped": dropped}
 
@@ -990,8 +1184,8 @@ def record_range(
     reviewer: str,
     verdict: str,
     source: str,
-    model: str | None = None,
-    effort: str | None = None,
+    *,
+    provenance: dict[str, str],
     phase: str = "pre_push",
     repo: str | None = None,
     report: Callable[[tuple[str, ...]], None] | None = None,
@@ -1013,6 +1207,11 @@ def record_range(
         raise Refusal(f"phase is not one of {', '.join(PHASES)}", phase=phase)
     if not source.strip():
         raise Refusal("a verdict needs a source: the thread, run or review it came from")
+    _validate_provenance(tip, reviewer, {"provenance": provenance, "verdict": verdict})
+    # Before the report and before the transaction: the commit set a reviewer is shown
+    # must not be shown for a verdict this gate would refuse to keep.
+    _require_clearance_provenance(f"{tip}/{reviewer}", provenance, verdict=verdict, legacy=False)
+    provenance = dict(provenance)
     if report is not None:
         # Before the store changes, not after: the set a reviewer is asked to
         # approve is shown first, and the rows written below are those same commits.
@@ -1028,11 +1227,8 @@ def record_range(
                 "source": source,
                 "recorded_at": stamp,
                 "range": f"{base}..{tip}",
+                "provenance": dict(provenance),
             }
-            if model:
-                row["model"] = model
-            if effort:
-                row["effort"] = effort
             entry = data["verdicts"].setdefault(sha, {"sha": sha, "verdicts": {}})
             entry["verdicts"].setdefault(reviewer, []).append(row)
     return commits
@@ -1066,8 +1262,7 @@ def main(argv: list[str] | None = None) -> int:
     rec.add_argument("--reviewer", required=True, choices=sorted(REVIEWERS))
     rec.add_argument("--verdict", required=True, choices=VERDICTS)
     rec.add_argument("--source", required=True)
-    rec.add_argument("--model")
-    rec.add_argument("--effort")
+    rec.add_argument("--provenance", required=True, help="JSON object with all seven fields")
     rec.add_argument("--phase", default="pre_push", choices=PHASES)
 
     rng = sub.add_parser("record-range", help="record one verdict per commit in a range")
@@ -1076,16 +1271,29 @@ def main(argv: list[str] | None = None) -> int:
     rng.add_argument("--reviewer", required=True, choices=sorted(REVIEWERS))
     rng.add_argument("--verdict", required=True, choices=VERDICTS)
     rng.add_argument("--source", required=True)
-    rng.add_argument("--model")
-    rng.add_argument("--effort")
+    rng.add_argument("--provenance", required=True, help="JSON object with all seven fields")
     rng.add_argument("--phase", default="pre_push", choices=PHASES)
     rng.add_argument("--repo", default=None)
 
-    sub.add_parser("migrate", help="bring an older store to this schema, discarding observations")
+    sub.add_parser("migrate", help="bring an older store to this schema")
     sub.add_parser("status", help="print what the store holds; approves nothing")
 
     args = parser.parse_args(argv)
     try:
+        if args.command in ("record", "record-range"):
+            try:
+                provenance = json.loads(
+                    args.provenance,
+                    object_pairs_hook=partial(
+                        _no_duplicate_keys, source="the --provenance argument"
+                    ),
+                )
+            except (ValueError, RecursionError) as exc:
+                # JSONDecodeError is a ValueError, and the decoder can also raise
+                # RecursionError on deep nesting and ValueError on an integer past the
+                # string-conversion limit. Neither is this gate's refusal, so both are
+                # caught here rather than escaping as a traceback.
+                raise Refusal("provenance is not valid JSON") from exc
         if args.command == "record":
             row = record(
                 args.store,
@@ -1093,9 +1301,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.reviewer,
                 args.verdict,
                 args.source,
-                args.model,
-                args.effort,
-                args.phase,
+                provenance=provenance,
+                phase=args.phase,
             )
             print(f"recorded {args.reviewer}={row['verdict']} for {args.sha}")
             return 0
@@ -1107,10 +1314,9 @@ def main(argv: list[str] | None = None) -> int:
                 args.reviewer,
                 args.verdict,
                 args.source,
-                args.model,
-                args.effort,
-                args.phase,
-                args.repo,
+                provenance=provenance,
+                phase=args.phase,
+                repo=args.repo,
                 report=_print_range(args.base, args.tip),
             )
             print(f"recorded {args.reviewer}={args.verdict} for exactly that set")
