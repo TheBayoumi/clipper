@@ -1355,6 +1355,24 @@ def test_a_clearance_needs_a_capture_instant_or_a_reply_digest(tmp_path):
     require_clear(store, SHA)
 
 
+def test_a_clearance_cannot_be_captured_in_the_future(tmp_path):
+    """open-code-review, round five: the capture instant was parsed, never bounded.
+
+    A clearance may rest on the capture instant alone when it carries no digest, so a
+    future instant there would leave nothing checkable at all while still validating.
+    """
+    store = tmp_path / "v.json"
+    provenance = dict(
+        _CLEAR_PROVENANCE, reply_digest="unknown", captured_at="2099-01-01T00:00:00+00:00"
+    )
+    with pytest.raises(Refusal, match="capture instant in the"):
+        record_verdict(store, SHA, "chatgpt_web", "CLEAR", "thread", provenance=provenance)
+    # A clearance resting on a real digest is unaffected by the capture bound.
+    digest_only = dict(_unknown_provenance(), mode="chatgpt", reply_digest="sha256:" + "a" * 64)
+    record_verdict(store, SHA, "chatgpt_web", "CLEAR", "thread", provenance=digest_only)
+    require_clear(store, SHA)
+
+
 def test_a_reply_digest_alone_is_enough_for_a_clearance(tmp_path):
     """Either side of the minimum carries it, which is what the policy says."""
     store = tmp_path / "v.json"

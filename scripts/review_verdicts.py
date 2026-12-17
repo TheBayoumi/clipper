@@ -478,7 +478,18 @@ def _validate_provenance(sha: str, reviewer: str, row: dict[str, Any]) -> None:
     if digest != "unknown" and not REPLY_DIGEST_RE.fullmatch(digest):
         raise Refusal(f"push refused: the provenance at {where} has an invalid reply_digest")
     if provenance["captured_at"] != "unknown":
-        instant(provenance["captured_at"], where=f"the provenance at {where}.captured_at")
+        captured = instant(
+            provenance["captured_at"], where=f"the provenance at {where}.captured_at"
+        )
+        # A capture instant after now cannot be what was sent: the capture has not
+        # happened yet. It is bounded here rather than only where recorded_at is
+        # bounded, because a clearance may rest on this instant alone when it carries
+        # no reply digest, and then nothing else in the row is checkable.
+        if captured > datetime.now(UTC):
+            raise Refusal(
+                f"push refused: the provenance at {where} puts the capture instant in the "
+                "future, so it cannot be a record of what was sent"
+            )
     # The minimum is a relation among a complete row's fields, so it is stated once and
     # called from both places that need it: here for a row that has its declared shape,
     # and by record_range for the row it is about to write, before that call reports the
