@@ -366,7 +366,8 @@ def test_resume_after_review_replays_batched_argument_when_the_script_config_mat
 ) -> None:
     from public_book_fixture_support import _hybrid_creative_output
 
-    runner, selected, section = _selected_hybrid_source(tmp_path)
+    # The editorial pass needs enough complete sentences for the 130-word script floor.
+    runner, selected, section = _selected_hybrid_source(tmp_path, paragraphs=48)
     brief_config = pipeline_plan.template(selected.stem, "brief")
     brief_config["stages"]["argument"]["semantic"]["argument_batch_tokens"] = 700
     seen: list[dict] = []
@@ -436,6 +437,8 @@ def test_resume_after_review_replays_batched_argument_when_the_script_config_mat
         token_counter=_by_text,
     )
     assert len(seen) == calls
+    assert result["narration_status"] == "APPLIED"
+    assert result["argument_batch_identities"] == waiting["argument_batch_identities"]
     assert result["configured_stage_results"]["argument"] == "REUSED"
     assert result["brief_identity"] == waiting["brief_identity"]
 

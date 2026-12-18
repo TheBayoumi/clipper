@@ -135,3 +135,14 @@ def test_boundary_length_balance_never_blocks_structure(tmp_path: Path) -> None:
     balance = results["boundary_length_balanced"]
     assert balance.advisory
     assert "boundary_length_balanced" not in brief_acceptance.STRUCTURAL_CRITERIA
+
+
+def test_required_loop_cannot_pass_a_missing_or_omitted_ending(tmp_path):
+    brief, ledger = _built(tmp_path)
+    for row in brief["coverage"]:
+        row["beat_role"] = "setup"
+    for present in (False, True):
+        brief["loop_in_final"] = present
+        brief["beats"][-1]["loop_ending"] = present
+        result = _by_name(brief, ledger, loop_policy="required")["loop_ending_is_open"]
+        assert not result.passed and not result.advisory

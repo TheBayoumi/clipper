@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import ANY, MagicMock, Mock
 
 import pytest
-from test_books_private_phase import _brief
+from test_books_private_phase import _brief, _completed
 
 from clipper.books import private_modal, private_phase
 from clipper.books import private_modal_detached as det
@@ -218,23 +218,13 @@ def test_failed_function_call_cleans_app_and_retains_volume(tmp_path, monkeypatc
 
 
 def _report(ctx, raw):
-    return {
-        "status": "BRIEF_READY_UNREVIEWED",
-        "manifest_sha256": ctx["identity"],
-        "owner": ctx["manifest"]["owner"],
-        "checkpoint_bytes": len(raw),
-        "checkpoint_sha256": private_phase.sha(raw),
-        "retention": "COMPLETE",
-        "brief_identity": "a" * 64,
-        "configured_execution_receipt_identity": "b" * 64,
-        "publish_eligible": False,
-    }
+    _, _, expected, report = _completed()
+    assert raw == expected and report["manifest_sha256"] == ctx["identity"]
+    return report
 
 
 def _raw():
-    return private_phase.pack(
-        {"book-candidates/hybrid_argument/" + "a" * 64 + "/raw-1.json": b"fixture"}
-    )
+    return _completed()[2]
 
 
 def test_poll_success_reads_volume_persists_and_retains(tmp_path, monkeypatch):

@@ -410,3 +410,18 @@ because it is the reason that step exists.
 | c71b37a | a value printed again | test_no_message_prints_a_value |
 | 409ba1c | explicit empty promisor read as enabled | test_an_explicitly_empty_promisor_is_off |
 | 409ba1c | refs/ prefix and NUL not refused | test_a_ref_needs_the_refs_prefix_and_no_nul |
+
+
+## Current checkpoint binding
+
+Local repository paths and their absolute file URIs share a destination
+identity. Network schemes, usernames, ports, paths and suffixes remain distinct.
+A post-push review can authorize only the current observation of that destination,
+ref and tip. A different tip or intervening destination for the same ref requires
+fresh clearance. A genuine retry can reuse a matching clearance for four hours.
+The same rules apply to deletion. Older unbound verdicts remain audit history.
+
+When several refs share the SHA, use both `--checkpoint-destination` (the opaque
+destination SHA-256) and `--checkpoint-ref` (the full ref) with the post-push
+record command. An ambiguous unscoped entry cannot clear a checkpoint.
+These checks introduce no persistent review exemption.

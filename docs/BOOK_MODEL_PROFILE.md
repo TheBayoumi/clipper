@@ -38,7 +38,11 @@ hash or window: verify each profile.
 
 The active profile is a `ContextVar`, so it is isolated per thread and task and restored on exit. Tokenizer and model caches are keyed by the profile fingerprint (a hash of every profile fact), so profiles never share a cached object.
 
-The Modal private phase supports only the default profile. Its image build downloads the default snapshot before the network is cut, so a configuration naming another profile is rejected before launch (`private_phase.require_default_profile`) instead of failing inside the worker. Selecting the profile in the image build is the next step for a second model on Modal.
+The private phase resolves its profile from the packet and verifies accelerator
+and resource approval before launch. The in-memory model cache key includes
+the profile fingerprint and execution device. CPU and CUDA text artifacts record
+distinct producer provenance. Replaying a different device's artifact fails closed.
+Private launches still require an approved manifest and zero-overage qualification.
 
 ## Output budget
 

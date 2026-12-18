@@ -152,7 +152,7 @@ def _hybrid_run(tmp_path, monkeypatch, loop_question):  # type: ignore[no-untype
 
     from clipper.books.orchestrator import BookOrchestrator
 
-    runner, selected, section = _selected_hybrid_source(tmp_path)
+    runner, selected, section = _selected_hybrid_source(tmp_path, paragraphs=48)
     monkeypatch.setattr(BookOrchestrator, "mine_candidate", Mock(side_effect=AssertionError))
     adaptation_requests: list[dict[str, object]] = []
 
@@ -239,3 +239,28 @@ def test_hybrid_route_rejects_an_over_long_question_before_adaptation(
 ) -> None:  # type: ignore[no-untyped-def]
     with pytest.raises(chapter.ChapterReviewPending):
         _hybrid_run(tmp_path, monkeypatch, "x" * 201 + "?")
+
+
+def test_reviewed_speech_rejects_model_substitution_and_omissions() -> None:
+    plan = chapter.ChapterPlan()
+    spoken = [
+        {"beat_id": "first", "text": "We saw a change. The cause is unknown."},
+        {"beat_id": "second", "text": "This still needs an independent test."},
+    ]
+    first = {"narration": "FROM_REVIEWED_BEATS", "beat_ids": ["first"], "dialogue": []}
+    second = {**first, "beat_ids": ["second"]}
+    bad = [
+        [{**first, "narration": "The cause is proven."}, second],
+        [{**first, "dialogue": [{"text": "The cause is proven."}]}, second],
+        [second, first],
+        [first],
+        [first, first],
+        [first, second, second],
+    ]
+    for scenes in bad:
+        with pytest.raises(chapter_hybrid.HybridStop):
+            chapter_hybrid._assemble_reviewed({"scenes": scenes}, spoken, plan)
+    result = chapter_hybrid._assemble_reviewed({"scenes": [first, second]}, spoken, plan)
+    assert result["scenes"][0]["narration"] == spoken[0]["text"]
+    assert first["narration"] == "FROM_REVIEWED_BEATS"
+    assert chapter_hybrid.reviewed_loop_question({"loop_question": "لماذا؟"}) == "لماذا؟"

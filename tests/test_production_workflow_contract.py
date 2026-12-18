@@ -334,10 +334,6 @@ def budget_enforcement_missing(source: str) -> list[str]:
     return [symbol for symbol in BUDGET_ENFORCEMENT_SYMBOLS if symbol not in source]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="FP-34 has not wired the watchdog ceiling symbols; this checks structure only",
-)
 def test_watchdog_exposes_budget_contract_symbols() -> None:
     """FP-55 structural placeholder; does not prove the runtime stops over budget."""
     watchdog = _watchdog()

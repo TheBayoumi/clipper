@@ -2106,7 +2106,9 @@ def reconcile(
         if constrained_reconcile and isinstance(sid, str) and sid in original:
             actual = original[sid]["decision"]
             target = amendment["to"]
-            if sid in host_omitted or target == actual:
+            if sid in host_omitted:
+                raise HybridStop("hybrid amendment targets a host-omitted unit")
+            if target == actual:
                 continue
             if sid in edited and target == decisions[sid]["decision"]:
                 continue
@@ -2162,8 +2164,6 @@ def reconcile(
         if not isinstance(sid, str):
             raise HybridStop("hybrid duplicate or unknown audit disagreement")
         if sid not in disputes or sid in resolved:
-            if constrained_reconcile:
-                continue
             raise HybridStop("hybrid duplicate or unknown audit disagreement")
         resolved.add(sid)
         if not isinstance(item["resolution"], str) or item["resolution"] not in {
@@ -2455,14 +2455,13 @@ def validate_adaptation(raw: object, brief: dict[str, Any], plan: Any) -> dict[s
     beats = _list(brief["beats"], plan.max_beats)
     if not beats:
         raise HybridStop("hybrid adaptation has no reviewed source beats")
-    # Old chapter's lexical containment checks are not semantic verification.
-    # The source is bound separately and kept in the validated artifact.
+    # Preserve reviewed caveats literally. Semantic approval still belongs to the reviewer.
     shape = {
         "beats": [
             {
                 "beat_id": beat["beat_id"],
                 "unit_id": beat["spans"][0]["original_source_id"],
-                "qualification": "",
+                "qualification": beat["qualification"],
                 "essential": True,
             }
             for beat in beats
@@ -2477,6 +2476,9 @@ def validate_adaptation(raw: object, brief: dict[str, Any], plan: Any) -> dict[s
         raise HybridStop("hybrid chapter adaptation violated creative contract") from error
     if any(item["decision"] == "omit" for item in adapted["beats"]):
         raise HybridStop("reviewed hybrid beat cannot disappear without new human approval")
+    by_id = {entry["beat_id"]: entry["qualification"] for entry in beats}
+    if any(item["qualification"] != by_id[item["beat_id"]] for item in adapted["beats"]):
+        raise HybridStop("hybrid adaptation changed a reviewed qualification")
     return {
         **adapted,
         "source_spans_by_beat": {beat["beat_id"]: beat["spans"] for beat in beats},
@@ -2487,22 +2489,49 @@ def validate_adaptation(raw: object, brief: dict[str, Any], plan: Any) -> dict[s
     }
 
 
+def _assemble_reviewed(raw: object, spoken: list[dict[str, Any]], plan: Any) -> dict[str, Any]:
+    """Let the model group beats into scenes. Only the host supplies speech."""
+    if not isinstance(raw, dict):
+        raise HybridStop("hybrid script must be an object")
+    scenes = []
+    cursor = 0
+    for scene in _list(raw.get("scenes"), plan.max_scenes):
+        if (
+            not isinstance(scene, dict)
+            or scene.get("narration") != "FROM_REVIEWED_BEATS"
+            or scene.get("dialogue") != []
+        ):
+            raise HybridStop("hybrid script cannot replace reviewed narration")
+        ids = _list(scene.get("beat_ids"), plan.max_beats)
+        rows = spoken[cursor : cursor + len(ids)]
+        if not ids or ids != [row["beat_id"] for row in rows]:
+            raise HybridStop("hybrid script changed reviewed beat order")
+        scenes.append({**scene, "narration": " ".join(row["text"] for row in rows)})
+        cursor += len(ids)
+    if cursor != len(spoken):
+        raise HybridStop("hybrid script omitted reviewed narration")
+    return {**raw, "scenes": scenes}
+
+
 def validate_script(
-    raw: object, adaptation: dict[str, Any], brief: dict[str, Any], plan: Any
+    raw: object,
+    adaptation: dict[str, Any],
+    brief: dict[str, Any],
+    plan: Any,
+    *,
+    spoken: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Validate the existing chapter scene graph, retaining source-span metadata."""
     from . import chapter
 
-    base_adaptation = {
-        **adaptation,
-        "beats": [{**beat, "qualification": ""} for beat in adaptation["beats"]],
-    }
+    if spoken is not None:
+        raw = _assemble_reviewed(raw, spoken, plan)
     base_brief = {
         "beats": [
             {
                 "beat_id": beat["beat_id"],
                 "unit_id": beat["spans"][0]["original_source_id"],
-                "qualification": "",
+                "qualification": beat["qualification"],
             }
             for beat in brief["beats"]
         ]
@@ -2512,7 +2541,7 @@ def validate_script(
         for beat in brief["beats"]
     }
     try:
-        script = chapter._script_validate(raw, base_adaptation, decisions, plan, brief=base_brief)
+        script = chapter._script_validate(raw, adaptation, decisions, plan, brief=base_brief)
     except chapter.ChapterStop as error:
         raise HybridStop("hybrid script violated connected chapter scene contract") from error
     source_beats = {beat["beat_id"]: beat for beat in brief["beats"]}
@@ -2536,12 +2565,12 @@ def reviewed_loop_question(review: Mapping[str, Any]) -> str | None:
     """The chapter's closing question, only when the human review supplied one.
 
     The rewrite stage may not invent the sentence that carries the listener into the next
-    chapter, so a review without a question leaves the stage skipped and says so.
+    chapter. A statement ending needs no authored question.
     """
     value = review.get("loop_question")
     if value is None:
         return None
-    if not isinstance(value, str) or not value.strip().endswith("?"):
+    if not isinstance(value, str) or not value.strip().endswith(("?", "؟")):
         raise HybridStop("reviewed loop question must be a question")
     question = value.strip()
     # Same 200-character contract the editorial planner enforces, applied at the review
@@ -2551,18 +2580,24 @@ def reviewed_loop_question(review: Mapping[str, Any]) -> str | None:
     return question
 
 
-def narration_script(brief: Mapping[str, Any], loop_question: str | None) -> dict[str, Any] | None:
-    """Build the source-bound narration script, or None when no question was reviewed.
+def narration_script(
+    brief: Mapping[str, Any], loop_question: str | None, *, max_words: int | None = None
+) -> dict[str, Any] | None:
+    """Configured runs require an editorial pass, including statement endings.
 
     Fails closed: a script that cannot pass its own source-binding checks stops the run
     instead of reaching adaptation.
     """
-    if loop_question is None:
+    if loop_question is None and max_words is None:
         return None
     from . import editorial
 
     try:
-        plan = editorial.plan(brief, loop_question=loop_question)
+        budget = editorial.TOTAL_WORDS
+        if max_words is not None:
+            reserve = sum(len(beat["qualification"].split()) for beat in brief["beats"])
+            budget = min(budget, max_words - reserve)
+        plan = editorial.plan(brief, loop_question=loop_question, source_limit=budget)
         script = editorial.extractive(brief, plan)
         report = editorial.validate(script, brief, plan)
     except editorial.EditorialStop as error:
@@ -2572,7 +2607,9 @@ def narration_script(brief: Mapping[str, Any], loop_question: str | None) -> dic
     return {"plan": plan, "script": script, "report": report}
 
 
-def narration_text(narration: Mapping[str, Any] | None) -> list[dict[str, Any]] | None:
+def narration_text(
+    narration: Mapping[str, Any] | None, brief: Mapping[str, Any] | None = None
+) -> list[dict[str, Any]] | None:
     """The spoken segments per beat, as adaptation receives them."""
     if narration is None:
         return None
@@ -2582,15 +2619,20 @@ def narration_text(narration: Mapping[str, Any] | None) -> list[dict[str, Any]] 
     beats = script.get("beats")
     if not isinstance(beats, list):
         raise HybridStop("narration script has no beats")
-    return [
-        {
-            "beat_id": beat["beat_id"],
-            "function": beat["function"],
-            "text": " ".join(segment["text"] for segment in beat["segments"]),
-        }
-        for beat in beats
-        if isinstance(beat, Mapping)
-    ]
+    qualifiers = {b["beat_id"]: b["qualification"] for b in brief["beats"]} if brief else {}
+    rows = []
+    for beat in beats:
+        if not isinstance(beat, Mapping):
+            raise HybridStop("narration beat is invalid")
+        parts = [segment["text"] for segment in beat["segments"]]
+        qualifier = qualifiers.get(beat["beat_id"])
+        if qualifier and qualifier not in " ".join(parts):
+            closing = beat["segments"][-1]["kind"] == "glue"
+            parts.insert(len(parts) - int(closing), qualifier)
+        rows.append(
+            {"beat_id": beat["beat_id"], "function": beat["function"], "text": " ".join(parts)}
+        )
+    return rows
 
 
 def __getattr__(name: str) -> int:

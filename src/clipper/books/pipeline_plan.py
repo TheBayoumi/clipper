@@ -420,6 +420,16 @@ def resolve(
     verifiers: Mapping[str, Verifier] | None = None,
 ) -> dict[str, object]:
     """Resolve the entire requested closure without executing any stage."""
+    with profile_scope(config):
+        return _resolve_active(config, artifact_root, specs, verifiers)
+
+
+def _resolve_active(
+    config: object,
+    artifact_root: Path,
+    specs: Mapping[str, StageSpec] | None,
+    verifiers: Mapping[str, Verifier] | None,
+) -> dict[str, object]:
     graph = registry() if specs is None else specs
     order = ordered_stages(graph)
     doc = validate_config(config, graph)

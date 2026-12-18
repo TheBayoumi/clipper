@@ -337,17 +337,29 @@ def _preflight(
             "checkpoint brief identity absent",
         )
         receipts = [
-            _decoded(data) for name, data in restored.items() if "/configured-execution-" in name
+            _document(restored, name) for name in restored if "/configured-execution-" in name
         ]
+        require(len(receipts) == 1, "checkpoint configured brief receipt absent or ambiguous")
+        previous = receipts[0]
+        verify_completed(
+            restored,
+            {**run, "phase": "brief", "configuration_sha256": previous.get("configuration_sha256")},
+            {
+                "configured_execution_receipt_identity": content_fingerprint(previous),
+                "status": "BRIEF_READY_UNREVIEWED",
+                "brief_identity": run["expected_brief_identity"],
+            },
+        )
+        previous_config = _mapping(previous.get("configuration"))
+        with pipeline_plan.profile_scope(previous_config):
+            old_lineage = pipeline_plan.semantic_lineage(
+                pipeline_plan.validate_config(previous_config, pipeline_plan.registry()),
+                pipeline_plan.registry(),
+            )
         require(
-            any(
-                receipt.get("status") == "BRIEF_READY_UNREVIEWED"
-                and receipt.get("selected_source_bundle_sha256") == run["bundle_sha256"]
-                and _mapping(receipt.get("artifacts")).get("brief_identity")
-                == run["expected_brief_identity"]
-                for receipt in receipts
-            ),
-            "checkpoint configured brief receipt absent",
+            old_lineage["reconcile"]
+            == pipeline_plan.semantic_lineage(config, pipeline_plan.registry())["reconcile"],
+            "checkpoint analysis configuration changed",
         )
     allowed_enabled = required if run["phase"] == "brief" else {"adaptation", "script"}
     require(
@@ -358,6 +370,229 @@ def _preflight(
         "unsupported phase feature",
     )
     return run, inputs, restored
+
+
+def _document(files: dict[str, bytes], path: str) -> dict[str, Any]:
+    raw = files.get(path, b"")
+    value = _decoded(raw)
+    require(
+        bool(value) and evaluation._json_bytes(value) == raw, "missing or invalid checkpoint member"
+    )
+    return value
+
+
+def _artifact(
+    files: dict[str, bytes],
+    stage: str,
+    identity: object,
+    provenance: str,
+    index: dict[tuple[str, str], str],
+) -> dict[str, Any]:
+    """Bind the retained payload, real token receipt and exact winning response."""
+    require(pipeline_plan.is_digest(identity), "invalid completed stage identity")
+    name = index.get((stage, str(identity)))
+    if name is None:
+        raise PrivatePhaseError("missing completed stage")
+    item = _document(files, name)
+    directory, key = name.rsplit("/", 1)[0], item.get("request_key")
+    payload = _mapping(item.get("payload"))
+    digest = sha(evaluation._json_bytes(payload))
+    attempt = item.get("attempt")
+    require(
+        directory == f"book-candidates/{stage}/{key}"
+        and item.get("contract") == stage
+        and item.get("provenance") == provenance
+        and item.get("validator_contract") == chapter.TEXT_ARTIFACT_CONTRACT
+        and bool(payload)
+        and item.get("payload_sha256") == digest
+        and type(attempt) is int
+        and attempt in (1, 2),
+        "checkpoint stage payload mismatch",
+    )
+    owner = item.get("owner")
+    started = _document(files, f"{directory}/started-{attempt}.json")
+    raw = _document(files, f"{directory}/raw-{attempt}.json")
+    response = raw.get("raw")
+    require(
+        isinstance(owner, str)
+        and re.fullmatch("[0-9a-f]{32}", owner) is not None
+        and started
+        == {"request_key": key, "attempt": attempt, "owner": owner, "status": "STARTED_UNRESOLVED"}
+        and type(started.get("attempt")) is int
+        and type(raw.get("attempt")) is int
+        and raw["attempt"] == attempt
+        and raw.get("owner") == owner
+        and isinstance(response, str),
+        "checkpoint winning attempt mismatch",
+    )
+    response_sha = sha(raw["raw"].encode())
+    token = _mapping(item.get("token_receipt"))
+    budget = model_profile.active().max_output_tokens
+    prior = item.get("prior_rejection_sha256")
+    require(
+        raw.get("sha256") == response_sha == item.get("raw_sha256") == token.get("raw_sha256")
+        and (
+            chapter._valid_token_receipt(token, budget)
+            or chapter._merged_token_receipt_valid(token, stage, payload, budget)
+        )
+        and (
+            (attempt == 1 and prior is None)
+            or (
+                attempt == 2
+                and f"{directory}/failed-1.json" in files
+                and prior == sha(files[f"{directory}/failed-1.json"])
+            )
+        )
+        and chapter._text_artifact_identity(
+            stage,
+            item["request_key"],
+            provenance,
+            response_sha,
+            digest,
+            token,
+            prior,
+            item.get("attempt_request"),
+        )
+        == identity,
+        "checkpoint stage evidence mismatch",
+    )
+    return payload
+
+
+def verify_completed(files: dict[str, bytes], run: dict[str, Any], report: dict[str, Any]) -> None:
+    """Verify outputs before marking a transfer complete. No model, network or disk IO."""
+    rid = report["configured_execution_receipt_identity"]
+    receipts = [name for name in files if name.endswith(f"/configured-execution-{rid}.json")]
+    require(len(receipts) == 1, "missing or ambiguous execution receipt")
+    receipt = _document(files, receipts[0])
+    scope = receipt.get("chapter_scope_identity")
+    base = f"book-candidates/chapter-evaluations/{scope}"
+    config = _mapping(receipt.get("configuration"))
+    ids = _mapping(receipt.get("artifacts"))
+    bundle, section = run["bundle_sha256"], run["section_sha256"]
+    ledger = files.get(f"{base}/source-ledger.json", b"")
+    require(
+        receipt.get("schema") == "clipper-configured-chapter-execution-receipt-v1"
+        and content_fingerprint(receipt) == rid
+        and receipts[0].startswith(base + "/")
+        and receipt.get("publish_eligible") is False
+        and receipt.get("status") == report["status"]
+        and config.get("targets") == [run["phase"]]
+        and config.get("source_sha256") == bundle
+        and content_fingerprint(config)
+        == receipt.get("configuration_sha256")
+        == run["configuration_sha256"]
+        and sha(files.get(f"book-candidates/selected-scopes/{bundle}.json", b"")) == bundle
+        and sha(files.get(f"book-candidates/section-scopes/{section}.json", b"")) == section
+        and ids.get("chapter_scope_identity") == scope
+        and ids.get("selected_source_bundle_sha256")
+        == receipt.get("selected_source_bundle_sha256")
+        == bundle
+        and ids.get("section_scope_sha256") == section
+        and bool(ledger)
+        and sha(ledger) == ids.get("source_ledger_sha256") == receipt.get("source_ledger_sha256")
+        and ids.get("brief_identity") == report["brief_identity"],
+        "completed receipt mismatch",
+    )
+    source = _document(files, f"{base}/source-ledger.json")
+    identity = _mapping(source.get("identity"))
+    provenance = "ACTUAL_CPU_QWEN" if run["accelerator"] == "none" else "ACTUAL_CUDA_QWEN"
+    index: dict[tuple[str, str], str] = {}
+    for path in files:
+        if path.endswith("/validated.json"):
+            ident = _document(files, path).get("artifact_identity")
+            key = (path.split("/")[1], str(ident))
+            require(
+                pipeline_plan.is_digest(ident) and key not in index,
+                "invalid or ambiguous stage identity",
+            )
+            index[key] = path
+    with pipeline_plan.profile_scope(config):
+        _artifact(files, "hybrid_argument", ids.get("argument_identity"), provenance, index)
+        for stage, field in (
+            ("hybrid_audit", "audit_identities"),
+            ("hybrid_argument_batch", "argument_batch_identities"),
+        ):
+            keys = ids.get(field, [])
+            require(
+                isinstance(keys, list)
+                and all(pipeline_plan.is_digest(k) for k in keys)
+                and len(keys) == len(set(keys))
+                and (stage != "hybrid_audit" or bool(keys)),
+                "invalid completed stage sequence",
+            )
+            for stage_id in keys:
+                _artifact(files, stage, stage_id, provenance, index)
+        if "reconciliation_proposal_identity" in ids:
+            _artifact(
+                files,
+                "hybrid_reconcile",
+                ids["reconciliation_proposal_identity"],
+                provenance,
+                index,
+            )
+        brief = _artifact(files, "hybrid_reconcile", ids["brief_identity"], provenance, index)
+        require(
+            identity.get("selected_bundle_sha256") == bundle
+            and identity.get("section_manifest_sha256") == section
+            and pipeline_plan.is_digest(source.get("ledger_sha256"))
+            and source["ledger_sha256"] == brief.get("ledger_sha256")
+            and bool(brief.get("beats"))
+            and brief.get("brief_sha256") == ids.get("brief_payload_sha256")
+            and pipeline_plan.is_digest(ids.get("brief_payload_sha256")),
+            "checkpoint brief detached from source",
+        )
+        if run["phase"] == "brief":
+            number = identity.get("chapter")
+            review = _document(
+                files, f"book-candidates/private-host/chapter-{number}-review-packet.json"
+            )
+            require(
+                review.get("brief_identity") == ids["brief_identity"]
+                and review.get("brief_sha256") == brief["brief_sha256"]
+                and review.get("beats") == brief["beats"]
+                and review.get("source_ledger_sha256") == sha(ledger)
+                and not any(
+                    name.startswith(
+                        ("book-candidates/chapter_script/", "book-candidates/adaptation/")
+                    )
+                    for name in files
+                ),
+                "checkpoint review packet mismatch",
+            )
+            return
+        adaptation = _artifact(
+            files, "adaptation", ids.get("adaptation_identity"), provenance, index
+        )
+        script = _artifact(files, "chapter_script", ids.get("script_identity"), provenance, index)
+    result_id, review_sha = report["final_result_identity"], run["review_sha256"]
+    result = _document(files, f"{base}/chapter-result-{result_id}.json")
+    attestation = _document(files, f"{base}/human-review-{review_sha}.json")
+    scenes = script.get("scenes")
+    require(
+        isinstance(scenes, list)
+        and len(scenes) >= 2
+        and result.get("scene_count") == len(scenes)
+        and adaptation.get("brief_sha256") == script.get("brief_sha256") == brief["brief_sha256"]
+        and result.get("schema") == "clipper-chapter-private-script-result-v1"
+        and content_fingerprint(result) == result_id == ids.get("final_result_identity")
+        and result.get("publish_eligible") is False
+        and result.get("script_review") == "UNREVIEWED"
+        and result.get("selected_source_bundle_sha256") == bundle
+        and result.get("chapter_scope_identity") == scope
+        and result.get("source_ledger_sha256") == sha(ledger)
+        and result.get("human_review_sha256") == ids.get("human_review_sha256") == review_sha
+        and attestation.get("review_sha256") == review_sha
+        and isinstance(attestation.get("review_bytes"), str)
+        and sha(attestation["review_bytes"].encode()) == review_sha
+        and result.get("brief_key") == run["expected_brief_identity"] == ids["brief_identity"]
+        and result.get("argument_key") == ids["argument_identity"]
+        and result.get("audit_keys") == ids["audit_identities"]
+        and result.get("script_key") == ids["script_identity"]
+        and result.get("adaptation_key") == ids["adaptation_identity"]
+        and result.get("text_provenances") == [provenance] * 4,
+        "completed script mismatch",
+    )
 
 
 def restore(root: Path, files: dict[str, bytes]) -> None:
@@ -563,7 +798,8 @@ def _execute_private_phase(
                 )
                 require(
                     result["status"] == expected_status
-                    and result["automation_claim"] == "ACTUAL_CPU",
+                    and result["automation_claim"]
+                    == ("ACTUAL_CPU" if run["accelerator"] == "none" else "ACTUAL_CUDA"),
                     "actual phase output not verified",
                 )
                 if run["phase"] == "brief":

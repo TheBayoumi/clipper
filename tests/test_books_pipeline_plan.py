@@ -252,3 +252,113 @@ def test_actual_selected_source_validator(tmp_path: Path) -> None:
     (tmp_path / "config.json").write_bytes(b"")
     with pytest.raises(plan.PlanError):
         plan.plan_file(tmp_path / "config.json", tmp_path)
+
+
+def test_sequence_cli_sanitizes_errors_and_preserves_privacy(tmp_path, monkeypatch, capsys):
+    import argparse
+
+    from clipper.books import configured_replay
+
+    def run(*args, **kwargs):
+        print("PRIVATE_TEXT")
+        if kwargs["allow_local_inference"]:
+            raise RuntimeError("PRIVATE_TEXT")
+        return {"status": "AWAITING_SCRIPT_REVIEW", "publish_eligible": False}
+
+    monkeypatch.setattr(configured_replay, "run_sequence", run)
+    parser = argparse.ArgumentParser()
+    configure_books_parser(parser.add_subparsers())
+    args = ["books", "pipeline-run", "--job", "job.json", "--artifact-root", str(tmp_path)]
+    assert dispatch_books(parser.parse_args(args)) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "AWAITING_SCRIPT_REVIEW"
+    assert dispatch_books(parser.parse_args([*args, "--allow-local-inference"])) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "PRIVATE_SEQUENCE_STOPPED"
+
+
+def test_private_diagnostics_are_bounded_and_never_leak_to_cli(tmp_path, monkeypatch, capsys):
+    from argparse import Namespace
+
+    from clipper.books import cli
+
+    args = Namespace(
+        artifact_root=tmp_path,
+        books_action="chapter-evaluate",
+        candidate_ref="a" * 64,
+        progress=None,
+        section_manifest=None,
+        run_manifest=None,
+        review_file=None,
+    )
+    public = {"status": "CHAPTER_PREPRODUCTION_READY_UNREVIEWED", "publish_eligible": False}
+
+    def evaluate(*args, **kwargs):
+        print("PRIVATE" + "x" * 262144)
+        return {**public, "secret": "PRIVATE"}
+
+    monkeypatch.setattr(cli.chapter, "evaluate_chapter", evaluate)
+    assert dispatch_books(args) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == public and captured.err == ""
+    (log,) = list((tmp_path / "book-candidates" / "evaluation-console").glob("*.json"))
+    private = json.loads(log.read_bytes())
+    assert private["truncated"] is True and len(private["diagnostics"]) == 262144
+    monkeypatch.setattr(cli.evaluation, "_store", Mock(side_effect=OSError("PRIVATE")))
+    assert dispatch_books(args) == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert json.loads(captured.err) == {
+        "status": "PRIVATE_EVALUATION_FAILED_CLOSED",
+        "publish_eligible": False,
+    }
+
+
+def test_legacy_recorded_responses_are_bound_to_exact_file_bytes(tmp_path, monkeypatch):
+    from argparse import Namespace
+
+    from clipper.books import cli
+
+    responses = tmp_path / "replies.json"
+    args = Namespace(
+        artifact_root=tmp_path,
+        candidate_ref="a" * 64,
+        progress=None,
+        section_manifest=None,
+        review_file=None,
+        responses=responses,
+    )
+    options = cli.evaluation.EvaluationOptions()
+    evaluate = Mock(return_value={"status": "ready"})
+    monkeypatch.setattr(cli.BookOrchestrator, "evaluate_candidate", evaluate)
+    responses.write_bytes(b'{"bad":1}')
+    with pytest.raises(cli.evaluation.EvaluationStop, match="SHA-256"):
+        cli._run_legacy_private_evaluation(args, options)
+    evaluate.assert_not_called()
+    data = {"b" * 64: "reply"}
+    responses.write_bytes(json.dumps(data, indent=2).encode())
+    assert cli._run_legacy_private_evaluation(args, options) == {"status": "ready"}
+    assert evaluate.call_args.kwargs["recorded_responses"] == data
+    assert (
+        evaluate.call_args.kwargs["response_file_sha256"]
+        == hashlib.sha256(responses.read_bytes()).hexdigest()
+    )
+
+
+def test_owner_file_ingest_requires_one_unambiguous_source(tmp_path):
+    from argparse import Namespace
+
+    from clipper.books import cli
+
+    args = Namespace(
+        books_action="ingest",
+        artifact_root=tmp_path,
+        source=tmp_path / "missing",
+        author=None,
+        pdf_chapter_request=None,
+        title="Synthetic",
+    )
+    with pytest.raises(cli.BookRunError, match="--author"):
+        dispatch_books(args)
+    args.author = "Author"
+    args.pdf_chapter_request = tmp_path / "chapter"
+    with pytest.raises(cli.BookRunError, match="cannot be combined"):
+        dispatch_books(args)

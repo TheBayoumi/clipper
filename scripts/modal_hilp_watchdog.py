@@ -304,6 +304,21 @@ def _cancellation_confirmation_is_terminal(modal_module: Any, exc: BaseException
     return bool(terminal_types) and isinstance(exc, terminal_types)
 
 
+def enforce_budget(budget: _UsageLedger, remaining_wall_seconds: float) -> float:
+    """Bound the next poll by the unspent GPU, dollar and wall-time allowances."""
+    caps = budget.ceilings
+    if caps is None or not math.isfinite(remaining_wall_seconds):
+        raise UsageCeilingExceeded("a finite committed budget is required")
+    seconds = min(
+        remaining_wall_seconds,
+        (caps.max_gpu_seconds - budget.gpu_seconds) / 2.0,
+        (caps.max_estimated_usd - budget.estimated_usd) / 0.000444,
+    )
+    if seconds <= 0:
+        raise UsageCeilingExceeded("the committed run budget is exhausted")
+    return seconds
+
+
 def run(*, render: bool) -> dict[str, Any]:
     import modal
 
@@ -318,7 +333,8 @@ def run(*, render: bool) -> dict[str, Any]:
     from clipper.modal_execution import _load_ceilings
 
     budget = _UsageLedger(_load_ceilings(Path("acceptance/production-run-request.json")))
-    poll_seconds = _finite_positive_env("CLIPPER_MODAL_SPY_POLL_SECONDS", default="5")
+    cadence = _finite_positive_env("CLIPPER_MODAL_SPY_POLL_SECONDS", default="5")
+    poll_seconds = cadence
     max_poll_seconds = _finite_positive_env("CLIPPER_MODAL_SPY_MAX_POLL_SECONDS", default="21600")
     barrier_timeout_seconds = _finite_positive_env(
         "CLIPPER_MODAL_SPY_BARRIER_TIMEOUT_SECONDS",
@@ -557,6 +573,7 @@ def run(*, render: bool) -> dict[str, Any]:
             os.environ["CLIPPER_MODAL_PIPELINE_APP"],
             "run_full_cycle",
         )
+        enforce_budget(budget, max_poll_seconds)
         call, call_started, submission_error = _spawn_recoverable_modal_call(
             function,
             request,
@@ -604,18 +621,22 @@ def run(*, render: bool) -> dict[str, Any]:
                 raise RuntimeError(reason)
 
             try:
-                # Poll cadence is independent of accounting thresholds. A threshold crossing is
-                # observable in the final ledger but is never a cancellation or acceptance signal.
+                remaining = enforce_budget(budget, max_poll_seconds - charged_seconds)
+                pending = max(0.0, time.monotonic() - call_started - charged_seconds)
+                if pending >= remaining:
+                    raise UsageCeilingExceeded("no production polling allowance remains")
+                poll_seconds = min(cadence, remaining - pending)
                 result = call.get(timeout=poll_seconds)
                 remote_completed = True
                 elapsed = max(0.0, time.monotonic() - call_started)
+                root_budget_charged = True
                 budget.charge(
-                    elapsed,
+                    max(0.0, elapsed - charged_seconds),
                     gpu_count=2.0,
                     estimated_usd_per_second=0.000444,
                 )
-                charged_seconds = elapsed
-                root_budget_charged = True
+                if elapsed > max_poll_seconds:
+                    raise UsageCeilingExceeded("production returned after the polling deadline")
                 break
             except TimeoutError:
                 # FP-42: charge the interval that just elapsed, let that charge enforce
@@ -625,13 +646,15 @@ def run(*, render: bool) -> dict[str, Any]:
                 elapsed = max(0.0, time.monotonic() - call_started)
                 delta = max(0.0, elapsed - charged_seconds)
                 if delta > 0:
+                    # charge() records usage before checking the ceilings. Cleanup
+                    # must only account for time after this observation.
+                    charged_seconds = elapsed
                     try:
                         budget.charge(delta, gpu_count=2.0, estimated_usd_per_second=0.000444)
                     except UsageCeilingExceeded as exc:
                         cancel_call(f"the committed request's ceiling was passed: {exc}")
                         raise
-                    charged_seconds = elapsed
-                if elapsed > max_poll_seconds:
+                if elapsed >= max_poll_seconds:
                     cancel_call("the root call did not return within the polling deadline")
                     raise ProductionCallNotTerminated(
                         call_id,
@@ -705,7 +728,7 @@ def run(*, render: bool) -> dict[str, Any]:
             if call_started > 0 and not root_budget_charged:
                 with contextlib.suppress(UsageCeilingExceeded):
                     budget.charge(
-                        max(0.0, time.monotonic() - call_started),
+                        max(0.0, time.monotonic() - call_started - charged_seconds),
                         gpu_count=2.0,
                         estimated_usd_per_second=0.000444,
                     )

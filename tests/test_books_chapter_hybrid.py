@@ -1029,6 +1029,9 @@ def test_constrained_omissions_and_last_narratable_span_replay() -> None:
     }
     with model_profile.use(replace(model_profile.active(), constrain_audit_json=True)):
         groups = hybrid.constrained_beat_plan(ledger, audits, 20)
+        with pytest.raises(hybrid.HybridStop, match="host-omitted unit"):
+            hybrid.reconcile(copy.deepcopy(proposal), ledger, _argument(ledger), audits)
+        proposal["amendments"] = []
         pending = hybrid.reconcile(copy.deepcopy(proposal), ledger, _argument(ledger), audits)
         assert pending["revised_host_beats"] == groups
         assert pending["proposal"]["amendments"] == []
@@ -1833,7 +1836,10 @@ def test_constrained_reconcile_refreshes_fourteen_beats(
                 assert "missing or oversized editorial text" in prompt
         if ids[0] == expected[0] and scenario in {"normalize_and_retry", "exhaust"}:
             rows = reply["beats"]
-            if occurrence > 1:
+            if occurrence == 3 and scenario == "normalize_and_retry":
+                assert "duplicate beat" in prompt
+                assert '"next_attempt":3' in prompt
+            elif occurrence > 1:
                 assert f'"expected_ids":{hybrid._json(ids)}' in prompt
                 assert f'"expected_count":{len(ids)}' in prompt
                 assert f'"missing_ids":["{ids[0]}"]' in prompt
@@ -1842,12 +1848,14 @@ def test_constrained_reconcile_refreshes_fourteen_beats(
                 assert f'"next_attempt":{occurrence}' in prompt
             if occurrence == 1 or scenario == "exhaust":
                 reply["beats"] = [*rows[1:], {"beat_id": "beat-099"}]
-            else:
+            elif occurrence == 2:
                 reply["beats"] = [
                     *reversed(rows),
-                    {**rows[0], "meaning": "This later duplicate must be ignored."},
+                    {**rows[0], "meaning": "This later duplicate must be rejected."},
                     {"beat_id": "beat-099"},
                 ]
+            else:
+                reply["beats"] = list(reversed(rows))
         return json.dumps(reply)
 
     args = {
@@ -1872,8 +1880,8 @@ def test_constrained_reconcile_refreshes_fourteen_beats(
     summary = chapter.evaluate_hybrid_chapter(runner, selected, section, **args)
     proposal_calls.assert_called_once()
     chunks = [expected[i : i + 3] for i in range(0, len(expected), 3)]
-    retried = scenario in {"normalize_and_retry", "invalid_field"}
-    assert chunk_calls == ([chunks[0]] if retried else []) + chunks
+    retries = {"normalize_and_retry": 2, "invalid_field": 1}.get(scenario, 0)
+    assert chunk_calls == [chunks[0]] * retries + chunks
     assert summary["brief_attempts"] == 1 + len(chunk_calls)
     directory = next(
         result.parent
@@ -1917,7 +1925,7 @@ def test_full_hybrid_model_free_creative_path_keeps_spans_and_review_provenance(
 ) -> None:
     from clipper.books import pipeline_plan
 
-    runner, selected, section = _selected_hybrid_source(tmp_path)
+    runner, selected, section = _selected_hybrid_source(tmp_path, paragraphs=48)
     fake_miner = Mock(side_effect=AssertionError("no mandatory per-unit mining"))
     monkeypatch.setattr(BookOrchestrator, "mine_candidate", fake_miner)
     plan = chapter.ChapterPlan(
@@ -2064,7 +2072,7 @@ def test_full_hybrid_model_free_creative_path_keeps_spans_and_review_provenance(
         assert checkpoint["status"] == "TEST_DOUBLE_HYBRID_CHAPTER_TEXT_READY_UNREVIEWED"
         assert checkpoint["direction_attempts"] == 1
         assert checkpoint["narration_report_identity"]
-    assert checkpoint["script_scene_count"] == 3
+    assert checkpoint["script_scene_count"] == (2 if configured else 3)
     script_path = next((base / "chapter_script").glob("*/validated.json"))
     script = json.loads(script_path.read_bytes())["payload"]
     assert all(scene["source_spans"] for scene in script["scenes"])

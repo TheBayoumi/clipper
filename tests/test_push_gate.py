@@ -184,11 +184,15 @@ def test_the_same_local_destination_resolves_to_one_identity(tmp_path):
     )
 
 
-def test_a_path_a_url_and_an_ssh_form_never_collide():
+def test_local_file_aliases_share_identity_but_ssh_is_distinct():
     path = destination_identifier("/srv/repo.git")
     url = destination_identifier("file:///srv/repo.git")
     ssh = destination_identifier("host:/srv/repo.git")
-    assert len({path, url, ssh}) == 3
+    assert path == url != ssh
+    assert destination_identifier("file:///srv/a%20b") == destination_identifier("/srv/a b")
+    assert destination_identifier("https://host/repo") != destination_identifier(
+        "https://host/repo.git"
+    )
 
 
 def test_a_short_form_without_a_user_is_not_a_local_path(tmp_path):
@@ -1248,3 +1252,85 @@ def test_a_committed_store_that_is_not_utf8_text_is_refused(tmp_path):
     assert result.returncode == 1
     assert "not UTF-8 text" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("other", ["file:///srv/demo", "https://elsewhere.invalid/repo"])
+def test_checkpoint_excursion_via_alias_or_other_destination_needs_fresh_review(tmp_path, other):
+    repo, base = _repo(tmp_path)
+    store = tmp_path / "v.json"
+    dest = "/srv/demo"
+    _cleared_checkpoint(store, base, destination_identifier(dest), BRANCH)
+    observe(store, destination_identifier(other), BRANCH, "b" * 40)
+    attempt = _hook(repo, f"(delete) {ZERO} {BRANCH} {base}\n", store, dest)
+    assert attempt.returncode == 1 and "post-push" in attempt.stderr
+    _clear(store, base, phase="post_push")
+    assert _hook(repo, f"(delete) {ZERO} {BRANCH} {base}\n", store, dest).returncode == 0
+
+
+def test_checkpoint_verdict_cannot_clear_two_refs_with_the_same_commit(tmp_path):
+    repo, base = _repo(tmp_path)
+    store = tmp_path / "v.json"
+    dest = destination_identifier("/srv/demo")
+    for ref in (BRANCH, "refs/heads/other"):
+        observe(store, dest, ref, base)
+    _clear(store, base, phase="post_push")
+    result = _hook(repo, f"(delete) {ZERO} {BRANCH} {base}\n", store, "/srv/demo")
+    assert result.returncode == 1 and "post-push" in result.stderr
+
+
+def test_explicit_post_push_binding_is_scoped_and_expires(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from scripts import review_verdicts as rv
+
+    store = tmp_path / "v.json"
+    dest, tip = destination_identifier("/srv/demo"), "b" * 40
+    other = "refs/heads/other"
+    t = datetime.now(UTC) - timedelta(hours=5)
+    monkeypatch.setattr(rv, "_now", lambda: t.isoformat())
+    first = observe(store, dest, BRANCH, tip)
+    second = observe(store, dest, other, tip)
+
+    def check(ref, generation):
+        rv.require_clear_after_in(
+            load(store), tip, "post_push", generation["observed_at"], destination=dest, ref=ref
+        )
+
+    def clear():
+        for reviewer in rv.REQUIRED_REVIEWERS:
+            record(
+                store,
+                tip,
+                reviewer,
+                "CLEAR",
+                "fixture",
+                phase="post_push",
+                checkpoint_destination=dest,
+                checkpoint_ref=BRANCH,
+            )
+
+    t += timedelta(minutes=1)
+    clear()
+    with pytest.raises(Refusal):
+        check(BRANCH, first)
+    t = datetime.now(UTC) - timedelta(seconds=1)
+    clear()
+    check(BRANCH, first)
+    with pytest.raises(Refusal):
+        check(other, second)
+    before = store.read_bytes()
+    for ref in (None, "refs/heads/unknown"):
+        with pytest.raises(Refusal):
+            record(
+                store,
+                tip,
+                next(iter(rv.REQUIRED_REVIEWERS)),
+                "CLEAR",
+                "fixture",
+                phase="post_push",
+                checkpoint_destination=dest,
+                checkpoint_ref=ref,
+            )
+    assert before == store.read_bytes()
+    with pytest.raises(Refusal):
+        destination_identifier("file:///tmp/repo%00bad")

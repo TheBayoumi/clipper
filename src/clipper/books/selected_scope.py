@@ -12,11 +12,12 @@ import hashlib
 import itertools
 import json
 import re
+import unicodedata
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from . import acquisition, faithful, mining, whole_book
+from . import acquisition, faithful, mining, pipeline_plan, whole_book
 from .contracts import BookSource, BookText, ReadingBlock
 
 SCHEMA = "clipper-private-selected-chapter-evidence-v1"
@@ -201,17 +202,165 @@ def _work_from_blocks(blocks: tuple[ReadingBlock, ...], expected: whole_book.Wor
         raise SelectedSourceStop("selected bundle ordered source/gap/parent accounting differs")
 
 
+def _heading(text: str) -> str:
+    return " ".join(re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", text).casefold()))
+
+
+def _pdf_headings(book: BookText, pdf: Path, sections: list[str]) -> tuple[dict[str, str], str]:
+    """Recover only header evidence, never replace page text or unresolved images."""
+    import fitz  # type: ignore[import-untyped]
+
+    raw = acquisition._read_bounded_file(pdf, acquisition.MAX_ASSET_BYTES + 1)
+    if (
+        len(raw) > acquisition.MAX_ASSET_BYTES
+        or hashlib.sha256(raw).hexdigest() != book.source.content_sha256
+        or book.source.format != "pdf"
+    ):
+        raise SelectedSourceStop("opener OCR needs the exact retained PDF")
+    engine = faithful.tesseract_identity()
+    if not DIGEST.fullmatch(engine.version):
+        raise SelectedSourceStop("opener OCR engine unavailable")
+    recovered = {}
+    with fitz.open(stream=raw, filetype="pdf") as document:
+        if document.needs_pass or len(document) > 1200 or len(sections) > 320:
+            raise SelectedSourceStop("opener OCR page budget")
+        for sid in sections:
+            if not re.fullmatch(r"page-[0-9]{4}", sid) or not 1 <= int(sid[5:]) <= len(document):
+                raise SelectedSourceStop("opener OCR needs physical page sections")
+            page = document[int(sid[5:]) - 1]
+            box = page.rect
+            box.y1 = box.y0 + box.height * 0.35
+            if box.width * box.height * (200 / 72) ** 2 > 6_000_000:
+                raise SelectedSourceStop("opener OCR pixel budget")
+            png = page.get_pixmap(dpi=200, clip=box, alpha=False).tobytes("png")
+            text = faithful.cpu_tesseract(png, "image/png")
+            if text:
+                recovered[sid] = text[:1500]
+    if faithful.tesseract_identity() != engine:
+        raise SelectedSourceStop("opener OCR engine changed")
+    return recovered, hashlib.sha256(_json(asdict(engine))).hexdigest()
+
+
+def chapter_map(
+    book: BookText, contents: object, *, opener_pdf: Path | None = None
+) -> dict[str, Any]:
+    """Resolve a reviewed contents list against physical page or spine boundaries."""
+    if (
+        not isinstance(contents, dict)
+        or set(contents) != {"source_sha256", "chapters", "end_before"}
+        or contents["source_sha256"] != book.source.content_sha256
+    ):
+        raise SelectedSourceStop("contents do not match this edition")
+    chapters = contents["chapters"]
+    if not isinstance(chapters, list) or not 1 <= len(chapters) <= 256:
+        raise SelectedSourceStop("invalid contents size")
+    claims: dict[str, int] = {}
+    for number, item in enumerate(chapters, 1):
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"number", "title"}
+            or type(item["number"]) is not int
+            or item["number"] != number
+            or not isinstance(item["title"], str)
+            or len(item["title"]) > 300
+        ):
+            raise SelectedSourceStop("invalid contents entry")
+        title = _heading(item["title"])
+        if not title or title in claims:
+            raise SelectedSourceStop("empty or repeated chapter title")
+        for form in (title, f"{number} {title}", f"chapter {number} {title}"):
+            if form in claims:
+                raise SelectedSourceStop("ambiguous chapter title")
+            claims[form] = number
+    sections = list(dict.fromkeys(block.section_id for block in book.blocks))
+    end = contents["end_before"]
+    if end != "END_OF_BOOK":
+        if end not in sections:
+            raise SelectedSourceStop("unknown end of chapter material")
+        sections = sections[: sections.index(end)]
+    native: dict[str, list[str]] = {sid: [] for sid in sections}
+    images = set()
+    for block in book.blocks:
+        if block.section_id not in native:
+            continue
+        if block.kind == "image":
+            images.add(block.section_id)
+        elif len(native[block.section_id]) < 4:
+            native[block.section_id].extend(block.text[:1500].splitlines()[:4])
+    starts: dict[int, int] = {}
+    evidence = {}
+
+    def claim(index: int, lines: list[str], origin: str) -> None:
+        parts = [line for val in lines if (line := _heading(val))][:4]
+        hits = {
+            claims[text]
+            for n in range(1, len(parts) + 1)
+            if (text := " ".join(parts[:n])) in claims
+        }
+        if not hits:
+            return
+        number = hits.pop()
+        if hits or number in starts or index in starts.values():
+            raise SelectedSourceStop("conflicting chapter opener evidence")
+        starts[number] = index
+        evidence[sections[index]] = {
+            "origin": origin,
+            "heading_sha256": hashlib.sha256(_json(parts)).hexdigest(),
+        }
+
+    for index, sid in enumerate(sections):
+        claim(index, native[sid], "source")
+    engine = None
+    if len(starts) < len(chapters) and opener_pdf is not None:
+        candidates = [sid for sid in sections if sid in images and sid not in evidence]
+        recovered, engine = _pdf_headings(book, opener_pdf, candidates)
+        for index, sid in enumerate(sections):
+            if sid in recovered:
+                claim(index, recovered[sid].splitlines(), "ocr")
+    if len(starts) != len(chapters):
+        raise SelectedSourceStop("missing chapter opener evidence")
+    bounds = [starts[n] for n in range(1, len(chapters) + 1)] + [len(sections)]
+    if bounds != sorted(bounds):
+        raise SelectedSourceStop("chapter order disagrees with contents")
+    return {
+        "schema": "clipper-private-chapter-map-v1",
+        "source_sha256": book.source.content_sha256,
+        "book_fingerprint": book.fingerprint,
+        "contents_sha256": hashlib.sha256(_json(contents)).hexdigest(),
+        "ocr_identity_sha256": engine,
+        "openers": evidence,
+        "chapters": [sections[a:b] for a, b in itertools.pairwise(bounds)],
+    }
+
+
 def export_chapter(
     runner: Any,
     candidate_ref: Path,
     *,
     chapter_number: int,
-    chapter_section_ids: tuple[str, ...],
+    chapter_section_ids: tuple[str, ...] = (),
     linked_section_ids: tuple[str, ...] = (),
+    contents: Path | None = None,
+    opener_pdf: Path | None = None,
 ) -> tuple[Path, str]:
     """Verify ORIGINAL parent locally, then export ONLY selected canonical evidence."""
     if type(chapter_number) is not int or chapter_number < 1:
         raise SelectedSourceStop("chapter number must be positive integer")
+    mapping = None
+    if contents is not None:
+        if chapter_section_ids:
+            raise SelectedSourceStop("select one chapter boundary method")
+        ref, book = runner.load_candidate_for_analysis(candidate_ref)
+        mapping = chapter_map(
+            book,
+            pipeline_plan.strict_json(pipeline_plan._read(contents, pipeline_plan.MAX_JSON)),
+            opener_pdf=opener_pdf,
+        )
+        if chapter_number > len(mapping["chapters"]):
+            raise SelectedSourceStop("chapter is absent from contents")
+        chapter_section_ids = tuple(mapping["chapters"][chapter_number - 1])
+    elif opener_pdf is not None:
+        raise SelectedSourceStop("opener OCR requires reviewed contents")
     if (
         not chapter_section_ids
         or set(chapter_section_ids) & set(linked_section_ids)
@@ -219,7 +368,8 @@ def export_chapter(
         != len(chapter_section_ids) + len(linked_section_ids)
     ):
         raise SelectedSourceStop("chapter/linked section selection overlaps or is empty")
-    ref, book = runner.load_candidate_for_analysis(candidate_ref)
+    if mapping is None:
+        ref, book = runner.load_candidate_for_analysis(candidate_ref)
     order = tuple(
         sid
         for sid in dict.fromkeys(block.section_id for block in faithful.reading_blocks(book))
@@ -305,6 +455,13 @@ def export_chapter(
         raise SelectedSourceStop("selected chapter evidence exceeds bounded private bundle")
     sha = hashlib.sha256(data).hexdigest()
     path = runner.root / "book-candidates" / "selected-scopes" / f"{sha}.json"
+    if mapping is not None:
+        report = _json({**mapping, "chapter_number": chapter_number, "bundle_sha256": sha})
+        manifest_key = hashlib.sha256(report).hexdigest()
+        folder = runner.root / "book-candidates" / "chapter-maps"
+        acquisition._private_write(
+            folder / f"{manifest_key}.json", report, private_root=runner.root / "book-candidates"
+        )
     acquisition._private_write(path, data, private_root=runner.root / "book-candidates")
     return path, sha
 
@@ -519,7 +676,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--artifact-root", type=Path, required=True)
     parser.add_argument("--candidate-ref", type=Path, required=True)
     parser.add_argument("--chapter-number", type=int, required=True)
-    parser.add_argument("--chapter-sections", nargs="+", required=True)
+    boundaries = parser.add_mutually_exclusive_group(required=True)
+    boundaries.add_argument("--chapter-sections", nargs="+")
+    boundaries.add_argument("--contents", type=Path)
+    parser.add_argument("--opener-pdf", type=Path)
     parser.add_argument("--linked-sections", nargs="*", default=[])
     args = parser.parse_args(argv)
     try:
@@ -529,8 +689,13 @@ def main(argv: list[str] | None = None) -> int:
             BookOrchestrator(args.artifact_root),
             args.candidate_ref,
             chapter_number=args.chapter_number,
-            chapter_section_ids=tuple(args.chapter_sections),
+            chapter_section_ids=tuple(args.chapter_sections or ()),
             linked_section_ids=tuple(args.linked_sections),
+            **(
+                {"contents": args.contents, "opener_pdf": args.opener_pdf}
+                if args.contents or args.opener_pdf
+                else {}
+            ),
         )
         print(
             json.dumps({"status": "SELECTED_SCOPE_EXPORTED", "sha256": digest, "path": str(path)})

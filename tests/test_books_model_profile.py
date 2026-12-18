@@ -663,3 +663,26 @@ def test_constrained_audit_profile_differs_from_the_plain_4b_only_by_the_switch(
     assert forced.constrain_audit_json is True
     assert plain.constrain_audit_json is False
     assert dataclasses.replace(forced, name=plain.name, constrain_audit_json=False) == plain
+
+
+@pytest.mark.parametrize("name", list(model_profile.profiles()))
+def test_plan_uses_config_profile_without_ambient_scope(tmp_path, name):
+    config = pipeline_plan.template("0" * 64, "script", profile=name)
+    before = model_profile.active()
+    result = pipeline_plan.resolve(config, tmp_path)
+    with pipeline_plan.profile_scope(config):
+        expected = pipeline_plan.semantic_lineage(config, pipeline_plan.registry())
+    assert {r["stage"]: r["semantic_lineage_sha256"] for r in result["ordered_stages"]} == expected
+    assert model_profile.active() is before
+
+
+def test_cpu_and_cuda_have_separate_producer_identities(monkeypatch):
+    from clipper.books import whole_book
+
+    monkeypatch.setenv("CLIPPER_QWEN_DEVICE", "cpu")
+    cpu = whole_book.local_producer_material()
+    monkeypatch.setenv("CLIPPER_QWEN_DEVICE", "cuda")
+    cuda = whole_book.local_producer_material()
+    assert cuda["generation"]["device"] == "cuda"
+    assert cpu["generation"]["device"] == "cpu"
+    assert cuda != cpu

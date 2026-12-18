@@ -10,7 +10,7 @@ import math
 import os
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -1484,7 +1484,7 @@ def _verified_text_artifact(
         ):
             raise ChapterStop("chapter validated payload differs from exact raw response")
         receipt = saved["token_receipt"]
-        if provenance == "ACTUAL_CPU_QWEN":
+        if provenance in {"ACTUAL_CPU_QWEN", "ACTUAL_CUDA_QWEN"}:
             if (
                 not isinstance(receipt, dict)
                 or receipt.get("raw_sha256") != saved["raw_sha256"]
@@ -1697,10 +1697,14 @@ def _reconcile_chunk_loop(
                 if not isinstance(rows, list):
                     raise chapter_hybrid.HybridStop("hybrid reconcile beats must be a list")
                 selected: dict[str, dict[str, Any]] = {}
+                duplicate = False
                 for row in rows:
                     sid = row.get("beat_id") if isinstance(row, dict) else None
                     if isinstance(sid, str) and sid in ids:
-                        selected.setdefault(sid, row)
+                        if sid in selected:
+                            duplicate = True
+                            extras += 1
+                        selected[sid] = row
                     else:
                         extras += 1
                         if (
@@ -1710,8 +1714,12 @@ def _reconcile_chunk_loop(
                         ):
                             extra_ids.add(sid)
                 missing = [sid for sid in ids if sid not in selected]
+                if duplicate:
+                    raise chapter_hybrid.HybridStop("hybrid reconcile chunk duplicate beat")
                 if missing:
                     raise chapter_hybrid.HybridStop("hybrid reconcile chunk omitted expected beats")
+                if extras:
+                    raise chapter_hybrid.HybridStop("hybrid reconcile chunk has unexpected beats")
                 normalized = chapter_hybrid._beat_prose([selected[sid] for sid in ids], chunk)
                 chapter_hybrid._reject_unencodable_text(normalized)
                 ungrounded = prose_grounding.ungrounded_by_beat(
@@ -1850,7 +1858,9 @@ def _stage(
             prompt_tokens + plan.max_new_tokens > safe_context_tokens
         ):
             raise ChapterStop("hybrid complete prompt and reserved output exceed safe context")
-    provenance = "ACTUAL_CPU_QWEN" if real_qwen else "INJECTED_TEST_PRODUCER"
+    provenance = (
+        f"ACTUAL_{scripting._qwen_device().upper()}_QWEN" if real_qwen else "INJECTED_TEST_PRODUCER"
+    )
     stage_key = content_fingerprint(
         {
             "contract": stage,
@@ -2522,7 +2532,9 @@ def evaluate_chapter(
             "brief_attempts": brief_attempts,
             "status": "AWAITING_HUMAN_CHAPTER_BEAT_REVIEW",
             "automation_claim": (
-                "ACTUAL_CPU" if brief_origin == "ACTUAL_CPU_QWEN" else "INJECTED_TEST"
+                brief_origin.removesuffix("_QWEN")
+                if brief_origin in {"ACTUAL_CPU_QWEN", "ACTUAL_CUDA_QWEN"}
+                else "INJECTED_TEST"
             ),
         }
     )
@@ -2722,6 +2734,24 @@ def evaluate_chapter(
     }
 
 
+def verify_script_approval(approval: object, result_identity: str) -> str:
+    """Check explicit human acceptance of the exact replayed script result."""
+    row = _shape(
+        approval,
+        {"schema", "result_identity", "reviewer", "decision"},
+        "final script approval fields invalid",
+    )
+    if (
+        row["schema"] != "clipper-private-script-approval-v1"
+        or not pipeline_plan.is_digest(result_identity)
+        or row["result_identity"] != result_identity
+        or row["decision"] != "ACCEPT_FAITHFUL_SCRIPT"
+    ):
+        raise ChapterReviewPending("final script requires exact human acceptance")
+    _words(row["reviewer"], "final script reviewer required", 200)
+    return content_fingerprint(row)
+
+
 def evaluate_hybrid_chapter(*args: Any, **kwargs: Any) -> dict[str, object]:
     """Run the hybrid chapter evaluation under the model profile its configuration selects."""
     with pipeline_plan.profile_scope(kwargs.get("pipeline_config")):
@@ -2754,6 +2784,7 @@ def _evaluate_hybrid_chapter(
     token_counter: Callable[[list[dict[str, str]]], int] | None = None,
     script_only: bool = False,
     pipeline_config: object | None = None,
+    script_approval: object | None = None,
 ) -> dict[str, object]:
     """One exact-source chapter argument, disjoint audits, reconciliation and human gate.
 
@@ -2771,6 +2802,7 @@ def _evaluate_hybrid_chapter(
         else None
     )
     configured_lineage: dict[str, str] = {}
+    downstream = False
     configured_stages: list[str] = []
     configured_replay: set[str] = set()
     configured_results: dict[str, str] = {}
@@ -2778,9 +2810,39 @@ def _evaluate_hybrid_chapter(
         if script_only is not False:
             raise ChapterStop("configured targets cannot be combined with legacy script_only")
         targets = configured["targets"]
-        if targets not in (["brief"], ["script"]):
+        downstream = targets in (["narration"], ["direction"], ["preproduction"])
+        if downstream:
+            audio_needed = targets != ["direction"]
+            shots_needed = targets != ["narration"]
+            if (
+                script_approval is None
+                or review_file is None
+                or expected_brief_identity is None
+                or (limits.kokoro_cpu, limits.direction_cpu) != (audio_needed, shots_needed)
+                or (
+                    audio_needed
+                    and (
+                        narration_producer is None
+                        or not configured["stages"]["narration"]["enabled"]
+                    )
+                )
+                or (shots_needed and not configured["stages"]["direction"]["enabled"])
+                or any(
+                    configured["stages"][s]["enabled"]
+                    for s in (
+                        "argument",
+                        "audits",
+                        "reconcile",
+                        "human_review",
+                        "adaptation",
+                        "script",
+                    )
+                )
+            ):
+                raise ChapterStop("configured execution target unsupported without approved replay")
+        elif targets not in (["brief"], ["script"]):
             raise ChapterStop("configured execution target unsupported")
-        if limits.direction_cpu or limits.kokoro_cpu:
+        elif limits.direction_cpu or limits.kokoro_cpu or script_approval is not None:
             raise ChapterStop("configured text execution cannot authorize downstream work")
         specs = pipeline_plan.registry()
         closure: set[str] = set()
@@ -2811,6 +2873,8 @@ def _evaluate_hybrid_chapter(
             raise ChapterStop("configured execution requires canonical selected-source path")
         new_work_seen = False
         for name in configured_stages:
+            if name == "narration":
+                continue
             if name == "human_review":
                 if not entries[name]["enabled"] and review_file is None:
                     raise ChapterReviewPending(
@@ -2831,6 +2895,8 @@ def _evaluate_hybrid_chapter(
                     if name in {"argument", "audits", "reconcile"}
                     else limits.adaptation_cpu
                     if name == "adaptation"
+                    else limits.direction_cpu
+                    if name == "direction"
                     else limits.script_cpu
                 )
                 if not permission:
@@ -2845,13 +2911,14 @@ def _evaluate_hybrid_chapter(
             "reconcile": reconcile_completion,
             "adaptation": adaptation_completion,
             "script": script_completion,
+            "direction": direction_completion,
         }
         expected_actual = (
             argument_completion is scripting._ORIGINAL_LOCAL_CHAPTER_COMPLETION
             and scripting._local_chapter_completion is scripting._ORIGINAL_LOCAL_CHAPTER_COMPLETION
         )
         for name in configured_stages:
-            if name == "human_review":
+            if name in {"human_review", "narration"}:
                 continue
             callback = callbacks[name]
             if callback is None:
@@ -3074,6 +3141,7 @@ def _evaluate_hybrid_chapter(
         config_name = {
             "audit": "audits",
             "chapter_script": "script",
+            "chapter_direction": "direction",
             "argument_batch": "argument",
         }.get(request_stage, request_stage)
         effective = stage_plan(config_name)
@@ -3471,12 +3539,21 @@ def _evaluate_hybrid_chapter(
                 model_profile.active().constrain_audit_json
             ),
             "argument_attempts": argument_attempts,
-            **({"argument_batch_attempts": sum(batch_attempts)} if batch_tokens else {}),
+            **(
+                {
+                    "argument_batch_attempts": sum(batch_attempts),
+                    "argument_batch_identities": batch_keys,
+                }
+                if batch_tokens
+                else {}
+            ),
             "audit_attempts": audit_attempts,
             "brief_attempts": brief_attempts,
             "brief_provenance": brief_origin,
             "automation_claim": (
-                "ACTUAL_CPU" if brief_origin == "ACTUAL_CPU_QWEN" else "INJECTED_TEST"
+                brief_origin.removesuffix("_QWEN")
+                if brief_origin in {"ACTUAL_CPU_QWEN", "ACTUAL_CUDA_QWEN"}
+                else "INJECTED_TEST"
             ),
         }
     )
@@ -3521,6 +3598,13 @@ def _evaluate_hybrid_chapter(
         configured_results["human_review"] = "HUMAN_ATTESTED"
     summary["human_review_sha256"] = review_sha
     summary["human_attested_beat_count"] = len(human["beat_decisions"])
+    if configured is not None and model_profile.active().constrain_audit_json:
+        from . import brief_acceptance
+
+        checks = brief_acceptance.check_brief(brief, ledger)
+        if any(not item.passed and not item.advisory for item in checks):
+            raise ChapterStop("reviewed chapter failed mandatory brief acceptance criteria")
+        summary["brief_acceptance_sha256"] = content_fingerprint([asdict(item) for item in checks])
     if on_resume_verified is not None:
         if not replay:
             raise ChapterStop("hybrid resume claim requires exact journaled brief")
@@ -3533,8 +3617,12 @@ def _evaluate_hybrid_chapter(
     # real chapter runs take. It is built only from the exact reviewed question and the frozen
     # brief's own spans, and it fails closed: a script that cannot pass its source-binding
     # checks stops the run before adaptation instead of reaching it.
-    narration = chapter_hybrid.narration_script(brief, chapter_hybrid.reviewed_loop_question(human))
-    spoken = chapter_hybrid.narration_text(narration)
+    narration = chapter_hybrid.narration_script(
+        brief,
+        chapter_hybrid.reviewed_loop_question(human),
+        max_words=stage_plan("script").max_words if configured is not None else None,
+    )
+    spoken = chapter_hybrid.narration_text(narration, brief)
     summary["narration_status"] = (
         "APPLIED" if spoken is not None else "SKIPPED_NO_REVIEWED_QUESTION"
     )
@@ -3547,6 +3635,7 @@ def _evaluate_hybrid_chapter(
             "narrative_form, choice_reason, beats, characters, locations, props. "
             "Each beat has exactly: beat_id, decision (keep, compress or omit), reason, "
             "qualification, illustration (BOOK_GROUNDED or INVENTED_ILLUSTRATION). "
+            "Copy each reviewed qualification exactly. Keep or compress every beat. "
             "Each character, location and prop has exactly: id, name, initial_state."
         ),
     }
@@ -3574,6 +3663,7 @@ def _evaluate_hybrid_chapter(
             "brief": brief,
             "human_semantic_review": human,
             "adaptation": treatment,
+            **({"reviewed_narration": spoken} if spoken is not None else {}),
             "response_contract": (
                 "Existing chapter connected multi-scene script JSON with top-level keys title "
                 "and scenes. Each scene has exactly: scene_id (scene-01, scene-02, ... in "
@@ -3584,10 +3674,17 @@ def _evaluate_hybrid_chapter(
                 "INVENTED_DIALOGUE; empty unless illustration_label is INVENTED_ILLUSTRATION), "
                 "beat_ids (kept or compressed beat ids), illustration_label (SOURCE_ACCOUNT or "
                 "INVENTED_ILLUSTRATION), transition, consequence. "
-                "Preserve factual meaning; paraphrase is allowed."
+                + (
+                    "Use every beat once in order. Set narration to FROM_REVIEWED_BEATS "
+                    "and dialogue to []. The host inserts reviewed_narration verbatim."
+                    if spoken is not None
+                    else "Preserve every cited qualification verbatim in the scene narration."
+                )
             ),
         },
-        lambda raw: chapter_hybrid.validate_script(raw, treatment, brief, stage_plan("script")),
+        lambda raw: chapter_hybrid.validate_script(
+            raw, treatment, brief, stage_plan("script"), spoken=spoken
+        ),
         script_completion,
     )
     summary.update(
@@ -3632,7 +3729,7 @@ def _evaluate_hybrid_chapter(
             {
                 "status": (
                     "CHAPTER_SCRIPT_READY_UNREVIEWED"
-                    if argument_origin == "ACTUAL_CPU_QWEN"
+                    if argument_origin in {"ACTUAL_CPU_QWEN", "ACTUAL_CUDA_QWEN"}
                     else "TEST_DOUBLE_CHAPTER_SCRIPT_READY_UNREVIEWED"
                 ),
                 "final_result_identity": result_key,
@@ -3640,8 +3737,18 @@ def _evaluate_hybrid_chapter(
                 "script_review": "UNREVIEWED",
             }
         )
-        retain_configured_receipt()
-        return summary
+        if not downstream:
+            retain_configured_receipt()
+            return summary
+        approval_key = verify_script_approval(script_approval, result_key)
+        evaluation._store(root, base / f"script-approval-{approval_key}.json", script_approval)
+        summary.update(
+            {
+                "script_approval_sha256": approval_key,
+                "script_result_identity": result_key,
+                "script_review": "HUMAN_ATTESTED",
+            }
+        )
     audio: list[dict[str, Any]] | None = None
     audio_origin = "NO_AUDIO"
     narration_report_key: str | None = None
@@ -3649,13 +3756,28 @@ def _evaluate_hybrid_chapter(
         if on_stage_progress is not None:
             on_stage_progress("NARRATION_IN_FLIGHT", None)
         audio, audio_origin, narration_report_key = _narrate(
-            root, script, limits, narration_producer
+            root, script, stage_plan("narration"), narration_producer
         )
+        if downstream:
+            configured_results["narration"] = "VERIFIED"
         if on_stage_progress is not None:
             on_stage_progress("NARRATION_VERIFIED", narration_report_key)
     summary["narration_report_identity"] = narration_report_key
-    times = _timings(script, limits, audio)
+    direction_plan = stage_plan("direction") if limits.direction_cpu else stage_plan("script")
+    times = _timings(script, direction_plan, audio)
     if not limits.direction_cpu:
+        if downstream:
+            summary.update(
+                {
+                    "status": "CHAPTER_NARRATION_READY_UNREVIEWED"
+                    if audio_origin == "ACTUAL_CPU_KOKORO" and argument_origin.startswith("ACTUAL_")
+                    else "TEST_DOUBLE_CHAPTER_NARRATION_READY_UNREVIEWED",
+                    "audio_provenance": audio_origin,
+                    "final_result_identity": narration_report_key,
+                }
+            )
+            retain_configured_receipt()
+            return summary
         return {**summary, "status": "AWAITING_EXPLICIT_CPU_CHAPTER_DIRECTION"}
     if on_stage_progress is not None:
         on_stage_progress("DIRECTION_IN_FLIGHT", None)
@@ -3669,18 +3791,25 @@ def _evaluate_hybrid_chapter(
             "timings": times,
             "source": {"ledger_sha256": ledger["ledger_sha256"], "brief": brief_key},
             "response_contract": (
-                "Existing timed chapter shot schema with scene links, camera, "
-                "entity states, contiguous start/end times and concrete mechanisms."
+                "Return only shots, a list in scene order. Each shot has exactly shot_id "
+                "(shot-001, shot-002, ...), scene_id, purpose, action, environment_id, "
+                "camera, transition, entity_ids, state_before and state_after (maps keyed "
+                "by those entity IDs), start_seconds and end_seconds. Cover every timing "
+                "contiguously. Start with each entity's initial_state and carry its state "
+                "forward. Show a concrete change in every scene."
             ),
         },
-        lambda raw: _direction_validate(raw, script, treatment, times, limits),
+        lambda raw: _direction_validate(raw, script, treatment, times, direction_plan),
         direction_completion,
     )
     if on_stage_progress is not None:
         on_stage_progress("DIRECTION_VERIFIED", direction_key)
     if any(origin != argument_origin for origin in (adapt_origin, script_origin, direction_origin)):
         raise ChapterStop("hybrid chapter text stages have mismatched producer provenance")
-    synthetic = argument_origin != "ACTUAL_CPU_QWEN" or audio_origin == "INJECTED_TEST_WAV"
+    synthetic = (
+        argument_origin not in {"ACTUAL_CPU_QWEN", "ACTUAL_CUDA_QWEN"}
+        or audio_origin == "INJECTED_TEST_WAV"
+    )
     final_status = (
         "TEST_DOUBLE_HYBRID_CHAPTER_TEXT_READY_UNREVIEWED"
         if synthetic
@@ -3690,6 +3819,14 @@ def _evaluate_hybrid_chapter(
     )
     record = {
         "schema": "clipper-chapter-private-preproduction-result-v2",
+        **(
+            {
+                "script_approval_sha256": summary["script_approval_sha256"],
+                "script_result_identity": summary["script_result_identity"],
+            }
+            if downstream
+            else {}
+        ),
         "chapter_scope_identity": chapter_key,
         "source_ledger_sha256": hashlib.sha256(source_bytes).hexdigest(),
         "source_boundary": verified.book.source_boundary,
@@ -3734,13 +3871,29 @@ def _evaluate_hybrid_chapter(
     }
     result_key = content_fingerprint(record)
     evaluation._store(root, base / f"chapter-result-{result_key}.json", record)
-    return {
-        **summary,
-        "status": final_status,
-        "final_result_identity": result_key,
-        "direction_identity": direction_key,
-        "direction_attempts": direction_attempts,
-        "audio_provenance": audio_origin,
-        "narration_report_identity": narration_report_key,
-        "publish_eligible": False,
-    }
+    summary.update(
+        {
+            "status": final_status,
+            "final_result_identity": result_key,
+            "direction_identity": direction_key,
+            "direction_attempts": direction_attempts,
+            "audio_provenance": audio_origin,
+            "narration_report_identity": narration_report_key,
+            "publish_eligible": False,
+        }
+    )
+    if downstream:
+        if audio is not None:
+            storyboard = {
+                "schema": "clipper-private-chapter-storyboard-v1",
+                "preproduction_identity": result_key,
+                "result": record,
+                "shots": shots["shots"],
+                "scenes": script["scenes"],
+                "publish_eligible": False,
+            }
+            board_key = content_fingerprint(storyboard)
+            evaluation._store(root, base / f"storyboard-{board_key}.json", storyboard)
+            summary["storyboard_identity"] = board_key
+        retain_configured_receipt()
+    return summary

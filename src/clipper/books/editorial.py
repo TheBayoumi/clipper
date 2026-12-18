@@ -165,17 +165,39 @@ def _beats(brief: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def plan(
-    brief: Mapping[str, Any], *, loop_question: str, total_words: int = TOTAL_WORDS
+    brief: Mapping[str, Any],
+    *,
+    loop_question: str | None,
+    total_words: int = TOTAL_WORDS,
+    source_limit: int | None = None,
 ) -> dict[str, Any]:
     """Assign each beat its narrative function, its own spans and a word budget."""
     beats = _beats(brief)
-    question = _text(loop_question, 200)
-    if not question.endswith("?"):
+    question = _text(loop_question, 200) if loop_question is not None else None
+    if question is not None and not question.endswith(("?", "؟")):
         raise EditorialStop("the loop question must be a question")
     if not MIN_TOTAL_WORDS <= total_words <= MAX_TOTAL_WORDS:
         raise EditorialStop("editorial word budget is outside the narration range")
+    if source_limit is not None:
+        total_words = min(total_words, source_limit)
     sizes = [sum(len(span["quote"].split()) for span in beat["spans"]) for beat in beats]
-    total = sum(sizes) or 1
+    # The plan is a ceiling, not a quota. Reserve a feasible minimum for
+    # every beat before spending a single extra word. Never pad a short chapter.
+    floors = [BUDGET_FLOOR] * len(beats)
+    floors[0] = HOOK_BUDGET
+    floors[-1] = max(floors[-1], len((question or "").split()) + 1)
+    if sum(floors) > total_words:
+        floors = [MIN_BEAT_WORDS] * len(beats)
+        floors[-1] = max(floors[-1], len((question or "").split()) + 1)
+    if sum(floors) > total_words or max(floors) > MAX_BEAT_WORDS:
+        raise EditorialStop("editorial budget cannot fit the beat inventory")
+    # Allocate words in proportion to span sizes, redistributing capped shares.
+    for _ in range(total_words - sum(floors)):
+        eligible = [i for i, used in enumerate(floors) if used < MAX_BEAT_WORDS]
+        if not eligible:
+            break
+        chosen = max(eligible, key=lambda i: sizes[i] / (floors[i] + 1))
+        floors[chosen] += 1
     rows: list[dict[str, Any]] = []
     for index, beat in enumerate(beats):
         if index == 0:
@@ -184,9 +206,7 @@ def plan(
             function = "payoff"
         else:
             function = "lesson" if beat["role"] == "lesson" else "setup"
-        budget = max(BUDGET_FLOOR, min(MAX_BEAT_WORDS, round(total_words * sizes[index] / total)))
-        if function == "hook":
-            budget = max(budget, HOOK_BUDGET)
+        budget = floors[index]
         rows.append(
             {
                 "beat_id": beat["beat_id"],
@@ -262,7 +282,7 @@ def _select(rows: Sequence[Mapping[str, Any]], budget: int) -> list[dict[str, An
     used = 0
     for row in sorted(rows, key=lambda item: (-int(item["priority"]), int(item["order"]))):
         words = len(str(row["text"]).split())
-        if chosen and used + words > budget:
+        if used + words > budget:
             continue
         chosen.append(dict(row))
         used += words
@@ -283,7 +303,9 @@ def _emit(chosen: Sequence[Mapping[str, Any]], function: str) -> list[dict[str, 
 def extractive(brief: Mapping[str, Any], plan_record: Mapping[str, Any]) -> dict[str, Any]:
     """Offline adapter: compose the script out of the beats' own source sentences."""
     beats = {beat["beat_id"]: beat for beat in _beats(brief)}
-    question = _text(plan_record.get("loop_question"), 200)
+    question = plan_record.get("loop_question")
+    if question is not None:
+        question = _text(question, 200)
     rows = plan_record.get("beats")
     if not isinstance(rows, list) or not rows:
         raise EditorialStop("editorial plan has no beats")
@@ -296,8 +318,10 @@ def extractive(brief: Mapping[str, Any], plan_record: Mapping[str, Any]) -> dict
             raise EditorialStop("editorial plan names a beat the brief does not have")
         function = row.get("function") if row.get("function") in _FUNCTIONS else "setup"
         budget = int(row.get("word_budget") or BUDGET_FLOOR)
+        if question and index == len(rows) - 1:
+            budget -= len(question.split())
         chosen = _emit(_select(_candidates(beat, str(function)), budget), str(function))
-        if chosen and max(len(row["text"].split()) for row in chosen) > MAX_BEAT_WORDS:
+        if not chosen or sum(len(item["text"].split()) for item in chosen) < MIN_BEAT_WORDS:
             fallback = _sentence_candidates(beat, str(function))
             chosen = _emit(_select(fallback, budget), str(function))
         if not chosen:
@@ -306,14 +330,8 @@ def extractive(brief: Mapping[str, Any], plan_record: Mapping[str, Any]) -> dict
         for position, item in enumerate(chosen):
             text = _trim_lead(str(item["text"])) if position == 0 else str(item["text"])
             segments.append({"text": text, "kind": "source", "span_id": item["span_id"]})
-        if index == len(rows) - 1:
+        if question and index == len(rows) - 1:
             segments.append({"text": question, "kind": "glue"})
-            while (
-                len([word for item in segments for word in item["text"].split()]) > MAX_BEAT_WORDS
-                and len(segments) > 2
-            ):
-                # The payoff paragraphs are the later ones, so the earliest goes first.
-                segments.pop(0)
         script_beats.append(
             {
                 "beat_id": beat["beat_id"],
@@ -419,7 +437,7 @@ def validate(
                     flag("source_unbound", beat_id, f"segment {position} is not in {span_id}")
             elif kind == "glue":
                 glue_words += count
-                if not text.rstrip().endswith("?"):
+                if not reviewed_question or not text.rstrip().endswith(("?", "؟")):
                     flag("glue_not_question", beat_id, f"segment {position} is not a question")
                 if not (index == len(plan_beats) - 1 and position == len(segments) - 1):
                     flag(
@@ -432,15 +450,19 @@ def validate(
         total_words += words
         if words < MIN_BEAT_WORDS:
             flag("beat_too_short", beat_id, f"{words} words")
+        if words > int(row["word_budget"]):
+            flag("beat_over_budget", beat_id, f"{words} words")
         if words > MAX_BEAT_WORDS:
             flag("beat_too_long", beat_id, f"{words} words")
         if index == 0:
             first = segments[0] if segments else {}
             if row.get("function") != "hook" or str(first.get("kind")) != "source":
                 flag("hook_not_source", beat_id, "the chapter must open on its own source")
-        if index == len(plan_beats) - 1:
+        if reviewed_question and index == len(plan_beats) - 1:
             last = segments[-1] if segments else {}
-            if str(last.get("kind")) != "glue" or not str(last.get("text") or "").endswith("?"):
+            if str(last.get("kind")) != "glue" or not str(last.get("text") or "").endswith(
+                ("?", "؟")
+            ):
                 flag("loop_not_closed", beat_id, "the final beat must end on a question")
             elif str(last.get("text") or "") != reviewed_question:
                 flag(
@@ -450,6 +472,8 @@ def validate(
                 )
         summary.append({"beat_id": beat_id, "function": row.get("function"), "words": words})
 
+    if total_words > min(MAX_TOTAL_WORDS, int(plan_record["total_word_budget"])):
+        flag("chapter_over_budget", "", f"{total_words} words")
     ratio = round(glue_words / total_words, 4) if total_words else 0.0
     if ratio > MAX_GLUE_RATIO:
         findings.append(

@@ -21,10 +21,9 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
-import urllib.parse
-import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 
@@ -186,18 +185,28 @@ def load_fixture(path: Path, pdf: Path) -> dict[str, object]:
 
 
 def cmd_fetch(args: argparse.Namespace) -> int:
-    manifest = json.loads(Path(args.manifest).read_text())
-    entry = next(c for c in manifest["candidates"] if c["book_id"] == args.book_id)
-    ident = entry["record_url"].rstrip("/").rsplit("/", 1)[-1]
-    url = f"https://archive.org/download/{ident}/{urllib.parse.quote(entry['filename'])}"
-    with urllib.request.urlopen(url, timeout=120) as resp:
-        data = resp.read()
-    digest = hashlib.sha256(data).hexdigest()
-    if len(data) != int(entry["expected_bytes"]) or digest != entry["expected_sha256"]:
-        print(f"source mismatch: bytes={len(data)} sha256={digest}", file=sys.stderr)
+    from clipper.books import acquisition
+
+    try:
+        entries = [
+            row
+            for row in acquisition.load_registry(Path(args.manifest))
+            if row.book_id == args.book_id and row.format == "pdf"
+        ]
+        if len(entries) != 1 or not entries[0].edition_identity or not entries[0].expected_pages:
+            raise acquisition.AcquisitionError("a unique pinned PDF edition is required")
+        edition = entries[0]
+        with tempfile.TemporaryDirectory() as temp:
+            acquired = acquisition.ArchiveAcquirer(Path(temp)).acquire(edition)
+            data = acquisition._read_pinned_artifact(edition, acquired.raw_path)
+            acquisition._private_write(Path(args.out), data)
+    except (OSError, ValueError, TypeError):
+        print("pinned PDF acquisition failed", file=sys.stderr)
         return 2
-    Path(args.out).write_bytes(data)
-    print(f"source verified: bytes={len(data)} sha256={digest} pages={entry['expected_pages']}")
+    print(
+        f"source verified: bytes={len(data)} sha256={edition.expected_sha256} "
+        f"pages={edition.expected_pages}"
+    )
     return 0
 
 

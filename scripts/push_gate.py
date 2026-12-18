@@ -33,7 +33,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote_to_bytes, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -247,12 +247,9 @@ def destination_identifier(
 ) -> str:
     """A stable, opaque identity for the destination, with nothing printable in it.
 
-    Section 4 of the design, as one table: a URL, an SSH short form with or without
-    a user, a local path (absolute or relative), and anything else as given. The kind
-    is part of the hash, so no two kinds collide, and the descriptor keeps every
-    component that can select a repository - userinfo, port, path, query, fragment -
-    because treating two repositories as one identity reuses a clearance across
-    them, while treating one repository as two only costs an extra review.
+    A local path and its absolute file URI address the same observation stream.
+    Remote transports keep every identity-bearing component. Do not infer remote
+    equivalence from a hostname, transport change or optional .git suffix.
 
     Aliases are not expanded here unless asked. Git hands the pre-push hook the
     transport URL after it has already applied `insteadOf`, so rewriting the hook's
@@ -262,10 +259,19 @@ def destination_identifier(
     """
     if expand_aliases:
         spec = _instead_of(spec, repo)
-    for kind, matches, canonicalise in FORMS:
-        if matches(spec):
-            descriptor = canonicalise(spec, repo)
-            return hashlib.sha256((kind + "\n" + descriptor).encode("utf-8")).hexdigest()
+    try:
+        if spec.startswith("file:///"):
+            # Git decodes escapes once and treats literal ? and # as filename bytes.
+            spec = os.fsdecode(unquote_to_bytes(spec[len("file://") :]))
+            if "\0" in spec:
+                raise Refusal(DESTINATION_UNREADABLE)
+        for kind, matches, canonicalise in FORMS:
+            if matches(spec):
+                descriptor = canonicalise(spec, repo)
+                raw = (kind + "\n" + descriptor).encode("utf-8", "surrogatepass")
+                return hashlib.sha256(raw).hexdigest()
+    except (OSError, ValueError, RuntimeError):
+        raise Refusal(DESTINATION_UNREADABLE) from None
     raise Refusal(DESTINATION_UNREADABLE)
 
 
@@ -675,7 +681,14 @@ def _refuse_advance(
             )
         else:
             try:
-                require_clear_after_in(data, remote_sha, "post_push", observed_at)
+                require_clear_after_in(
+                    data,
+                    remote_sha,
+                    "post_push",
+                    observed_at,
+                    destination=destination,
+                    ref=record.remote_ref,
+                )
                 checks.append("P2 checkpoint")
             except Refusal as refusal:
                 refusals.append(f"push refused: the checkpoint before this one. {refusal}")
@@ -782,7 +795,14 @@ def decide(
                 )
                 continue
             try:
-                require_clear_after_in(data, deleted_tip, "post_push", observed_at)
+                require_clear_after_in(
+                    data,
+                    deleted_tip,
+                    "post_push",
+                    observed_at,
+                    destination=destination,
+                    ref=record.remote_ref,
+                )
                 checks.append(f"P2 deletion {record.remote_ref}")
             except Refusal as refusal:
                 refusals.append(

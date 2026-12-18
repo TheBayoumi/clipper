@@ -1,5 +1,10 @@
 # Fix plan
 
+The historical status rows below reflect their individual review dates. Stage 7
+implementation is in the branch. Independent acceptance and production evidence
+remain separate. Use [the chapter runbook](BOOK_PIPELINE_CONFIG.md) for the
+current private execution and replay path.
+
 The order the review agreed, and where each item stands. Stage 1-3 were
 requalified against the reconstructed tree at a812ba56. Stage 4 has five items;
 two of them, FP-28 and FP-43, are closed.
@@ -23,7 +28,7 @@ in it.
 | 6.1 | FP-16 | Closed: the shared audio inspection reads the data chunk and holds the file to its declared length |
 | 6.2 | FP-25 | Closed: the plan's audio digest anchors the narration and the render evidence |
 | 6.3-6.12 | FP-18, FP-37, FP-21, FP-44, FP-19, FP-51, FP-38, FP-39, FP-40+41, FP-20 | Closed with the stage: see the correction below |
-| 7 | FP-14 -> FP-13 -> FP-12 -> FP-09 (review gate and push path) | Not started, 4 items |
+| 7 | FP-14 -> FP-13 -> FP-12 -> FP-09 (review gate and push path) | Implemented, independent acceptance pending |
 | Closeout | Whole-stage review, push, CI green, backup | Not started |
 
 **Stage 5 CLEAR at 5d99e82c: 0 P1, 0 P2, all three items closed and accepted.**
@@ -1282,7 +1287,8 @@ to 1.4G and `tests/test_books_selected_scope.py` went from 58 passed, 1 failed o
 "No module named 'torch'" to 59 passed.
 
 **The real-model run does not fit this environment.** `scripts/book_local_cpu_smoke.py`
-is the script-only path, and its own preflight requires 6 GiB of available RAM and
+is a synthetic smoke test. It cannot establish real chapter acceptance. Its
+preflight requires 6 GiB of available RAM and
 10 GiB of disk before it will load the pinned Qwen3-1.7B weights. This environment has
 1 GiB of RAM and 2 vCPUs, so the run would refuse at its own gate rather than fail
 obscurely - which is the right behaviour and worth knowing before anyone tries.

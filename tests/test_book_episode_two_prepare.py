@@ -236,3 +236,112 @@ def test_a_plan_that_no_longer_matches_its_fingerprint_is_refused(tmp_path: Path
 
     with pytest.raises(pilot.EpisodeTwoError, match="no longer matches its own fingerprint"):
         pilot.seal(source)
+
+
+def test_approved_chapter_locks_master_and_contiguous_wan_jobs(tmp_path):
+    from PIL import Image
+
+    base = tmp_path / "book-candidates"
+    scope = "a" * 64
+    folder = base / "chapter-evaluations" / scope
+    folder.mkdir(parents=True)
+    rate = 24000
+    source = base / "line.wav"
+    samples = b"\x04\x00" * (8 * rate)
+    pilot._pcm(source, samples)
+    voice = {
+        "scene_id": "scene-01",
+        "wav_relative_path": "line.wav",
+        "provenance": "ACTUAL_CPU_KOKORO",
+        "sha256": pilot.timeline.file_sha(source),
+        "start_sample": 0,
+        "end_sample": 8 * rate,
+    }
+    result = {
+        "audio_provenance": "ACTUAL_CPU_KOKORO",
+        "audio_records": [voice],
+        "chapter_scope_identity": scope,
+        "publish_eligible": False,
+        "script_approval_sha256": "a" * 64,
+        "text_provenances": ["ACTUAL_CPU_QWEN"] * 5,
+    }
+    board = {
+        "schema": "clipper-private-chapter-storyboard-v1",
+        "result": result,
+        "preproduction_identity": pilot.timeline.digest(result),
+        "publish_eligible": False,
+        "scenes": [
+            {
+                "scene_id": "scene-01",
+                "narration": "A synthetic example.",
+                "environment_id": "bench",
+                "dialogue": [],
+            }
+        ],
+        "shots": [
+            {
+                "shot_id": "shot-001",
+                "scene_id": "scene-01",
+                "action": "Move the latch.",
+                "camera": "fixed",
+                "start_seconds": 0,
+                "end_seconds": 8,
+            }
+        ],
+    }
+    key = pilot.timeline.digest(board)
+    path = folder / f"storyboard-{key}.json"
+    pilot.write(path, board)
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    image = frames / "shot-001.png"
+    Image.new("RGB", (1024, 1200), "navy").save(image)
+    approval = tmp_path / "approve.json"
+    review = {
+        "schema": "clipper-private-story-approval-v1",
+        "storyboard_identity": key,
+        "rights_confirmed": True,
+        "decision": "APPROVE_PRIVATE_RENDER_INPUTS",
+        "reviewer": "Synthetic test reviewer",
+        "reference_sha256": {"shot-001": pilot.timeline.file_sha(image)},
+    }
+    target = tmp_path / "job" / "source"
+    pilot.write(approval, {**review, "rights_confirmed": False})
+    with pytest.raises(pilot.EpisodeTwoError):
+        pilot.chapter_jobs(path, approval, target)
+    pilot.write(approval, review)
+    fingerprint = pilot.chapter_jobs(path, approval, target)
+    edl = pilot.load(target / "audio-locked-edl.json")
+    assert edl["fingerprint"] == fingerprint
+    assert edl["output"]["frames"] == 192 and edl["publish_eligible"] is False
+
+    def pcm(wav, expected):
+        assert pilot.timeline.file_sha(wav) == expected
+        with wave.open(str(wav), "rb") as stream:
+            return stream.readframes(stream.getnframes())
+
+    assert pcm(target / "full-kokoro.wav", edl["audio"]["sha256"]) == samples
+    assert edl["schema"] == pilot.timeline.CHAPTER_SCHEMA
+    with pytest.raises(pilot.timeline.AudioTimelineError, match="30-60"):
+        pilot.timeline.inspect_audio(target / "full-kokoro.wav")
+    matrix = pilot.load(target / "render-jobs.json")
+    assert [j["duration_seconds"] for j in matrix["jobs"]] == [4, 4]
+    assert [s["end_frame"] for s in edl["shots"]] == [96, 192]
+    assert b"".join(pcm(target / j["audio"], j["audio_sha256"]) for j in matrix["jobs"]) == samples
+    with pytest.raises(editor.AssemblyError, match="verified current-input"):
+        assemble.build_assets(target.parent)
+    brief = pilot.load(target / "brief.json")
+    pilot.write(
+        target / "brief.json", {k: v for k, v in brief.items() if k != "storyboard_identity"}
+    )
+    with pytest.raises(editor.AssemblyError, match="timeline type"):
+        assemble.build_assets(target.parent)
+    pilot.write(target / "brief.json", brief)
+    matrix["jobs"][0]["seed"] += 1
+    pilot.write(target / "render-jobs.json", matrix)
+    with pytest.raises(editor.AssemblyError, match="storyboard"):
+        assemble.build_assets(target.parent)
+    pilot._pcm(source, b"\x01\x00" * (8 * rate))
+    with pytest.raises(pilot.EpisodeTwoError, match="audio changed"):
+        pilot.chapter_jobs(path, approval, tmp_path / "bad")
+    assert not (tmp_path / "bad").exists()

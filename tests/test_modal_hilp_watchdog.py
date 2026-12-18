@@ -634,7 +634,7 @@ def test_watchdog_poll_timeout_is_the_configured_cadence(
     summary = json.loads(
         (tmp_path / "open-evidence" / "modal-spy-summary.json").read_text(encoding="utf-8")
     )
-    assert summary["budget"]["gpu_seconds"] > 0
+    assert summary["budget"]["gpu_seconds"] == pytest.approx(6.0)
 
 
 def test_watchdog_retries_exact_call_cancellation_before_marking_cancelled(
@@ -944,3 +944,19 @@ def test_the_watchdog_refuses_a_result_without_producer_inventory(
 
     with pytest.raises(RuntimeError, match="producer inventory evidence is not usable"):
         module.run(render=False)
+
+
+def test_poll_allowance_shrinks_with_each_committed_ceiling():
+    from clipper.budgets import Ceilings
+
+    module = _module()
+    ledger = module._UsageLedger(Ceilings(max_gpu_seconds=10, max_estimated_usd=1))
+    assert module.enforce_budget(ledger, 10) == 5
+    ledger.charge(3, gpu_count=2, estimated_usd_per_second=0)
+    assert module.enforce_budget(ledger, 10) == 2
+    assert module.enforce_budget(ledger, 1) == 1
+    ledger.charge(1, gpu_count=0, estimated_usd_per_second=1 - 0.000222)
+    assert module.enforce_budget(ledger, 10) == pytest.approx(0.5)
+    for remaining in (0, -1, float("nan")):
+        with pytest.raises(module.UsageCeilingExceeded):
+            module.enforce_budget(ledger, remaining)

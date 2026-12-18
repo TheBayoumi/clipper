@@ -269,3 +269,365 @@ def test_preflight_malformed_checkpoint_json_is_a_stop_not_a_crash() -> None:
     assert phase._decoded(b"[]") == {}
     assert phase._decoded(b"{not json") == {}
     assert phase._decoded(b'{"a": 1}') == {"a": 1}
+
+
+def _completed(script=False):
+    """A canonical, entirely synthetic transport fixture. No provider is called."""
+    manifest, packet = _brief()
+    inputs = phase.unpack(packet)
+    config = pipeline_plan.strict_json(inputs["config.json"])
+    bundle, section = manifest["bundle_sha256"], manifest["section_sha256"]
+    scope = "c" * 64
+    base = f"book-candidates/chapter-evaluations/{scope}"
+    encode = phase.evaluation._json_bytes
+    files = {
+        f"book-candidates/selected-scopes/{bundle}.json": inputs["selected.json"],
+        f"book-candidates/section-scopes/{section}.json": inputs["section.json"],
+    }
+
+    def artifact(stage, payload):
+        key = content_fingerprint([stage, payload])
+        path = f"book-candidates/{stage}/{key}"
+        response = json.dumps(payload)
+        digest = phase.sha(response.encode())
+        pdigest = phase.sha(encode(payload))
+        token = dict(
+            raw_sha256=digest,
+            generated_token_count=12,
+            terminal_token_id=2,
+            eos_decision="EOS_VERIFIED",
+        )
+        origin = "ACTUAL_CPU_QWEN"
+        aid = chapter._text_artifact_identity(stage, key, origin, digest, pdigest, token)
+        owner = "f" * 32
+        files[f"{path}/raw-1.json"] = encode(
+            dict(owner=owner, attempt=1, raw=response, sha256=digest)
+        )
+        files[f"{path}/started-1.json"] = encode(
+            dict(owner=owner, attempt=1, request_key=key, status="STARTED_UNRESOLVED")
+        )
+        files[f"{path}/validated.json"] = encode(
+            dict(
+                request_key=key,
+                provenance=origin,
+                contract=stage,
+                validator_contract=chapter.TEXT_ARTIFACT_CONTRACT,
+                payload=payload,
+                token_receipt=token,
+                artifact_identity=aid,
+                payload_sha256=pdigest,
+                raw_sha256=digest,
+                owner=owner,
+                attempt=1,
+            )
+        )
+        return aid
+
+    ledger = chapter_hybrid.freeze(
+        [
+            dict(
+                source_id="input",
+                kind="CANONICAL_WORK_UNIT",
+                text="test",
+                text_sha256=phase.sha(b"test"),
+            )
+        ],
+        [],
+        ["input"],
+        dict(chapter=1, selected_bundle_sha256=bundle, section_manifest_sha256=section),
+    )
+    files[f"{base}/source-ledger.json"] = encode(ledger)
+    ledger_sha = phase.sha(encode(ledger))
+    brief = dict(ledger_sha256=ledger["ledger_sha256"], beats=[{"beat_id": "beat-001"}])
+    brief["brief_sha256"] = chapter_hybrid.digest(brief)
+    bid = artifact("hybrid_reconcile", brief)
+    ids = dict(
+        chapter_scope_identity=scope,
+        selected_source_bundle_sha256=bundle,
+        section_scope_sha256=section,
+        source_ledger_sha256=ledger_sha,
+        brief_identity=bid,
+        argument_identity=artifact("hybrid_argument", {"hypothesis": "test"}),
+        audit_identities=[artifact("hybrid_audit", {"audit_id": "a001"})],
+        brief_payload_sha256=brief["brief_sha256"],
+    )
+    files["book-candidates/private-host/chapter-1-review-packet.json"] = encode(
+        dict(brief_identity=bid, source_ledger_sha256=ledger_sha, **brief)
+    )
+    status = "BRIEF_READY_UNREVIEWED"
+    if script:
+        _, _, previous, _ = _completed()
+        status = "CHAPTER_SCRIPT_READY_UNREVIEWED"
+        review = encode({"brief_artifact_identity": bid, "reviewer": "synthetic"})
+        review_sha = phase.sha(review)
+        config = pipeline_plan.template(bundle, "script")
+        for name in ("argument", "audits", "reconcile"):
+            config["stages"][name]["enabled"] = False
+        inputs.update({"review.json": review, "config.json": encode(config)})
+        manifest.update(
+            phase="script",
+            review_sha256=review_sha,
+            expected_brief_identity=bid,
+            checkpoint_sha256=phase.sha(previous),
+            configuration_sha256=content_fingerprint(config),
+        )
+        files[f"{base}/human-review-{review_sha}.json"] = encode(
+            dict(review_sha256=review_sha, review_bytes=review.decode(), review=json.loads(review))
+        )
+        ad = artifact("adaptation", dict(brief_sha256=brief["brief_sha256"], beats=brief["beats"]))
+        sid = artifact(
+            "chapter_script",
+            dict(brief_sha256=brief["brief_sha256"], scenes=[{"scene_id": i} for i in range(2)]),
+        )
+        result = dict(
+            schema="clipper-chapter-private-script-result-v1",
+            brief_key=bid,
+            argument_key=ids["argument_identity"],
+            audit_keys=ids["audit_identities"],
+            script_key=sid,
+            adaptation_key=ad,
+            scene_count=2,
+            script_review="UNREVIEWED",
+            publish_eligible=False,
+            human_review_sha256=review_sha,
+            chapter_scope_identity=scope,
+            source_ledger_sha256=ledger_sha,
+            selected_source_bundle_sha256=bundle,
+            text_provenances=["ACTUAL_CPU_QWEN"] * 4,
+        )
+        result_id = content_fingerprint(result)
+        files[f"{base}/chapter-result-{result_id}.json"] = encode(result)
+        ids.update(
+            adaptation_identity=ad,
+            script_identity=sid,
+            human_review_sha256=review_sha,
+            final_result_identity=result_id,
+        )
+
+    receipt = dict(
+        schema="clipper-configured-chapter-execution-receipt-v1",
+        configuration=config,
+        configuration_sha256=content_fingerprint(config),
+        selected_source_bundle_sha256=bundle,
+        chapter_scope_identity=scope,
+        source_ledger_sha256=ledger_sha,
+        status=status,
+        artifacts=ids,
+        publish_eligible=False,
+    )
+    rid = content_fingerprint(receipt)
+    files[f"{base}/configured-execution-{rid}.json"] = encode(receipt)
+    raw = phase.pack(files)
+    report = dict(
+        status=status,
+        owner=manifest["owner"],
+        retention="COMPLETE",
+        brief_identity=bid,
+        manifest_sha256=content_fingerprint(manifest),
+        checkpoint_sha256=phase.sha(raw),
+        checkpoint_bytes=len(raw),
+        configured_execution_receipt_identity=rid,
+        final_result_identity=ids.get("final_result_identity"),
+        publish_eligible=False,
+    )
+    return manifest, phase.pack(inputs), raw, report
+
+
+@pytest.mark.parametrize("script", [False, True])
+def test_completed_transfer_requires_every_bound_output(script):
+    run, _, raw, report = _completed(script)
+    rid = content_fingerprint(run)
+    assert private_modal.response(report, raw, run, rid)["status"] == report["status"]
+    files = phase.unpack(raw)
+    for name in files:
+        if script and name.endswith("review-packet.json"):
+            continue
+        for modified in ({k: v for k, v in files.items() if k != name}, {**files, name: b"{}"}):
+            changed = phase.pack(modified)
+            altered = dict(
+                report, checkpoint_sha256=phase.sha(changed), checkpoint_bytes=len(changed)
+            )
+            with pytest.raises(phase.PrivatePhaseError):
+                private_modal.response(altered, changed, run, rid)
+    single = phase.pack({"book-candidates/hybrid_argument/" + "a" * 64 + "/raw-1.json": b"fixture"})
+    with pytest.raises(phase.PrivatePhaseError, match="receipt"):
+        private_modal.response(
+            dict(report, checkpoint_sha256=phase.sha(single), checkpoint_bytes=len(single)),
+            single,
+            run,
+            rid,
+        )
+
+
+def test_reviewed_script_resume_validates_before_inference(monkeypatch):
+    run, packet, _, _ = _completed(True)
+    _, _, prior, _ = _completed()
+    manifest, inputs, restored = phase.preflight(run, packet, prior)
+    assert phase.pack(restored) == prior
+    assert manifest["phase"] == "script"
+    with pytest.raises(phase.PrivatePhaseError, match="review binding"):
+        phase.preflight(run, phase.pack({**inputs, "review.json": b"wrong"}), prior)
+    with pytest.raises(phase.PrivatePhaseError, match="checkpoint required"):
+        phase.preflight(run, packet, None)
+    with pytest.raises(phase.PrivatePhaseError, match="checksum"):
+        phase.preflight(run, packet, prior[:-1])
+    for fragment in ("configured-execution-", "hybrid_reconcile/"):
+        altered = phase.pack({k: v for k, v in restored.items() if fragment not in k})
+        with pytest.raises(phase.PrivatePhaseError, match="absent"):
+            phase.preflight(dict(run, checkpoint_sha256=phase.sha(altered)), packet, altered)
+
+    def stop_after_restore(*args, **kwargs):
+        assert kwargs["review_file"].read_bytes() == inputs["review.json"]
+        assert kwargs["expected_brief_identity"] == run["expected_brief_identity"]
+        assert kwargs["plan"].script_cpu and not kwargs["plan"].brief_cpu
+        raise RuntimeError("no inference in tests")
+
+    producer = Mock(side_effect=stop_after_restore)
+    monkeypatch.setattr(chapter, "evaluate_hybrid_chapter", producer)
+    report, partial = phase.execute_private_phase(
+        run, packet, prior, verified_commit=run["commit"], verified_workspace=run["workspace"]
+    )
+    producer.assert_called_once()
+    assert report["status"] == "PRIVATE_PHASE_FAILED_NO_RETRY"
+    assert "book-candidates/failed-phase.json" in phase.unpack(partial)
+
+
+def test_private_handoff_requires_every_artifact_and_replays_without_inference(
+    tmp_path, monkeypatch
+):
+    """Simulate the model only. Exercise real private storage, transport, validation and replay."""
+    from _integration_fixtures import PROFILE, Model, chapter_texts, selected_source
+
+    from clipper.books import constrained, model_profile, scripting
+    from clipper.books.configured_replay import run_sequence
+
+    for var in ("GITHUB_ACTIONS", "CODESPACES", "CLIPPER_QWEN_DEVICE"):
+        monkeypatch.delenv(var, raising=False)
+    with model_profile.use(PROFILE):
+        texts = chapter_texts()
+        _, selected, section = selected_source(tmp_path, texts)
+        model = Model(texts)
+
+        def producer(req):
+            kind = (
+                req["messages"][0]["content"]
+                .split("This request is for the ")[1]
+                .split(" step.")[0]
+            )
+            raw = model.complete(kind, req)
+            return scripting.PinnedQwenRawReceipt(
+                raw, phase.sha(raw.encode()), 55, 7, "EOS_VERIFIED"
+            )
+
+        monkeypatch.setattr(scripting, "_ORIGINAL_LOCAL_CHAPTER_COMPLETION", producer)
+        monkeypatch.setattr(scripting, "_local_chapter_completion", producer)
+        monkeypatch.setattr(scripting, "_public_book_context", lambda **kw: (None, 10000))
+        monkeypatch.setattr(scripting, "_chapter_context_tokens", lambda *a, **kw: 1000)
+        monkeypatch.setattr(
+            scripting,
+            "_chapter_prompt_encoding",
+            lambda *a, **kw: dict(
+                token_ids=[1, 2, 3],
+                tokenizer_config_sha256="a" * 64,
+                chat_template_sha256="b" * 64,
+                tokenizer_json_sha256=constrained.PINNED_TOKENIZER_SHA256,
+            ),
+        )
+        packin = {"selected.json": selected.read_bytes(), "section.json": section.read_bytes()}
+        manifest, _ = _brief(PROFILE)
+        manifest.update(
+            bundle_sha256=phase.sha(packin["selected.json"]),
+            section_sha256=phase.sha(packin["section.json"]),
+        )
+        previous = None
+        for target in ("brief", "script"):
+            config = pipeline_plan.template(selected.stem, target, PROFILE)
+            if target == "script":
+                packet = json.loads(
+                    phase.unpack(previous)[
+                        "book-candidates/private-host/chapter-1-review-packet.json"
+                    ]
+                )
+                review = packet["review_template"]
+                review["reviewer"] = "Synthetic test reviewer"
+                for row in review["unit_decisions"]:
+                    row.update(review="accept", reason="Synthetic source disposition checked")
+                for row in review["beat_decisions"]:
+                    row.update(review="support_attested", reason="Synthetic beat support checked")
+                packin["review.json"] = json.dumps(review).encode()
+                for name in ("argument", "audits", "reconcile", "human_review"):
+                    config["stages"][name]["enabled"] = False
+                manifest.update(
+                    phase="script",
+                    checkpoint_sha256=phase.sha(previous),
+                    review_sha256=phase.sha(packin["review.json"]),
+                    expected_brief_identity=packet["brief_identity"],
+                )
+            packin["config.json"] = json.dumps(config).encode()
+            manifest.update(configuration_sha256=content_fingerprint(config))
+            report, raw = phase.execute_private_phase(
+                manifest,
+                phase.pack(packin),
+                previous,
+                verified_commit=manifest["commit"],
+                verified_workspace=manifest["workspace"],
+            )
+            assert report["status"] == (
+                "BRIEF_READY_UNREVIEWED" if target == "brief" else "CHAPTER_SCRIPT_READY_UNREVIEWED"
+            )
+            checked = private_modal.response(report, raw, manifest, content_fingerprint(manifest))
+            files = phase.unpack(raw)
+            removed = set()
+            for name in files:
+                if not (
+                    name.endswith("/validated.json")
+                    or name.endswith("/raw-1.json")
+                    or "chapter-result" in name
+                    or (
+                        "configured-execution" in name
+                        and checked["configured_execution_receipt_identity"] in name
+                    )
+                ):
+                    continue
+                altered = phase.pack({k: v for k, v in files.items() if k != name})
+                fake = {
+                    **report,
+                    "checkpoint_sha256": phase.sha(altered),
+                    "checkpoint_bytes": len(altered),
+                }
+                with pytest.raises(phase.PrivatePhaseError):
+                    private_modal.response(fake, altered, manifest, content_fingerprint(manifest))
+                removed.add(name)
+            assert {"validated.json", "raw-1.json"} <= {x.split("/")[-1] for x in removed}
+            if target == "script":
+                assert any("chapter-result" in x for x in removed)
+            assert any(checked["configured_execution_receipt_identity"] in x for x in removed)
+            previous = raw
+        restore = tmp_path / "replayed"
+        restore.mkdir()
+        phase.restore(restore, phase.unpack(previous))
+        (restore / "cfg.json").write_text(json.dumps(config))
+        (restore / "review.json").write_bytes(packin["review.json"])
+        approval = {
+            "schema": "clipper-private-script-approval-v1",
+            "reviewer": "Synthetic reviewer",
+            "result_identity": checked["final_result_identity"],
+            "decision": "ACCEPT_FAITHFUL_SCRIPT",
+        }
+        (restore / "accept.json").write_text(json.dumps(approval))
+        job = {
+            "schema": "clipper-private-sequence-v1",
+            "chapters": [
+                dict(
+                    config="cfg.json",
+                    review="review.json",
+                    brief_identity=checked["brief_identity"],
+                    approval="accept.json",
+                )
+            ],
+        }
+        (restore / "job.json").write_text(json.dumps(job))
+        before = len(model.calls)
+        response = run_sequence(restore / "job.json", restore)
+        assert response["status"] == "SCRIPTS_ACCEPTED"
+        assert len(model.calls) == before

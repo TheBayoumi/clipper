@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,19 @@ def build_assets(root: Path) -> dict[str, Any]:
         raise editor.AssemblyError("video requests were built from a different plan")
     if plan.get("brief_sha256") != recorded:
         raise editor.AssemblyError("validated plan belongs to a different approved brief")
+    chapter = edl.get("schema") == timeline.CHAPTER_SCHEMA
+    if chapter != ("storyboard_identity" in brief):
+        raise editor.AssemblyError("chapter storyboard and timeline type disagree")
+    if chapter and (
+        recorded != timeline.digest({k: v for k, v in brief.items() if k != "brief_sha256"})
+        or plan_fingerprint
+        != timeline.digest({k: v for k, v in plan.items() if k != "fingerprint"})
+        or edl.get("episode_id") != brief["storyboard_identity"]
+        or edl.get("plan_sha256") != plan_fingerprint
+        or edl["shots"] != plan["shots"]
+        or renders["jobs"] != plan["render_inputs"]
+    ):
+        raise editor.AssemblyError("chapter storyboard no longer matches approved inputs")
     inputs = plan.get("render_inputs")
     if not isinstance(inputs, list) or len(inputs) != len(renders["jobs"]):
         raise editor.AssemblyError("validated plan carries no matching render inputs")
@@ -60,6 +74,17 @@ def build_assets(root: Path) -> dict[str, Any]:
         evidence = folder / "model-evidence.json"
         frame = source / "frames" / job["frame"]
         audio = source / job["audio"]
+        if chapter:
+            sid = shot["source_shot_id"]
+            if (
+                not re.fullmatch(r"shot-[0-9]{3}", sid)
+                or job["frame"] != f"{sid}.png"
+                or job["audio"] != f"shot-{index:02d}.wav"
+                or index != len(results)
+                or job["seed"] != 1842 + index
+                or timeline.file_sha(frame) != brief["approval"]["reference_sha256"][sid]
+            ):
+                raise editor.AssemblyError("chapter render inputs differ from approved references")
         if (
             not frame.is_file()
             or not audio.is_file()

@@ -156,3 +156,43 @@ def test_a_cropped_image_of_the_wrong_height_is_refused(tmp_path: Path) -> None:
 
     with pytest.raises(SystemExit, match="crop fraction"):
         bench.verified_render(out, pdf, crop=True, dpi=bench.DPI, expected_manifest_sha256=expected)
+
+
+def test_benchmark_fetches_only_the_unique_pinned_pdf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+    from types import SimpleNamespace
+
+    from clipper.books import acquisition
+
+    source = _pdf(tmp_path)
+    dest = tmp_path / "private" / "verified.pdf"
+    manifest = tmp_path / "registry.json"
+    registry = json.loads((ROOT / acquisition.REGISTRY).read_bytes())
+    pdf = next(
+        row
+        for row in registry["books"]
+        if row["book_id"] == "psychology-of-money" and row["format"] == "pdf"
+    )
+    pdf.update(expected_bytes=source.stat().st_size, expected_sha256=_sha(source), expected_pages=3)
+    manifest.write_text(json.dumps(registry))
+    args = argparse.Namespace(book_id=pdf["book_id"], manifest=manifest, out=dest)
+    seen = []
+
+    def acquire(self: object, candidate: acquisition.ReviewedCandidate) -> SimpleNamespace:
+        seen.append(candidate.filename)
+        return SimpleNamespace(raw_path=source)
+
+    monkeypatch.setattr(acquisition.ArchiveAcquirer, "acquire", acquire)
+    assert bench.cmd_fetch(args) == 0
+    assert dest.read_bytes() == source.read_bytes()
+    registry["books"].append({**pdf, "filename": "alternate.pdf"})
+    manifest.write_text(json.dumps(registry))
+    assert bench.cmd_fetch(args) == 2
+    assert seen == [pdf["filename"]]
+    registry["books"].pop()
+    pdf["expected_sha256"] = "0" * 64
+    manifest.write_text(json.dumps(registry))
+    assert bench.cmd_fetch(args) == 2
+    assert dest.read_bytes() == source.read_bytes()

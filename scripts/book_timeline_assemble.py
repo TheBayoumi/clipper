@@ -14,7 +14,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from book_audio_timeline import FPS, RATE, SCHEMA, digest, file_sha, inspect_audio
+from book_audio_timeline import CHAPTER_SCHEMA, FPS, RATE, SCHEMA, digest, file_sha, inspect_audio
 from book_shot_review import CreativeReviewError, verify_review
 
 ASSETS_SCHEMA = "clipper-shot-assets-v1"
@@ -57,7 +57,7 @@ def probe(path: Path) -> dict[str, Any]:
 
 
 def _fingerprinted(plan: dict[str, Any]) -> None:
-    if plan.get("schema") != SCHEMA:
+    if plan.get("schema") not in (SCHEMA, CHAPTER_SCHEMA):
         raise AssemblyError("unsupported audio-locked timeline")
     original = {key: value for key, value in plan.items() if key != "fingerprint"}
     if plan.get("fingerprint") != digest(original):
@@ -71,7 +71,7 @@ def _prepare(
     _fingerprinted(plan)
     if plan.get("publish_eligible") is not False:
         raise AssemblyError("publication boundary was crossed")
-    frames, audio_sha = inspect_audio(audio_path)
+    frames, audio_sha = inspect_audio(audio_path, chapter=plan["schema"] == CHAPTER_SCHEMA)
     audio = plan["audio"]
     if (
         audio.get("sha256") != audio_sha

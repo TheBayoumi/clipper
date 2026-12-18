@@ -40,7 +40,7 @@ import re
 import tempfile
 import time
 from collections.abc import Callable, Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -162,9 +162,14 @@ EFFORT_LABELS = frozenset(
 )
 REPLY_DIGEST_RE = re.compile(r"sha256:[0-9a-fA-F]{64}")
 ROW_SPEC = obj(
-    {**LEGACY_ROW_SPEC["fields"], "provenance": PROVENANCE_SPEC, "legacy": boolean()},
+    {
+        **LEGACY_ROW_SPEC["fields"],
+        "provenance": PROVENANCE_SPEC,
+        "legacy": boolean(),
+        "checkpoint": text(SHA256_RE),
+    },
     required=(*LEGACY_ROW_SPEC["required"], "provenance"),
-    optional=(*LEGACY_ROW_SPEC["optional"], "legacy"),
+    optional=(*LEGACY_ROW_SPEC["optional"], "legacy", "checkpoint"),
 )
 # The reviewers schema 2 knew. Frozen, and deliberately not REVIEWERS: the migration
 # must judge historical rows by the contract they were written under, or a reviewer
@@ -825,13 +830,64 @@ def require_clear_after(store: Path, sha: str, phase: str, observed_at: str) -> 
     require_clear_after_in(load(store), sha, phase, observed_at)
 
 
-def require_clear_after_in(data: dict[str, Any], sha: str, phase: str, observed_at: str) -> None:
+def _checkpoint(generation: dict[str, Any]) -> str:
+    fields = ("destination", "ref", "tip", "ordinal", "observed_at")
+    encoded = json.dumps([generation[k] for k in fields], separators=(",", ":"))
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def _bind_checkpoint(
+    data: dict[str, Any],
+    sha: str,
+    row: dict[str, Any],
+    destination: str | None,
+    ref: str | None,
+) -> None:
+    scoped = destination is not None or ref is not None
+    if scoped and (row["phase"] != "post_push" or destination is None or ref is None):
+        raise Refusal("post-push binding requires both destination and ref")
+    if row["phase"] != "post_push":
+        return
+    # Only one current observation can be inferred from a SHA alone. Retain
+    # unbound history for audit, but it cannot authorize a push or deletion.
+    matches = [
+        g for g in data["observations"]["generations"] if not g["closed"] and g["tip"] == sha
+    ]
+    if scoped:
+        matches = [g for g in matches if g["destination"] == destination and g["ref"] == ref]
+        if len(matches) != 1:
+            raise Refusal("post-push binding does not identify a current checkpoint")
+    if len(matches) == 1:
+        row["checkpoint"] = _checkpoint(matches[0])
+
+
+def require_clear_after_in(
+    data: dict[str, Any],
+    sha: str,
+    phase: str,
+    observed_at: str,
+    *,
+    destination: str | None = None,
+    ref: str | None = None,
+) -> None:
     """P2's clearance test, on data already in a transaction."""
     _require_known_reviewers()
     if not SHA_RE.fullmatch(sha):
         raise Refusal("is not a full 40-character commit SHA", sha=sha)
     threshold = instant(observed_at, where=f"the observation of {sha}")
     now = datetime.now(UTC)
+    binding = None
+    if destination is not None or ref is not None:
+        if destination is None or ref is None:
+            raise Refusal("checkpoint requires both destination and ref")
+        generation = current_generation(data, destination, ref)
+        if (
+            generation is None
+            or generation["tip"] != sha
+            or generation["observed_at"] != observed_at
+        ):
+            raise Refusal("checkpoint observation has changed")
+        binding = _checkpoint(generation)
     absent: list[str] = []
     for reviewer in REQUIRED_REVIEWERS:
         entry = data.get("verdicts", {}).get(sha, {})
@@ -840,6 +896,14 @@ def require_clear_after_in(data: dict[str, Any], sha: str, phase: str, observed_
             for row in (entry.get("verdicts", {}).get(reviewer) or [])
             if row.get("phase") == phase
             and threshold < instant(row.get("recorded_at"), where=f"{sha}/{reviewer}") <= now
+            and (
+                binding is None
+                or row["verdict"] == "NOT CLEAR"
+                or (
+                    row.get("checkpoint") == binding
+                    and instant(row["recorded_at"], where="checkpoint") >= now - timedelta(hours=4)
+                )
+            )
         ]
         newest = latest(rows, where=f"{sha}/{reviewer}")
         if newest is None or newest["verdict"] != "CLEAR":
@@ -864,6 +928,8 @@ def record(
     *,
     provenance: dict[str, str],
     phase: str = "pre_push",
+    checkpoint_destination: str | None = None,
+    checkpoint_ref: str | None = None,
 ) -> dict[str, Any]:
     """Record one reviewer's verdict for one commit, in one transaction."""
     if not SHA_RE.fullmatch(sha):
@@ -889,6 +955,7 @@ def record(
     _validate_provenance(sha, reviewer, row)
     row["provenance"] = dict(provenance)
     with transaction(store) as data:
+        _bind_checkpoint(data, sha, row, checkpoint_destination, checkpoint_ref)
         entry = data["verdicts"].setdefault(sha, {"sha": sha, "verdicts": {}})
         entry["verdicts"].setdefault(reviewer, []).append(row)
     return row
@@ -951,7 +1018,8 @@ def observe_generation(
                 generation["receipts"][reported_tip] = generation["observed_at"]
             generations.append(generation)
             return generation
-        if current.get("tip") == reported_tip:
+        last_report = next(g for g in reversed(generations) if g["ref"] == ref)
+        if current.get("tip") == reported_tip and last_report is current:
             return current
         current["closed"] = True
         ordinal = current["ordinal"] + 1
@@ -1253,6 +1321,7 @@ def record_range(
                 "range": f"{base}..{tip}",
                 "provenance": dict(provenance),
             }
+            _bind_checkpoint(data, sha, row, None, None)
             entry = data["verdicts"].setdefault(sha, {"sha": sha, "verdicts": {}})
             entry["verdicts"].setdefault(reviewer, []).append(row)
     return commits
@@ -1286,6 +1355,8 @@ def main(argv: list[str] | None = None) -> int:
     rec.add_argument("--reviewer", required=True, choices=sorted(REVIEWERS))
     rec.add_argument("--verdict", required=True, choices=VERDICTS)
     rec.add_argument("--source", required=True)
+    rec.add_argument("--checkpoint-destination", help="post-push destination SHA-256")
+    rec.add_argument("--checkpoint-ref", help="full post-push destination ref")
     rec.add_argument("--provenance", required=True, help="JSON object with all seven fields")
     rec.add_argument("--phase", default="pre_push", choices=PHASES)
 
@@ -1327,6 +1398,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.source,
                 provenance=provenance,
                 phase=args.phase,
+                checkpoint_destination=args.checkpoint_destination,
+                checkpoint_ref=args.checkpoint_ref,
             )
             print(f"recorded {args.reviewer}={row['verdict']} for {args.sha}")
             return 0

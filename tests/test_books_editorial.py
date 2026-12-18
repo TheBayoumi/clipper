@@ -232,3 +232,91 @@ def test_extractive_cuts_a_paragraph_that_cannot_fit_a_beat() -> None:
     words = sum(len(item["text"].split()) for item in beat["segments"])
     assert words <= ed.MAX_BEAT_WORDS
     assert "beat_too_long" not in [finding["code"] for finding in report["findings"]]
+
+
+def test_shares_and_spoken_paragraphs_never_overrun_chapter_budget():
+    brief = {
+        "beats": [
+            {"beat_id": f"beat-{i:03}", "spans": [{"id": str(i), "quote": LONG * 2}]}
+            for i in range(13)
+        ]
+    }
+    plan = ed.plan(brief, loop_question="Which choices would you change?")
+    assert sum(row["word_budget"] for row in plan["beats"]) <= 900
+    script = ed.extractive(brief, plan)
+    assert ed.validate(script, brief, plan)["passed"]
+    assert script["word_count"] <= 900
+    for beat in script["beats"]:
+        beat["segments"].insert(0, beat["segments"][0])
+    result = ed.validate(script, brief, plan)
+    assert {"beat_over_budget", "chapter_over_budget"} <= {r["code"] for r in result["findings"]}
+
+
+def test_statement_rewrite_does_not_invent_an_ending():
+    brief = _brief()
+    plan = ed.plan(brief, loop_question=None)
+    script = ed.extractive(brief, plan)
+    assert ed.validate(script, brief, plan)["passed"]
+    assert all(s["kind"] == "source" for b in script["beats"] for s in b["segments"])
+
+
+def test_unsplittable_paragraph_or_impossible_budget_fails_closed():
+    brief = _brief()
+    plan = _plan(brief)
+    brief["beats"][0]["spans"][0]["quote"] = "single " * 200
+    with pytest.raises(ed.EditorialStop):
+        ed.extractive(brief, plan)
+    brief["beats"] *= 11
+    with pytest.raises(ed.EditorialStop, match="cannot fit"):
+        ed.plan(brief, loop_question=None)
+
+
+@pytest.mark.parametrize(
+    "beat",
+    [
+        None,
+        {},
+        {"beat_id": "a", "spans": []},
+        {"beat_id": "a", "spans": [None]},
+        {"beat_id": "a", "spans": [{"id": "q", "quote": " "}]},
+    ],
+)
+def test_malformed_evidence_cannot_be_planned(beat):
+    with pytest.raises(ed.EditorialStop):
+        ed.plan({"beats": [beat]}, loop_question=None)
+
+
+@pytest.mark.parametrize("plan", [{}, {"beats": [None]}, {"beats": [{"beat_id": "unrelated"}]}])
+def test_unbound_plan_cannot_generate_or_validate_a_script(plan):
+    with pytest.raises(ed.EditorialStop):
+        ed.extractive(_brief(), plan)
+    with pytest.raises(ed.EditorialStop):
+        ed.validate({"beats": []}, _brief(), plan)
+
+
+def test_spoken_segments_require_well_formed_beats():
+    for script in ({}, {"beats": [None]}):
+        with pytest.raises(ed.EditorialStop):
+            ed._spoken(script)
+    with pytest.raises(ed.EditorialStop):
+        ed.validate({}, _brief(), _plan())
+
+
+def test_narration_candidates_keep_source_prose_and_drop_equations():
+    brief = _brief()
+    del brief["brief_sha256"]
+    assert _plan(brief)["brief_sha256"] == ed._sha256(brief)
+    assert ed._clean("* " + LONG) == LONG
+    assert not ed._speakable("short heading")
+    assert not ed._speakable("Here is an equation for the daily cost = extra time")
+    assert ed._trim_lead("However, " + LONG) == LONG
+    assert ed._trim_lead("However, the team") == "However, the team"
+    for role in ("hook", "lesson", "payoff"):
+        rows = ed._sentence_candidates(brief["beats"][0], role)
+        assert len(rows) > 1
+        assert all(row["text"] in LONG and row["span_id"] == "s0001" for row in rows)
+        assert (
+            rows[0]["priority"] >= rows[-1]["priority"]
+            if role != "payoff"
+            else rows[0]["priority"] < rows[-1]["priority"]
+        )

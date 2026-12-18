@@ -9,12 +9,10 @@ name: Book OCR opener benchmark
 
 on:
   workflow_dispatch:
-  push:
-    branches: ["review/unified-tts-cleanup"]
-    paths:
-      - ".github/workflows/ocr-opener-benchmark.yml"
-      - "scripts/ocr_opener_benchmark.py"
-      - "tests/fixtures/ocr_opener_expected.json"
+
+# The benchmark fetches book bytes. Never start it on a branch update.
+env:
+  PYTHONPATH: src
 
 permissions:
   contents: read

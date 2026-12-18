@@ -255,7 +255,7 @@ def check_brief(
     )
 
     final = beats[-1]
-    last_unit = max(final["spans"], key=lambda s: order[uid(s)])["id"]
+    last_unit = uid(max(final["spans"], key=lambda s: order[uid(s)]))
     bad = []
     if hybrid._anchor_spine(by_id[last_unit]) != main_spine:
         bad.append("final beat ends on a unit outside the main text")
@@ -341,6 +341,8 @@ def check_brief(
 
     bad = []
     loop_units = [c["id"] for c in coverage if c.get("beat_role") == "loop" and c["id"] in kept]
+    if loop_policy == "required" and not (brief.get("loop_in_final") and loop_units):
+        bad.append("required ending has no retained final loop")
     if brief.get("loop_in_final") and loop_units:
         final_units = {uid(s) for s in final["spans"]}
         loop_here = [u for u in loop_units if u in final_units]

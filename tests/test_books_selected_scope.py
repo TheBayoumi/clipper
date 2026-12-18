@@ -939,3 +939,201 @@ def test_selected_legacy_mining_preserves_attempt_identity_across_cold_to_warm_l
         persisted = json.loads(stage_path.read_bytes())
         assert persisted["attempt_count"] == 1
     assert Path(first["progress_path"]).is_file()
+
+
+def test_verified_contents_maps_spine_ranges_and_excludes_back_matter(tmp_path: Path) -> None:
+    runner, acquired, _ = ingested(
+        tmp_path,
+        with_image=False,
+        chapter_blocks=(
+            ["CHAPTER 1", "First Trial", "The first worker ran a trial before lunch."],
+            ["The worker repeated that same procedure after lunch."],
+            ["2. Next Trial", "The second procedure used a different tool."],
+        ),
+    )
+    book = acquired.book
+    ids = [s.chapter_id for s in book.sections]
+    contents = {
+        "source_sha256": book.source.content_sha256,
+        "chapters": [
+            {"number": 1, "title": "First Trial"},
+            {"number": 2, "title": "Next Trial"},
+        ],
+        "end_before": "END_OF_BOOK",
+    }
+    assert selected_scope.chapter_map(book, contents)["chapters"] == [ids[:2], ids[2:]]
+    first = {**contents, "chapters": contents["chapters"][:1], "end_before": ids[2]}
+    assert selected_scope.chapter_map(book, first)["chapters"] == [ids[:2]]
+    manifest = tmp_path / "contents.json"
+    manifest.write_text(json.dumps(contents))
+    bundle, sha = selected_scope.export_chapter(
+        runner,
+        acquired.analysis_ref_path,
+        chapter_number=1,
+        contents=manifest,
+    )
+    assert json.loads(bundle.read_bytes())["chapter_section_ids"] == ids[:2]
+    (report,) = (runner.root / "book-candidates/chapter-maps").glob("*.json")
+    assert json.loads(report.read_bytes())["bundle_sha256"] == sha
+    assert not any(text in report.read_text() for text in ("First Trial", "Next Trial"))
+    for override in (
+        {"source_sha256": "b" * 64},
+        {"end_before": "unknown"},
+        {"chapters": []},
+        {"chapters": [{"number": 2, "title": "Next Trial"}]},
+        {"chapters": [{"number": 1, "title": "Missing"}]},
+        {"chapters": [{"number": 1, "title": "One"}, {"number": 2, "title": "One"}]},
+    ):
+        with pytest.raises(selected_scope.SelectedSourceStop):
+            selected_scope.chapter_map(book, {**contents, **override})
+    with pytest.raises(selected_scope.SelectedSourceStop):
+        selected_scope.export_chapter(
+            runner, acquired.analysis_ref_path, chapter_number=3, contents=manifest
+        )
+
+
+def test_opener_ocr_is_identity_bound_and_never_rewrites_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    import fitz
+
+    from clipper.books import faithful
+    from clipper.books.contracts import OCRIdentity, SourceBlock
+
+    _, acquired, _ = ingested(tmp_path, with_image=False, paragraphs=8)
+    pdf = tmp_path / "book.pdf"
+    with fitz.open() as doc:
+        doc.new_page()
+        doc.new_page()
+        doc.save(pdf)
+    digest = hashlib.sha256(pdf.read_bytes()).hexdigest()
+    book = replace(
+        acquired.book,
+        source=replace(acquired.book.source, format="pdf", content_sha256=digest),
+        blocks=(
+            SourceBlock("p1", "page-0001", "p1", "image", ""),
+            SourceBlock("p2", "page-0002", "p2", "pdf_text", "Second Trial"),
+        ),
+    )
+    contents = {
+        "source_sha256": digest,
+        "end_before": "END_OF_BOOK",
+        "chapters": [{"number": 1, "title": "First Trial"}, {"number": 2, "title": "Second Trial"}],
+    }
+    monkeypatch.setattr(
+        faithful, "tesseract_identity", lambda: OCRIdentity("local-tesseract", "1" * 64, ())
+    )
+    seen = []
+
+    def ocr(image: bytes, media: str) -> str:
+        assert image.startswith(b"\x89PNG") and media == "image/png"
+        seen.append(True)
+        return "1\\nFirst Trial".replace("\\n", "\n")
+
+    monkeypatch.setattr(faithful, "cpu_tesseract", ocr)
+    with pytest.raises(selected_scope.SelectedSourceStop, match="missing"):
+        selected_scope.chapter_map(book, contents)
+    mapped = selected_scope.chapter_map(book, contents, opener_pdf=pdf)
+    assert seen == [True]
+    assert mapped["chapters"] == [["page-0001"], ["page-0002"]]
+    assert mapped["openers"]["page-0001"]["origin"] == "ocr"
+    assert mapped["ocr_identity_sha256"] and book.blocks[0].text == ""
+    monkeypatch.setattr(faithful, "cpu_tesseract", lambda *_: "Second Trial")
+    with pytest.raises(selected_scope.SelectedSourceStop, match="conflicting"):
+        selected_scope.chapter_map(book, contents, opener_pdf=pdf)
+    pdf.write_bytes(b"wrong")
+    with pytest.raises(selected_scope.SelectedSourceStop, match="exact"):
+        selected_scope.chapter_map(book, contents, opener_pdf=pdf)
+
+
+def test_private_sequence_pauses_replays_and_requires_human_acceptance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from clipper.books import configured_replay as flow
+    from clipper.books import pipeline_plan
+
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("CODESPACES", raising=False)
+    runner, selected, _ = _bundle(tmp_path)
+    root = runner.root
+    config = pipeline_plan.template(selected.stem)
+    (root / "config.json").write_text(json.dumps(config))
+    job = root / "queue.json"
+    row = {"config": "config.json", "brief_identity": None, "review": None, "approval": None}
+    calls = []
+    stages = ("argument", "audits", "reconcile", "adaptation", "script")
+    brief_id, result_id = "b" * 64, "c" * 64
+
+    def evaluate(runner, bundle, scope, *, pipeline_config, plan, **kwargs):
+        assert bundle == selected and scope.is_file()
+        (target,) = pipeline_config["targets"]
+        enabled = [s for s in stages if pipeline_config["stages"][s]["enabled"]]
+        calls.append((target, enabled))
+        if target == "brief":
+            return {"brief_identity": brief_id}
+        if target == "preproduction":
+            assert not enabled and plan.kokoro_cpu and plan.direction_cpu
+            assert kwargs["script_approval"]["result_identity"] == result_id
+            return {
+                "status": "CHAPTER_PREPRODUCTION_READY_UNREVIEWED",
+                "final_result_identity": "e" * 64,
+                "storyboard_identity": "1" * 64,
+            }
+        assert kwargs["expected_brief_identity"] == brief_id
+        return {
+            "final_result_identity": result_id,
+            "script_identity": "d" * 64,
+            "status": "CHAPTER_SCRIPT_READY_UNREVIEWED",
+            "configured_stage_results": dict.fromkeys(stages, "REUSED"),
+            "configured_execution_receipt_identity": "a" * 64,
+        }
+
+    monkeypatch.setattr(flow.chapter, "evaluate_hybrid_chapter", evaluate)
+    monkeypatch.setattr(flow.chapter_host, "_hybrid_review_packet", lambda *args: None)
+
+    def run(*, copies=1, allow=True, media=False):
+        job.write_text(
+            json.dumps({"schema": "clipper-private-sequence-v1", "chapters": [row] * copies})
+        )
+        return flow.run_sequence(job, root, allow_local_inference=allow, allow_preproduction=media)
+
+    assert run()["status"] == "AWAITING_BRIEF_REVIEW"
+    assert calls.pop() == ("brief", list(stages[:3]))
+    row.update(review="review.json", brief_identity=brief_id)
+    assert run()["status"] == "AWAITING_SCRIPT_REVIEW"
+    assert calls.pop() == ("script", ["adaptation", "script"])
+    row.update(approval="approval.json")
+    approval = {
+        "schema": "clipper-private-script-approval-v1",
+        "reviewer": "Human",
+        "result_identity": "9" * 64,
+        "decision": "ACCEPT_FAITHFUL_SCRIPT",
+    }
+    (root / "approval.json").write_text(json.dumps(approval))
+    with pytest.raises(chapter.ChapterReviewPending):
+        run()
+    approval["result_identity"] = result_id
+    (root / "approval.json").write_text(json.dumps(approval))
+    result = run(allow=False)
+    assert result["status"] == "SCRIPTS_ACCEPTED" and result["publish_eligible"] is False
+    assert calls[-1] == ("script", [])
+    assert run(media=True)["status"] == "AWAITING_STORY_REVIEW"
+    assert calls[-2:] == [("script", []), ("preproduction", [])]
+    with pytest.raises(chapter.ChapterStop, match="increasing"):
+        run(copies=2)
+    with pytest.raises(chapter.ChapterHostBlocked):
+        run(media=True, allow=False)
+    with pytest.raises(chapter.ChapterStop, match="invalid private sequence"):
+        run(copies=0)
+    for path in ("../parent", "/absolute", None):
+        with pytest.raises(chapter.ChapterStop):
+            flow._job_file(root, path)
+    row["review"] = None
+    with pytest.raises(chapter.ChapterReviewPending):
+        run()
+    row.pop("config")
+    with pytest.raises(chapter.ChapterStop, match="chapter job"):
+        run()

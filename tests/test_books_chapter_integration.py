@@ -175,6 +175,69 @@ def test_constrained_chapter_review_script_and_exact_replay(tmp_path: Path) -> N
     assert cached["final_result_identity"] == resumed["final_result_identity"]
     assert path.read_bytes() == before
     assert stages(model) == call_order
+    assert resumed["narration_status"] == "APPLIED"
+    assert resumed["brief_acceptance_sha256"]
+    _check_preproduction(source, model, waiting, review_file, resumed)
+
+
+def _check_preproduction(source, model, waiting, review_file, resumed):
+    from public_book_fixture_support import _hybrid_wav
+
+    from clipper.books import pipeline_plan
+
+    approved = {
+        "schema": "clipper-private-script-approval-v1",
+        "reviewer": "Synthetic human",
+        "decision": "ACCEPT_FAITHFUL_SCRIPT",
+        "result_identity": resumed["final_result_identity"],
+    }
+    wav_calls = []
+
+    def voice(text, name):
+        wav_calls.append(text)
+        return _hybrid_wav(text, name)
+
+    def run(target, approval):
+        config = pipeline_plan.template(source[1].stem, target, model_profile.active().name)
+        for stage in ("argument", "audits", "reconcile", "human_review", "adaptation", "script"):
+            config["stages"][stage]["enabled"] = False
+        return chapter.evaluate_hybrid_chapter(
+            *source,
+            review_file=review_file,
+            expected_brief_identity=waiting["brief_identity"],
+            pipeline_config=config,
+            script_approval=approval,
+            plan=chapter.ChapterPlan(
+                kokoro_cpu=target != "direction", direction_cpu=target != "narration"
+            ),
+            argument_completion=lambda req: model.complete("argument", req),
+            audit_completion=lambda req: model.complete("audit", req),
+            reconcile_completion=lambda req: model.complete("reconcile", req),
+            adaptation_completion=lambda req: model.complete("adaptation", req),
+            script_completion=lambda req: model.complete("chapter_script", req),
+            direction_completion=lambda req: model.complete("chapter_direction", req),
+            narration_producer=voice,
+            token_counter=lambda _: 1200,
+        )
+
+    calls = stages(model)
+    with pytest.raises(chapter.ChapterStop):
+        run("preproduction", None)
+    with pytest.raises(chapter.ChapterReviewPending):
+        run("preproduction", {**approved, "result_identity": "a" * 64})
+    assert not wav_calls and stages(model) == calls
+    sound = run("narration", approved)
+    assert sound["status"] == "TEST_DOUBLE_CHAPTER_NARRATION_READY_UNREVIEWED"
+    assert len(wav_calls) == 3
+    result = run("preproduction", approved)
+    assert result["script_result_identity"] == resumed["final_result_identity"]
+    assert result["narration_report_identity"] == sound["narration_report_identity"]
+    assert result["configured_stage_results"]["direction"] == "RAN"
+    assert result["publish_eligible"] is False
+    replayed = run("preproduction", approved)
+    assert replayed["final_result_identity"] == result["final_result_identity"]
+    assert replayed["configured_stage_results"]["direction"] == "REUSED"
+    assert len(wav_calls) == 3 and stages(model) == [*calls, "chapter_direction"]
 
 
 def stages(model: Model) -> list[str]:
@@ -290,24 +353,8 @@ def test_invalid_audit_stops_before_reconciliation(tmp_path: Path, case: str, me
         ("empty_argument", "missing or oversized editorial text"),
         ("omitted_evidence", "no narratable supporting spans"),
         ("oversize", "invalid bounded raw output"),
-        pytest.param(
-            "omitted_target",
-            "host-omitted unit",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=pytest.fail.Exception,
-                reason="Constrained reconciliation intentionally discards host-omitted targets",
-            ),
-        ),
-        pytest.param(
-            "unknown_resolution",
-            "unknown audit disagreement",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=pytest.fail.Exception,
-                reason="Constrained reconciliation intentionally discards non-disputed resolutions",
-            ),
-        ),
+        ("omitted_target", "host-omitted unit"),
+        ("unknown_resolution", "unknown audit disagreement"),
     ],
 )
 def test_invalid_proposal_stops_before_chunks(tmp_path: Path, case: str, message: str) -> None:
@@ -357,15 +404,7 @@ def test_invalid_proposal_stops_before_chunks(tmp_path: Path, case: str, message
         ("truncated", "not valid JSON"),
         ("fenced", "not valid JSON"),
         ("wrapped", "not valid JSON"),
-        pytest.param(
-            "duplicate",
-            "duplicate beat",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=pytest.fail.Exception,
-                reason="Chunk normalization intentionally selects the first duplicate",
-            ),
-        ),
+        ("duplicate", "duplicate beat"),
     ],
 )
 def test_chunk_retries_exhaust_without_later_calls(tmp_path: Path, case: str, message: str) -> None:
@@ -460,15 +499,7 @@ def test_a_later_chunk_records_its_own_number(tmp_path: Path) -> None:
         (8, False),
         (11, False),
         (16, False),
-        pytest.param(
-            16,
-            True,
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=pytest.fail.Exception,
-                reason="Chunk normalization intentionally discards surplus rows with other IDs",
-            ),
-        ),
+        (16, True),
     ],
 )
 def test_wrong_fourteen_beat_reply_recovers_with_chunk_feedback(

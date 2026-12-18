@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA = "clipper-audio-locked-edl-v1"
+CHAPTER_SCHEMA = "clipper-chapter-audio-locked-edl-v1"
 RATE = 24_000
 FPS = 24
 VOICE_MODEL = "hexgrad/Kokoro-82M"
@@ -40,7 +41,7 @@ def file_sha(path: Path) -> str:
     return hash_value.hexdigest()
 
 
-def inspect_audio(path: Path) -> tuple[int, str]:
+def inspect_audio(path: Path, *, chapter: bool = False) -> tuple[int, str]:
     try:
         with wave.open(str(path), "rb") as reader:
             if (
@@ -51,6 +52,8 @@ def inspect_audio(path: Path) -> tuple[int, str]:
             ):
                 raise AudioTimelineError("full narration must be PCM16 mono 24 kHz")
             frames = reader.getnframes()
+            if chapter and not 1 <= frames / RATE <= 900:
+                raise AudioTimelineError("chapter exceeds the narration duration budget")
             # FP-16: the header is a claim about how many frames follow. Read the
             # data chunk and hold the file to it, because every consumer of this
             # inspection trusts the count it returns.
@@ -64,7 +67,7 @@ def inspect_audio(path: Path) -> tuple[int, str]:
                 )
     except (OSError, EOFError, wave.Error) as exc:
         raise AudioTimelineError("cannot read original Kokoro narration") from exc
-    if not 30 <= frames / RATE <= 60:
+    if not chapter and not 30 <= frames / RATE <= 60:
         raise AudioTimelineError("real narration must last 30-60 seconds")
     return frames, file_sha(path)
 

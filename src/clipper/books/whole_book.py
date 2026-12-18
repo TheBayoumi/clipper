@@ -59,7 +59,7 @@ def _local_generation() -> dict[str, object]:
         **profile.sampling,
         **profile.template_kwargs,
         "dtype": "auto",
-        "device": "cpu",
+        "device": scripting._qwen_device(),
         "cpu_threads_max": 4,
     }
 

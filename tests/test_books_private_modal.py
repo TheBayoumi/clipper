@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, Mock
 
 import pytest
-from test_books_private_phase import _brief
+from test_books_private_phase import _brief, _completed
 
 from clipper.books import private_modal, private_phase
 from clipper.stage_contracts import content_fingerprint
@@ -81,20 +81,7 @@ def test_dispatch_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fau
     manifest, packet = _brief()
     identity = content_fingerprint(manifest)
     output = tmp_path / "result.bin"
-    raw = private_phase.pack(
-        {"book-candidates/hybrid_argument/" + "a" * 64 + "/raw-1.json": b"fixture"}
-    )
-    report = {
-        "status": "BRIEF_READY_UNREVIEWED",
-        "manifest_sha256": identity,
-        "owner": manifest["owner"],
-        "checkpoint_bytes": len(raw),
-        "checkpoint_sha256": private_phase.sha(raw),
-        "retention": "COMPLETE",
-        "brief_identity": "a" * 64,
-        "configured_execution_receipt_identity": "b" * 64,
-        "publish_eligible": False,
-    }
+    _, _, raw, report = _completed()
     if fault == "owner":
         report["owner"] = "c" * 64
     elif fault == "digest":

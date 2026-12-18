@@ -267,7 +267,12 @@ def _injected_hybrid_response(kind: str, request: dict[str, object]) -> str:
                     {
                         "beat_id": f"beat-{index:03d}",
                         "spans": [
-                            {"id": entry[0], "start": 0, "end": 10, "role": "ASSERTION"}
+                            {
+                                "id": entry[0],
+                                "start": 0,
+                                "end": min(len(entry[-1]), 700),
+                                "role": "ASSERTION",
+                            }
                             for entry in group
                         ],
                         "meaning": "A source-grounded, still unreviewed argument.",
@@ -295,7 +300,7 @@ def _hybrid_creative_output(kind: str, request: dict[str, object]) -> str:
                         "beat_id": beat["beat_id"],
                         "decision": "keep",
                         "reason": "Retain the source-grounded link to the whole argument.",
-                        "qualification": "A faithful paraphrase that omits literal source terms.",
+                        "qualification": beat["qualification"],
                         "illustration": "INVENTED_ILLUSTRATION",
                     }
                     for beat in data["brief"]["beats"]
@@ -334,18 +339,26 @@ def _hybrid_creative_output(kind: str, request: dict[str, object]) -> str:
             "might require additional verification."
         )
         scenes = []
-        for index in range(3):
+        fixed = "reviewed_narration" in data
+        count = min(3, len(beat_ids)) if fixed else 3
+        for index in range(count):
+            ids = (
+                beat_ids[index * len(beat_ids) // count : (index + 1) * len(beat_ids) // count]
+                if fixed
+                else [beat_ids[index % len(beat_ids)]]
+            )
+            qualification = data["adaptation"]["reviewed_qualification_by_beat"][ids[0]]
             scenes.append(
                 {
                     "scene_id": f"scene-{index + 1:02d}",
                     "previous_id": f"scene-{index:02d}" if index else None,
-                    "next_id": f"scene-{index + 2:02d}" if index < 2 else None,
+                    "next_id": f"scene-{index + 2:02d}" if index < count - 1 else None,
                     "purpose": "Show one limited example and connect it to the next claim.",
                     "action": "The worker marks a revised step on the checklist.",
                     "environment_id": "workroom",
-                    "narration": narration,
+                    "narration": "FROM_REVIEWED_BEATS" if fixed else f"{narration} {qualification}",
                     "dialogue": [],
-                    "beat_ids": [beat_ids[index % len(beat_ids)]],
+                    "beat_ids": ids,
                     "illustration_label": "INVENTED_ILLUSTRATION",
                     "transition": "The prior observation motivates the next test.",
                     "consequence": "The next step changes without asserting universal proof.",

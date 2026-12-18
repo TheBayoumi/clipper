@@ -7,8 +7,11 @@ GPU render is a separate workflow job gated by these artifacts.
 from __future__ import annotations
 
 import argparse
+import io
 import json
+import math
 import re
+import tempfile
 import wave
 from pathlib import Path
 from typing import Any
@@ -457,15 +460,190 @@ def seal(target: Path) -> None:
     )
 
 
+def _pcm(output: Path, samples: bytes) -> None:
+    with wave.open(str(output), "wb") as wav:
+        wav.setparams((1, 2, timeline.RATE, 0, "NONE", "not compressed"))
+        wav.writeframes(samples)
+
+
+def chapter_jobs(board_path: Path, approval_path: Path, target: Path) -> str:
+    """Prepare private, audio-locked Wan inputs from approved configured preproduction."""
+    from wan_shot_contract import MAX_AUDIO_SECONDS, inspect_image
+
+    from clipper.books import evaluation, narration, pipeline_plan
+
+    board = pipeline_plan.strict_json(evaluation._read(board_path, 4_000_000))
+    approval = pipeline_plan.strict_json(evaluation._read(approval_path, 100_000))
+    board_id = timeline.digest(board)
+    result = board["result"]
+    refs = approval.get("reference_sha256")
+    if (
+        board.get("schema") != "clipper-private-chapter-storyboard-v1"
+        or board.get("publish_eligible") is not False
+        or result.get("publish_eligible") is not False
+        or board.get("preproduction_identity") != timeline.digest(result)
+        or not pipeline_plan.is_digest(result.get("script_approval_sha256"))
+        or result.get("text_provenances") != ["ACTUAL_CPU_QWEN"] * 5
+        or result.get("audio_provenance") != "ACTUAL_CPU_KOKORO"
+        or approval.get("schema") != "clipper-private-story-approval-v1"
+        or approval.get("decision") != "APPROVE_PRIVATE_RENDER_INPUTS"
+        or approval.get("storyboard_identity") != board_id
+        or not isinstance(approval.get("reviewer"), str)
+        or not approval["reviewer"].strip()
+        or approval.get("rights_confirmed") is not True
+        or not isinstance(refs, dict)
+        or set(refs) != {shot["shot_id"] for shot in board["shots"]}
+        or board_path.name != f"storyboard-{board_id}.json"
+        or not 1 <= len(board["shots"]) <= 80
+        or target.exists()
+    ):
+        raise EpisodeTwoError("approved, unpublished private storyboard and fresh target required")
+    base = board_path.resolve().parents[2]
+    if (
+        base.name != "book-candidates"
+        or board_path.parent.name != result["chapter_scope_identity"]
+        or board_path.parent.parent.name != "chapter-evaluations"
+    ):
+        raise EpisodeTwoError("storyboard is outside its chapter scope")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as sandbox:
+        out = Path(sandbox) / "source"
+        out.mkdir(mode=0o700)
+        (out / "frames").mkdir(mode=0o700)
+        audio = bytearray()
+        boundaries = {}
+        for scene, item in zip(board["scenes"], result["audio_records"], strict=True):
+            source = base / item["wav_relative_path"]
+            if (
+                not source.resolve().is_relative_to(base)
+                or source.resolve() != source
+                or item["scene_id"] != scene["scene_id"]
+                or scene["dialogue"]
+                or item["start_sample"] * 2 != len(audio)
+                or item["provenance"] != "ACTUAL_CPU_KOKORO"
+                or item["end_sample"] > timeline.RATE * 900
+            ):
+                raise EpisodeTwoError("chapter audio source or order mismatch")
+            payload = evaluation._read(source, narration.MAX_WAV_BYTES)
+            _, rate, frames = narration.validated_wav(payload, cached=True)
+            if (
+                evaluation._sha(payload) != item["sha256"]
+                or rate != timeline.RATE
+                or item["end_sample"] != item["start_sample"] + frames
+            ):
+                raise EpisodeTwoError("chapter audio changed")
+            with wave.open(io.BytesIO(payload), "rb") as wav:
+                audio.extend(wav.readframes(frames))
+            boundaries[scene["scene_id"]] = (item["start_sample"], item["end_sample"], scene)
+        master = out / "full-kokoro.wav"
+        _pcm(master, bytes(audio))
+        count, master_sha = timeline.inspect_audio(master, chapter=True)
+        total_frames = math.ceil(count * FPS / timeline.RATE)
+        shots, jobs, inputs = [], [], []
+        cursor = 0
+        for i, shot in enumerate(board["shots"], 1):
+            sid = shot["shot_id"]
+            start, end = (round(shot[k] * timeline.RATE) for k in ("start_seconds", "end_seconds"))
+            low, high, scene = boundaries[shot["scene_id"]]
+            if sid != f"shot-{i:03d}" or start != cursor or not low <= start < end <= high:
+                raise EpisodeTwoError("directed shot is outside measured scene audio")
+            name = f"{sid}.png"
+            image = approval_path.parent / "frames" / name
+            if image.is_symlink() or image.parent.is_symlink():
+                raise EpisodeTwoError("redirected chapter reference")
+            frame = out / "frames" / name
+            frame.write_bytes(evaluation._read(image, 20_000_000))
+            if inspect_image(frame)["sha256"] != refs[sid]:
+                raise EpisodeTwoError("reviewed chapter reference changed")
+            prompt = (
+                f"Maintain reference identity and setting. {shot['action']} "
+                f"Camera: {shot['camera']}. No overlays or captions."
+            )
+            if len(prompt) > 800:
+                raise EpisodeTwoError("chapter shot prompt exceeds the provider limit")
+            pieces = math.ceil((end - start) / (timeline.RATE * MAX_AUDIO_SECONDS))
+            if (end - start) < pieces * timeline.RATE or len(jobs) + pieces > 240:
+                raise EpisodeTwoError("chapter exceeds bounded shot count or duration")
+            for part in range(1, pieces + 1):
+                stop = start + (end - start) * part // pieces
+                index = len(jobs)
+                key = f"{sid}-{part:03d}"
+                file = out / f"shot-{index:02d}.wav"
+                _pcm(file, bytes(audio[cursor * 2 : stop * 2]))
+                visual = {"id": key, "frame": name, "prompt": prompt}
+                jobs.append(
+                    {
+                        **visual,
+                        "index": index,
+                        "audio": file.name,
+                        "seed": 1842 + index,
+                        "audio_sha256": timeline.file_sha(file),
+                        "duration_seconds": round((stop - cursor) / timeline.RATE, 6),
+                    }
+                )
+                inputs.append(jobs[-1])
+                shots.append(
+                    {
+                        "id": key,
+                        "scene_id": shot["scene_id"],
+                        "source_shot_id": sid,
+                        "character_action": shot["action"],
+                        "setting": scene["environment_id"],
+                        "scene_narration": scene["narration"],
+                        "prompt": prompt,
+                        "start_sample": cursor,
+                        "end_sample": stop,
+                        "start_frame": math.ceil(cursor * FPS / timeline.RATE),
+                        "end_frame": math.ceil(stop * FPS / timeline.RATE),
+                    }
+                )
+                cursor = stop
+        if count != cursor:
+            raise EpisodeTwoError("chapter shots do not cover the audio")
+        brief = {"storyboard_identity": board_id, "approval": approval, "publish_eligible": False}
+        brief["brief_sha256"] = brief_identity(brief)
+        plan = {"brief_sha256": brief["brief_sha256"], "render_inputs": inputs, "shots": shots}
+        plan["fingerprint"] = timeline.digest(plan)
+        edl = {
+            "schema": timeline.CHAPTER_SCHEMA,
+            "episode_id": board_id,
+            "publish_eligible": False,
+            "audio": {"samples": count, "sample_rate": timeline.RATE, "sha256": master_sha},
+            "output": {"width": 1080, "height": 1920, "fps": FPS, "frames": total_frames},
+            "shots": shots,
+            "plan_sha256": plan["fingerprint"],
+        }
+        edl["fingerprint"] = timeline.digest(edl)
+        write(out / "brief.json", brief)
+        write(out / "director-plan.json", plan)
+        write(out / "audio-locked-edl.json", edl)
+        write(
+            out / "render-jobs.json",
+            render_jobs_payload(
+                jobs, edl["fingerprint"], brief["brief_sha256"], plan["fingerprint"]
+            ),
+        )
+        out.rename(target)
+    return str(edl["fingerprint"])
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["contract", "voice", "align", "seal"])
+    parser.add_argument("mode", choices=["contract", "voice", "align", "seal", "chapter"])
     parser.add_argument("--brief", type=Path, default=Path("niches/atomic-habits-episode-02.json"))
     parser.add_argument("--catalog", type=Path, default=chooser.CATALOG_PATH)
     parser.add_argument("--output", type=Path, default=Path("artifacts/episode-two/source"))
     parser.add_argument("--cache", type=Path, default=Path("artifacts/episode-two/voice-cache"))
+    parser.add_argument("--storyboard", type=Path)
+    parser.add_argument("--story-approval", type=Path)
     args = parser.parse_args()
-    if args.mode == "contract":
+    if args.mode == "chapter":
+        try:
+            key = chapter_jobs(args.storyboard, args.story_approval, args.output)
+        except Exception:
+            raise SystemExit("private chapter inputs refused") from None
+        print(json.dumps({"edl_fingerprint": key, "publish_eligible": False, "provider_calls": 0}))
+    elif args.mode == "contract":
         contract(args.brief, args.catalog, args.output)
     elif args.mode == "voice":
         synthesize(args.output, args.cache)

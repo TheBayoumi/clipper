@@ -44,6 +44,12 @@ def configure_books_parser(subparsers: Any) -> None:
     pipeline_plan.add_argument("--config", type=Path, required=True)
     pipeline_plan.add_argument("--artifact-root", type=Path, required=True)
 
+    sequence = actions.add_parser("pipeline-run", help="advance a private chapter sequence")
+    sequence.add_argument("--job", type=Path, required=True)
+    sequence.add_argument("--artifact-root", type=Path, required=True)
+    sequence.add_argument("--allow-local-inference", action="store_true")
+    sequence.add_argument("--allow-preproduction", action="store_true")
+
     replay = actions.add_parser(
         "pipeline-replay", help="private configured native replay, no inference"
     )
@@ -233,6 +239,27 @@ def _run_legacy_private_evaluation(
 
 
 def dispatch_books(args: argparse.Namespace) -> int:
+    if args.books_action == "pipeline-run":
+        from .configured_replay import run_sequence
+
+        try:
+            with (
+                tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as sink,
+                redirect_stdout(sink),
+                redirect_stderr(sink),
+            ):
+                progress = run_sequence(
+                    args.job,
+                    args.artifact_root,
+                    allow_local_inference=args.allow_local_inference,
+                    allow_preproduction=args.allow_preproduction,
+                )
+        except Exception:
+            print(json.dumps({"status": "PRIVATE_SEQUENCE_STOPPED", "publish_eligible": False}))
+            return 2
+        print(json.dumps(progress, sort_keys=True))
+        return 0
+
     if args.books_action == "pipeline-replay":
         from .configured_replay import replay_configured
 

@@ -575,11 +575,11 @@ def _to_model_device(inputs: Any, model: Any) -> Any:
 
 def _script_pipeline() -> tuple[Any, Any]:
     """Pinned model and tokenizer for the active profile, initialized once per profile."""
-    return _script_pipeline_cached(model_profile.active().fingerprint)
+    return _script_pipeline_cached(model_profile.active().fingerprint, _qwen_device())
 
 
 @lru_cache(maxsize=1)
-def _script_pipeline_cached(profile_fingerprint: str) -> tuple[Any, Any]:
+def _script_pipeline_cached(profile_fingerprint: str, device: str) -> tuple[Any, Any]:
     """Lazy, single initialization using an exact local snapshot path."""
     try:
         torch = importlib.import_module("torch")
@@ -599,7 +599,7 @@ def _script_pipeline_cached(profile_fingerprint: str) -> tuple[Any, Any]:
     _public_cpu_smoke_phase("cpu_weight_loading_start")
     profile = model_profile.active()
     loader = getattr(transformers, profile.model_class)
-    use_cuda = _qwen_device() == "cuda"
+    use_cuda = device == "cuda"
     if use_cuda and not torch.cuda.is_available():
         raise NicheVideoError("CUDA device requested but unavailable")
     device_map = profile.load_device_map if use_cuda else ""

@@ -541,6 +541,7 @@ def response(report: object, raw: object, run: dict[str, Any], identity: str) ->
             and (run["phase"] != "script" or "final_result_identity" in safe),
             "missing completed artifact identity",
         )
+        private_phase.verify_completed(files, run, safe)
     else:
         require(
             type(report.get("omitted_members")) is int

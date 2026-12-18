@@ -1117,6 +1117,7 @@ def _hybrid_review_packet(
                 "schema": chapter_hybrid.REVIEW_SCHEMA,
                 "brief_sha256": brief["brief_sha256"],
                 "brief_artifact_identity": summary["brief_identity"],
+                "loop_question": None,
                 "reviewer": "",
                 "unit_decisions": [
                     {"id": item["id"], "review": "REVIEW_REQUIRED", "reason": ""}

@@ -1,9 +1,9 @@
-# Configurable chapter pipeline: offline planning v1
+# Configurable chapter pipeline
 
-The CLI remains a planning boundary and neither authorizes nor starts inference,
-downloads weights, creates Modal resources, or publishes. The existing hybrid
-evaluator also accepts a bounded configured text policy through its Python API.
-Legacy evaluator calls and Codespace protections remain unchanged.
+`pipeline-plan` is offline. `pipeline-replay` cannot invoke a model. The separate
+`pipeline-run` command advances a private CPU sequence through human reviews.
+New inference and preproduction each require an explicit flag. No command here
+authorizes publication or starts a paid worker.
 
 ## Operator commands
 
@@ -18,8 +18,9 @@ clipper books pipeline-plan --config "$PRIVATE/config.json" --artifact-root "$PR
 The configuration declares every stage explicitly. Edit `enabled`, `semantic`,
 and `input` independently. Targets are source, brief, script, narration,
 direction, preproduction, visuals, video, render and publish. The last four
-are unsupported book bridges, not executable targets. The direction entry
-models estimated timing; audio-timed direction integration is not yet represented.
+remain unavailable as generic planner targets. Use the private storyboard export
+below for reviewed render inputs. Standalone direction uses estimated timing.
+Preproduction measures the actual narration before calling the director.
 
 A source descriptor can be prepared using the actual public planner API:
 
@@ -84,23 +85,133 @@ Human review is an independent gate, not a model invocation. A disabled review
 does not become an approved review. A verified review remains human attestation,
 not independent semantic certification.
 
-## Implementation inventory
+## Chapter boundaries
 
-| Stage | Existing implementation | Planner integration |
-| --- | --- | --- |
-| source | strict selected-scope import | offline validator |
-| argument, audits, reconcile | hybrid Qwen | planning only |
-| human review | source/beat validation | gate, replay adapter pending |
-| adaptation, script | hybrid Qwen | planning only |
-| narration | Kokoro | planning only |
-| direction | chapter shot validation | planning only, estimated timing |
-| visuals, video, render, publish | unported chapter bridge | unsupported |
+On the retained-source host, select explicit sections or use a private reviewed
+contents file. Its source digest identifies the original edition. Use contiguous
+chapter numbers beginning with 1. Supply the first excluded section ID as
+`end_before` or explicitly use `END_OF_BOOK` when no back matter follows.
 
-Existing-video clipping and legacy Episode orchestration are separate and are
-not made configurable by this change. Provider selection is pinned in the
-registry; alternate providers and host/resource authority are not yet wired.
-Full execution integration, private checkpoint IO and the Modal adapter remain
-separate follow-up work. No runtime or cost qualification is implied.
+```json
+{
+  "source_sha256": "<original file SHA-256>",
+  "chapters": [{"number": 1, "title": "First trial"}, {"number": 2, "title": "Next trial"}],
+  "end_before": "page-0041"
+}
+```
+
+```sh
+python -m clipper.books.selected_scope --artifact-root "$PRIVATE" \
+  --candidate-ref "$PRIVATE/candidate.json" --chapter-number 1 \
+  --contents "$PRIVATE/contents.json"
+```
+
+For physical PDF page sections, optionally add `--opener-pdf "$PRIVATE/edition.pdf"`.
+Only missing opener evidence triggers local Tesseract on eligible image pages
+at 200 dpi, cropped to the top 35 percent. The private chapter map records the
+engine identity and heading hashes. OCR never replaces canonical body text.
+Repeated, conflicting or missing headings stop export. Inspect unresolved images,
+linked notes, chapters sharing one section and other ambiguous boundaries on the
+retained-source host. Existing reviewed PDF extraction remains available.
+
+## Sequential execution on a private CPU host
+
+Keep inputs, outputs and the pinned model snapshot private. Install the project
+with the runtime extras for the chosen profile. A GPU-bound profile belongs on
+the separately approved private worker. The local command refuses Codespaces,
+GitHub Actions and CUDA. Use a separate artifact root for each edition.
+Export each selected scope to that root and create a script configuration per
+bundle using the command above. A minimal private job file looks like this.
+
+```json
+{
+  "schema": "clipper-private-sequence-v1",
+  "chapters": [
+    {"config":"chapter-1.json","review":null,"brief_identity":null,"approval":null},
+    {"config":"chapter-7.json","review":null,"brief_identity":null,"approval":null}
+  ]
+}
+```
+
+```sh
+clipper books pipeline-run --job "$PRIVATE/sequence.json" --artifact-root "$PRIVATE" \
+  --allow-local-inference
+```
+
+1. The command stops at `AWAITING_BRIEF_REVIEW`. Inspect the source and each
+   qualification in `book-candidates/private-host/chapter-1-review-packet.json`.
+   Complete its review template, keeping the returned artifact identity.
+   Leave `loop_question` null for a statement ending. Set the job row's `review`
+   to the relative review filename and `brief_identity` to the returned digest.
+2. Run the command again. It replays the exact analysis before adaptation.
+   Constrained briefs must pass the mandatory acceptance checks. The editorial
+   rewrite selects complete source passages within the budget. The host inserts
+   each reviewed caveat, preserves beat order and rejects model-supplied speech.
+   An insufficient or ambiguous source stops the chapter. Inspect the actual
+   narration in the validated chapter script before accepting its meaning.
+3. At `AWAITING_SCRIPT_REVIEW`, an authorized reviewer may supply a separate
+   file matching the following format and set the row's `approval` to its relative
+   name. Use the returned result identity. A reviewer's name is an attestation
+   and provides no independent identity authentication.
+
+```json
+{
+  "schema": "clipper-private-script-approval-v1",
+  "result_identity": "<exact result identity>",
+  "reviewer": "<reviewer>",
+  "decision": "ACCEPT_FAITHFUL_SCRIPT"
+}
+```
+
+4. The accepted row must replay every text stage with zero new inference before
+   the next chapter can advance. The private acceptance file binds the reviewer,
+   result and replay receipt. Omit `--allow-local-inference` to require replay
+   for the entire sequence. Never put source or review files in version control.
+5. For an independently authorized media run, add `--allow-preproduction` with
+   the local inference flag. The sequence rechecks each approved script, uses
+   cached Kokoro PCM at 24 kHz and validates continuous scene and entity state.
+   It returns the storyboard identity and stops for story review. There is no
+   automated approval of narration, shots or publication.
+
+## Approved private rendering
+
+The private storyboard contains source material. Inspect it before preparing
+visuals. Place a reviewed PNG per directed shot in a `frames` directory beside
+the story approval file. The file binds the storyboard, rights and every image.
+
+```json
+{
+  "schema": "clipper-private-story-approval-v1",
+  "storyboard_identity": "<storyboard digest>",
+  "decision": "APPROVE_PRIVATE_RENDER_INPUTS",
+  "reviewer": "<reviewer>",
+  "rights_confirmed": true,
+  "reference_sha256": {"shot-001":"<PNG digest>", "shot-002":"<PNG digest>"}
+}
+```
+
+```sh
+python scripts/book_episode_two_prepare.py chapter --storyboard "$BOARD" \
+  --story-approval "$PRIVATE/story-approval.json" --output "$PRIVATE/render/source"
+```
+
+Use a fresh private output directory. The command checks the approved production
+provenance, concatenates the original PCM in sample order and creates a chapter
+edit decision list and bounded Wan requests. Each request covers 1 to 6.5 seconds,
+with at most 240 requests and 900 seconds total. Slices use measured audio offsets.
+They carry scene context without claiming word alignment. No worker is launched.
+
+Run only an independently authorized private renderer. For each job index, place
+the verified Wan output, model evidence and creative review in
+`render/rendered/shot-00` and subsequent numbered directories. The existing
+assembler checks source hashes, prompts, seeds, review evidence, timing and output
+geometry. Missing assets or review evidence block assembly.
+
+```sh
+python scripts/book_episode_two_assemble.py --root "$PRIVATE/render"
+```
+
+The clean master remains private and pending creative review.
 
 ## Bounded configured hybrid evaluator API
 
@@ -108,7 +219,7 @@ The existing `chapter.evaluate_hybrid_chapter` accepts optional
 `pipeline_config=template(bundle_sha256, "brief")` or the "script" target.
 Pass the existing canonical selected bundle and section manifest paths, the
 existing explicit ChapterPlan CPU permissions, and explicit producer bindings.
-Configuration never grants CPU permissions. The CLI remains dry-run-only.
+Configuration alone never grants CPU permissions.
 
 For a reviewed script resume, retain the exact returned brief identity and
 the human review file. Use the script target, disable argument, audits and
@@ -126,10 +237,10 @@ reservation, EOS and provenance checks remain authoritative. No legacy cache
 migration or external text descriptor import is performed. Canonical native
 cache replay is not the same as the CLI descriptor verifier.
 
-Only brief and script targets are supported in the evaluator integration.
-Other targets fail closed; narration and direction do not run. The script
-result remains unreviewed and nonpublishable. The local API is not a private
-host authorization mechanism or a Modal route.
+For `narration`, `direction` and `preproduction`, supply `script_approval` and
+disable every text stage through script, including human review. Supply the
+existing brief review and expected brief identity. Explicit plan permissions and
+matching producer bindings are required for every requested downstream stage.
 
 ## Configured execution evidence
 
@@ -180,14 +291,12 @@ phase, checkpoint, review and brief identities plus owner and resource bounds.
 Four CPU cores and 16 GiB are candidate limits, not measured performance.
 The timeout is a finite platform phase bound, not a whole-campaign deadline.
 
-The intended caller is an authenticated private SDK client. This commit does
-not supply that client, authenticate credentials, independently establish
-workspace identity, reserve a durable dispatch claim, create an App/Function,
-or verify teardown. The manifest approval field is a required declaration,
-not authenticated authority by itself. Do not call the worker as a standalone
-launch route. The future launcher must establish these prerequisites before
-dispatch and bind the actual App/Call identity to durable owner evidence.
-The existing Actions secret must not receive private book bytes or be exported.
+The separate SDK launcher verifies the workspace and records dispatch evidence.
+The worker cannot authorize itself. Completed transfers require the configuration
+receipt and the native source, argument, audit, reconciliation and phase outputs.
+The receiving host checks winning attempts, payload hashes and real token receipts.
+Script resume revalidates the brief archive before calling any model. Keep book
+bytes and credentials outside repository workflows.
 
 The caller can use `pack`, `preflight` and `persist_checkpoint` offline.
 Checkpoint output must be durably saved and verified before remote teardown.
