@@ -479,6 +479,31 @@ def _artifact(
     return payload
 
 
+def cuda_generation_counts(
+    artifact: dict[str, Any], *, merged: bool, budget: int
+) -> list[tuple[int, int]]:
+    """Return (attempts, winning tokens) per generation in a verified CUDA checkpoint."""
+    require(artifact.get("provenance") == "ACTUAL_CUDA_QWEN", "unverified CUDA producer")
+    token = _mapping(artifact.get("token_receipt"))
+    if merged:
+        require(
+            chapter._merged_token_receipt_valid(
+                token, artifact.get("contract", ""), _mapping(artifact.get("payload")), budget
+            ),
+            "unverified reconciliation chunks",
+        )
+        return [
+            (chunk["attempts"], chunk["token_receipt"]["generated_token_count"])
+            for chunk in token["chunks"]
+        ]
+    attempt = artifact.get("attempt")
+    require(
+        type(attempt) is int and attempt in (1, 2) and chapter._valid_token_receipt(token, budget),
+        "unverified generation",
+    )
+    return [(artifact["attempt"], token["generated_token_count"])]
+
+
 def verify_completed(files: dict[str, bytes], run: dict[str, Any], report: dict[str, Any]) -> None:
     """Verify outputs before marking a transfer complete. No model, network or disk IO."""
     rid = report["configured_execution_receipt_identity"]

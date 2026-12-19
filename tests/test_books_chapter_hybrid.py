@@ -284,6 +284,63 @@ def test_audit_schema_tracks_each_window_and_gap(count: int) -> None:
         hybrid.validate_audit(copy.deepcopy(reply), ledger, window, constrained_json=True)
 
 
+def test_audit_wrong_keys_give_source_free_feedback_and_preserve_old_receipts() -> None:
+    ledger = _ledger(2)
+    (window,) = hybrid.audit_windows(ledger)
+    reply = _audit_outputs(ledger)[0]
+    reply["decisionz"] = reply.pop("decisions")
+    reply["private-label"] = "private text"
+    with pytest.raises(hybrid.HybridStop) as caught:
+        hybrid.validate_audit(reply, ledger, window)
+    feedback = hybrid.retry_feedback(caught.value)
+    assert feedback is not None
+    assert feedback["missing_keys"] == feedback["misspelled_allowed_keys"] == ["decisions"]
+    assert feedback["unexpected_key_count"] == 2
+    prompt = hybrid._messages("audit", {"window": window, "retry_feedback": feedback})[1]
+    assert "private" not in prompt["content"] and "decisionz" not in prompt["content"]
+    assert hybrid.legacy_retry_feedback(feedback) == {
+        "reason": "STRUCTURE_INVALID",
+        "message": "hybrid response has unexpected fields",
+    }
+
+
+@pytest.mark.parametrize("level", ["reply", "decision", "link"])
+@pytest.mark.parametrize("fault", ["extra", "missing"])
+def test_qwen_17b_audit_blocks_shape_errors_at_decode_and_validation(
+    level: str, fault: str
+) -> None:
+    ledger = _ledger(2)
+    (window,) = hybrid.audit_windows(ledger)
+    reply = _minimal_audit(ledger, window)
+    with model_profile.use("qwen3-1.7b-constrained-audit"):
+        request, _, _ = hybrid.request(
+            "audit",
+            {"window": window},
+            output_tokens=4096,
+            token_count=lambda _: 100,
+            producer_identity={"test": True},
+        )
+    schema = cast(dict[str, Any], request["audit_json_schema"])
+    assert _audit_parser_accepts(schema, reply)
+    hybrid.validate_audit(copy.deepcopy(reply), ledger, window, constrained_json=True)
+    row = reply["decisions"][0]
+    target = {"reply": reply, "decision": row, "link": row["evidence"][0]}[level]
+    if fault == "extra":
+        target["private-label"] = "private text"
+    else:
+        del target[{"reply": "disagreements", "decision": "reason", "link": "role"}[level]]
+    assert not _audit_parser_accepts(schema, reply)
+    with pytest.raises(hybrid.HybridStop) as caught:
+        hybrid.validate_audit(reply, ledger, window, constrained_json=True)
+    # Same failure class as both attempts of the synthetic L4 trial. Its raw reply is private.
+    assert chapter._validator_rejection_digest(caught.value) == (
+        "4f039f54ea4f2324f228f46e481d23fc14cfea75a20a0cc6bf5efc83103b58e0"
+    )
+    assert "private" not in json.dumps(hybrid.retry_feedback(caught.value))
+    if level != "reply":
+        assert caught.value.key_detail is None
+
+
 def test_audit_parser_rejects_free_text_reason_and_single_disagreement() -> None:
     ledger = _ledger(2)
     (window,) = hybrid.audit_windows(ledger)

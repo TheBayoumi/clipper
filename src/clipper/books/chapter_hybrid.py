@@ -1535,7 +1535,7 @@ def validate_audit(
     if not isinstance(core, list) or not all(isinstance(sid, str) for sid in core):
         raise HybridStop("hybrid audit core identity malformed")
     expected = set(core)
-    data = _object(raw, {"audit_id", "core_ids", "decisions", "disagreements"})
+    data = _object(raw, {"audit_id", "core_ids", "decisions", "disagreements"}, report_keys=True)
     if data["audit_id"] != window["audit_id"] or data["core_ids"] != core:
         raise HybridStop("hybrid audit identity or core order changed")
     if constrained_json:

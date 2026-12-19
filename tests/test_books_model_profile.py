@@ -657,11 +657,13 @@ def test_producer_identity_records_the_hub_version_only_for_non_default_profiles
     assert "huggingface_hub" in other  # type: ignore[operator]
 
 
-def test_constrained_audit_profile_differs_from_the_plain_4b_only_by_the_switch() -> None:
-    plain = model_profile.get("qwen3.5-4b")
-    forced = model_profile.get("qwen3.5-4b-constrained-audit")
+@pytest.mark.parametrize("name", ["qwen3-1.7b", "qwen3.5-4b"])
+def test_constrained_audit_profile_differs_only_by_the_switch(name: str) -> None:
+    plain = model_profile.get(name)
+    forced = model_profile.get(f"{name}-constrained-audit")
     assert forced.constrain_audit_json is True
     assert plain.constrain_audit_json is False
+    assert forced.fingerprint != plain.fingerprint
     assert dataclasses.replace(forced, name=plain.name, constrain_audit_json=False) == plain
 
 

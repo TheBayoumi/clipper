@@ -245,6 +245,11 @@ QWEN3_1_7B = ModelProfile(
     generation_settings={"do_sample": True, "temperature": 0.7, "top_p": 0.8},
 )
 
+# Opt in explicitly. The structured audit also changes reconciliation and receipt identity.
+QWEN3_1_7B_CONSTRAINED = dataclasses.replace(
+    QWEN3_1_7B, name="qwen3-1.7b-constrained-audit", constrain_audit_json=True
+)
+
 # Qwen3.5-4B is a vision-language checkpoint (Qwen3_5ForConditionalGeneration, model type
 # qwen3_5). It is used text-only: the visual tower loads but no image or video is ever
 # passed. Values come from the pinned snapshot: max_position_embeddings sits under
@@ -296,6 +301,7 @@ QWEN3_6_35B_A3B_FP8 = dataclasses.replace(
 DEFAULT_PROFILE = QWEN3_1_7B.name
 _PROFILES: dict[str, ModelProfile] = {
     QWEN3_1_7B.name: QWEN3_1_7B,
+    QWEN3_1_7B_CONSTRAINED.name: QWEN3_1_7B_CONSTRAINED,
     QWEN3_5_4B.name: QWEN3_5_4B,
     QWEN3_5_4B_CONSTRAINED.name: QWEN3_5_4B_CONSTRAINED,
     QWEN3_6_35B_A3B_FP8.name: QWEN3_6_35B_A3B_FP8,

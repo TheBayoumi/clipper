@@ -18,7 +18,7 @@ from typing import Any, cast
 
 import pytest
 
-from clipper.books import constrained, scripting, whole_book
+from clipper.books import chapter_hybrid, constrained, model_profile, scripting, whole_book
 from clipper.books.contracts import BookText
 
 PUBLIC_TOKENIZER_FILES = (
@@ -204,6 +204,50 @@ def _bounded_alternative_token_probe(
         "exhaustive": False,
         "proves_complete_reply_path": False,
     }
+
+
+def _check_audit_prefix(tokenizer: Any, terminal_ids: tuple[int, ...]) -> None:
+    """Feed known token sequences through the actual audit adapter, without generation."""
+    import torch
+
+    window = {
+        "audit_id": "a001",
+        "core_ids": ["s0001"],
+        "core": [["s0001", "text", "source", "body", "section", "The latch moved."]],
+    }
+    row = {
+        "id": "s0001",
+        "decision": "keep",
+        "reason": chapter_hybrid.CONSTRAINED_REASONS[0],
+        "evidence": [{"id": "s0001", "role": "ASSERTION"}],
+        "beat_role": "setup",
+    }
+    with model_profile.use("qwen3-1.7b-constrained-audit"):
+        schema = chapter_hybrid.audit_reply_schema(window)
+        allowed = constrained.audit_prefix_for(
+            schema, tokenizer, scripting.SCRIPT_REVISION, terminal_ids
+        )
+
+        def accepts(decision: dict[str, Any]) -> bool:
+            reply = {
+                "audit_id": window["audit_id"],
+                "core_ids": window["core_ids"],
+                "decisions": [decision],
+                "disagreements": [],
+            }
+            prefix = [tokenizer.eos_token_id]
+            wire = json.dumps(reply, separators=(",", ":"))
+            for token in tokenizer.encode(wire, add_special_tokens=False):
+                options = allowed(0, torch.tensor(prefix))
+                assert not set(terminal_ids).intersection(options)
+                if token not in options:
+                    return False
+                prefix.append(token)
+            return set(allowed(0, torch.tensor(prefix))) == set(terminal_ids)
+
+        assert accepts(row)
+        assert not accepts({**row, "extra": True})
+        assert not accepts({k: v for k, v in row.items() if k != "reason"})
 
 
 def test_real_pinned_qwen_tokenizer_and_prefix_adapter_without_weights(
@@ -456,6 +500,8 @@ def test_real_pinned_qwen_tokenizer_and_prefix_adapter_without_weights(
                 ),
                 flush=True,
             )
+
+        _check_audit_prefix(tokenizer, tuple(generation_config["eos_token_id"]))
 
         # Diagnostic-only: test the actual pinned adapter with unconstrained
         # schema evidence spelling, not a simulated codepoint tokenizer.

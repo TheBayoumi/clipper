@@ -202,7 +202,9 @@ def _selected_hybrid_source(
     return runner, selected, path
 
 
-def synthetic_brief_packet(root: Path, source_units_sha256: str) -> bytes:
+def synthetic_brief_packet(
+    root: Path, source_units_sha256: str, *, profile: str = model_profile.DEFAULT_PROFILE
+) -> bytes:
     """Build the public test input through the standard EPUB and scope importers."""
     from clipper.books import pipeline_plan, private_phase
 
@@ -238,7 +240,7 @@ def synthetic_brief_packet(root: Path, source_units_sha256: str) -> bytes:
     material = evaluation._json_bytes([unit.text for unit in source.work.units])
     if source.work.skipped or private_phase.sha(material) != source_units_sha256:
         raise ValueError("public synthetic text changed")
-    config = pipeline_plan.template(selected.stem, "brief", "qwen3-1.7b")
+    config = pipeline_plan.template(selected.stem, "brief", profile)
     return private_phase.pack(
         {
             "selected.json": selected.read_bytes(),

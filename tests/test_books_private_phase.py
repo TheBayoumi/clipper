@@ -71,6 +71,46 @@ def test_fp8_preflight_requires_two_l4s(accelerator: str, approval: str, accepte
             phase.preflight(manifest, packet)
 
 
+def test_cuda_counts_verify_each_chunk_and_refuse_incompatible_receipts() -> None:
+    token = {
+        "raw_sha256": "1" * 64,
+        "generated_token_count": 4096,
+        "terminal_token_id": 151645,
+        "eos_decision": "EOS_VERIFIED",
+    }
+    single = {"provenance": "ACTUAL_CUDA_QWEN", "attempt": 2, "token_receipt": token}
+    second = dict(token, generated_token_count=72)
+    chunks = [{"attempts": 1, "token_receipt": token}, {"attempts": 2, "token_receipt": second}]
+    merged = {
+        **single,
+        "contract": "hybrid_reconcile",
+        "payload": {
+            "reconciliation_proposal_identity": "a" * 64,
+            "beats": [{}] * (chapter_hybrid.RECONCILE_CHUNK_SIZE + 1),
+        },
+        "token_receipt": {"raw_sha256": "b" * 64, "chunks": chunks},
+    }
+    counts = phase.cuda_generation_counts
+    assert counts(single, merged=False, budget=4096) == [(2, 4096)]
+    assert counts(merged, merged=True, budget=4096) == [(1, 4096), (2, 72)]
+    for artifact, expects_chunks in (
+        (single, True),
+        (merged, False),
+        (dict(single, attempt=True), False),
+        (dict(merged, contract="hybrid_audit"), True),
+        (dict(merged, provenance="ACTUAL_CPU_QWEN"), True),
+    ):
+        with pytest.raises(phase.PrivatePhaseError):
+            counts(artifact, merged=expects_chunks, budget=4096)
+    for error in ({"generated_token_count": 4097}, {"eos_decision": "MISSING_EOS"}):
+        chunks[-1]["token_receipt"] = {**second, **error}
+        with pytest.raises(phase.PrivatePhaseError):
+            counts(merged, merged=True, budget=4096)
+    chunks.pop()
+    with pytest.raises(phase.PrivatePhaseError):
+        counts(merged, merged=True, budget=4096)
+
+
 def test_packet_roundtrip_and_durable_checkpoint(tmp_path: Path) -> None:
     name = "book-candidates/hybrid_argument/" + "a" * 64 + "/raw-1.json"
     files = {name: b"private bytes"}

@@ -735,13 +735,14 @@ def test_foreign_attach_cannot_choose_workspace_for_cleanup(tmp_path, monkeypatc
     ctx["cleanup"].assert_not_called()
 
 
-def test_trial_uses_the_reviewed_public_text_and_only_brief_stages(tmp_path):
+@pytest.mark.parametrize("profile", ["qwen3-1.7b", "qwen3-1.7b-constrained-audit"])
+def test_trial_uses_the_reviewed_public_text_and_only_brief_stages(tmp_path, profile):
     from public_book_fixture_support import synthetic_brief_packet
 
     from clipper.books import pipeline_plan
 
     reviewed = "d47fd8f041fffa8ada054644d8f538d0961170133a38a17b33f1b1645c0fc97d"
-    packet = synthetic_brief_packet(tmp_path, reviewed)
+    packet = synthetic_brief_packet(tmp_path, reviewed, profile=profile)
     files = private_phase.unpack(packet)
     assert set(files) == {"config.json", "selected.json", "section.json"}
     config = pipeline_plan.strict_json(files["config.json"])
@@ -753,7 +754,7 @@ def test_trial_uses_the_reviewed_public_text_and_only_brief_stages(tmp_path):
         "audits",
         "reconcile",
     }
-    assert private_phase.packet_profile(packet).name == "qwen3-1.7b"
+    assert private_phase.packet_profile(packet).name == profile
     other = tmp_path / "other"
     other.mkdir()
     with pytest.raises(ValueError, match="synthetic text changed"):

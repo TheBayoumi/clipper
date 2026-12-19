@@ -17,6 +17,25 @@ instead of repeating these values:
 The default profile is `qwen3-1.7b` and reproduces the previous hard-coded
 values exactly (model `Qwen/Qwen3-1.7B`, revision `8d4744f9...`, window 40,960).
 
+## Structured audits on one L4
+
+Select `qwen3-1.7b-constrained-audit` explicitly when building a new brief
+configuration. It keeps the default model revision, tokenizer, sampling and
+context budget. The audit decoder restricts JSON keys, row order, source IDs,
+evidence roles and reasons. Retained rows carry a beat role. The structured
+contract uses an empty disagreements list, so keep the default profile when
+the audit needs free-form disagreements.
+
+The host validates the decoded answer against the source and groups the
+retained rows. Reconciliation uses a proposal followed by one or more prose
+calls. Check each call's token budget and end token separately. This can take
+more time than the default profile. A valid JSON shape alone cannot establish
+editorial quality.
+
+The profile has its own identity. Build a fresh packet and obtain approval
+for its exact manifest before any live run. A partial checkpoint from the
+default profile cannot resume under this profile.
+
 ## Adding or swapping a model
 
 1. Add a `ModelProfile` entry and register it. Take the revision, tokenizer hash,
