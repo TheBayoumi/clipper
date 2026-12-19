@@ -241,10 +241,237 @@ def _pdf_headings(book: BookText, pdf: Path, sections: list[str]) -> tuple[dict[
     return recovered, hashlib.sha256(_json(asdict(engine))).hexdigest()
 
 
+_FRONT = {
+    "title page",
+    "copyright",
+    "contents",
+    "table of contents",
+    "dedication",
+    "foreword",
+    "preface",
+    "introduction",
+    "prologue",
+    "about this book",
+}
+_BACK = {
+    "notes",
+    "endnotes",
+    "appendix",
+    "appendices",
+    "references",
+    "bibliography",
+    "index",
+    "acknowledgments",
+    "acknowledgements",
+    "about the author",
+    "glossary",
+    "further reading",
+}
+_COUNT_WORDS = [
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+    "twenty",
+]
+_ROMAN = [
+    "i",
+    "ii",
+    "iii",
+    "iv",
+    "v",
+    "vi",
+    "vii",
+    "viii",
+    "ix",
+    "x",
+    "xi",
+    "xii",
+    "xiii",
+    "xiv",
+    "xv",
+    "xvi",
+    "xvii",
+    "xviii",
+    "xix",
+    "xx",
+]
+
+
+def _opener_number(line: str) -> int | None:
+    """Avoid treating page numbers or chapter references in running prose as openers."""
+    if re.fullmatch(r"(?i:chapter|الفصل)\s+\w+\.", line):
+        line = line[:-1]
+    if len(line) > 200 or len(line.split()) > 22 or line.endswith((".", ",", ";")):
+        return None
+    label = unicodedata.normalize("NFKC", line).strip()
+    m = re.fullmatch(r"(?i:chapter|الفصل)\s+(\w+)(?:\s*[:.،—\u2013-]\s*|\s+)?(.*)", label)
+    if m is None:
+        m = re.fullmatch(r"(\d{1,3})[.)\u2013—:]\s+(.+)", label)
+    if m is None:
+        return None
+    value, title = m.groups()
+    if title and title[0].islower() and not re.match(r"^\w+\s+\w+\s*[:.،—\u2013-]", label):
+        return None
+    if value.isdecimal() and len(value) <= 3:
+        return int(value)
+    for names in (_COUNT_WORDS, _ROMAN):
+        if value.casefold() in names:
+            return names.index(value.casefold()) + 1
+    return None
+
+
+def _numbered_title(lines: list[str], heading: bool) -> int | None:
+    if not lines:
+        return None
+    number = _opener_number(lines[0])
+    if number is not None:
+        return number
+    # A page number by itself is not evidence. For a split title require
+    # a short heading without sentence punctuation, or a real heading tag.
+    token = lines[0].removesuffix(".")
+    if token.isdecimal() and len(token) <= 3 and len(lines) > 1:
+        following = lines[1]
+        words = following.split()
+        capitalized = [word[0].isupper() for word in words if word[0].isalpha()]
+        if (
+            1 <= len(words) <= 16
+            and following[-1] not in ".,;:"
+            and (heading or (capitalized and sum(capitalized) * 2 >= len(capitalized)))
+        ):
+            return int(token)
+    return None
+
+
+def _discover(book: BookText, pdf: Path | None) -> dict[str, Any]:
+    """Only assign whole sections. Require one unambiguous sequence or stop."""
+    if book.source.format not in ("epub", "pdf"):
+        raise SelectedSourceStop("chapter detection needs EPUB or PDF")
+    native: dict[str, list[str]] = {}
+    titles: dict[str, str] = {}
+    images = set()
+    for block in book.blocks:
+        sid = block.section_id
+        lines = native.setdefault(sid, [])
+        if block.kind == "image":
+            images.add(sid)
+            continue
+        if block.kind in ("h1", "h2"):
+            if not lines:
+                titles[sid] = block.kind
+            elif block.kind == "h1" and _heading(lines[0]) not in _FRONT:
+                raise SelectedSourceStop("multiple possible chapter openings in a section")
+        for raw in block.text.splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            if lines and _opener_number(line) is not None and _heading(lines[0]) not in _FRONT:
+                raise SelectedSourceStop("chapter opener inside a section needs review")
+            if len(lines) < 4:
+                lines.append(line[:1500])
+    sections = list(native)
+    if len(sections) > 4096:
+        raise SelectedSourceStop("automatic section limit")
+    recovered: dict[str, str] = {}
+    engine = None
+    if pdf is not None:
+        pages = [
+            sid
+            for sid in sections
+            if sid in images and _numbered_title(native[sid], sid in titles) is None
+        ]
+        recovered, engine = _pdf_headings(book, pdf, pages)
+    numbered: list[tuple[int, int]] = []
+    unnumbered: list[tuple[int, str]] = []
+    evidence = {}
+    end = len(sections)
+    seen_titles = set()
+    for i, sid in enumerate(sections):
+        lines = native[sid]
+        scanned = [x.strip() for x in recovered.get(sid, "").splitlines() if x.strip()]
+        if sum(_opener_number(line) is not None for line in scanned) > 1:
+            raise SelectedSourceStop("multiple OCR chapter openers on one page")
+        use_ocr = bool(
+            scanned
+            and (
+                not lines
+                or _numbered_title(scanned, False) is not None
+                or _heading(scanned[0]) in _BACK
+            )
+        )
+        if use_ocr:
+            lines = scanned
+        if not lines:
+            continue
+        title = _heading(lines[0])
+        if title in _FRONT:
+            continue
+        if title in _BACK and (numbered or unnumbered):
+            end = min(end, i)
+            continue
+        number = _numbered_title(lines, sid in titles)
+        if number is None:
+            if sid not in titles or i >= end:
+                continue
+            unnumbered.append((i, titles[sid]))
+        else:
+            if number != len(numbered) + 1 or i >= end:
+                raise SelectedSourceStop("missing, repeated or misplaced chapter opener")
+            numbered.append((i, number))
+        if title in seen_titles or not title:
+            raise SelectedSourceStop("ambiguous automatic chapter title")
+        seen_titles.add(title)
+        evidence[sid] = {
+            "origin": "ocr" if use_ocr else "source",
+            "heading_sha256": hashlib.sha256(_json(lines)).hexdigest(),
+        }
+    if numbered:
+        starts = [i for i, _ in numbered]
+        if any(
+            i >= starts[0] and titles.get(sections[i]) == titles.get(sections[starts[0]])
+            for i, _ in unnumbered
+        ):
+            raise SelectedSourceStop("mixed numbered and unnumbered chapter headings")
+    else:
+        level = min((k for _, k in unnumbered), default="")
+        starts = [i for i, kind in unnumbered if kind == level]
+    if not 2 <= len(starts) <= 256:
+        raise SelectedSourceStop("insufficient reliable automatic chapter evidence")
+    bounds = [*starts, end]
+    opened = {sections[i]: evidence[sections[i]] for i in starts}
+    return {
+        "schema": "clipper-private-chapter-map-v1",
+        "source_sha256": book.source.content_sha256,
+        "book_fingerprint": book.fingerprint,
+        "contents_sha256": hashlib.sha256(_json(["auto-v1", opened, bounds])).hexdigest(),
+        "ocr_identity_sha256": engine,
+        "openers": opened,
+        "chapters": [sections[a:b] for a, b in itertools.pairwise(bounds)],
+        "method": "automatic-v1",
+    }
+
+
 def chapter_map(
-    book: BookText, contents: object, *, opener_pdf: Path | None = None
+    book: BookText, contents: object = None, *, opener_pdf: Path | None = None
 ) -> dict[str, Any]:
-    """Resolve a reviewed contents list against physical page or spine boundaries."""
+    """Resolve detected or reviewed headings against physical page or spine boundaries."""
+    if contents is None:
+        return _discover(book, opener_pdf)
     if (
         not isinstance(contents, dict)
         or set(contents) != {"source_sha256", "chapters", "end_before"}
@@ -341,26 +568,29 @@ def export_chapter(
     chapter_section_ids: tuple[str, ...] = (),
     linked_section_ids: tuple[str, ...] = (),
     contents: Path | None = None,
+    automatic: bool = False,
     opener_pdf: Path | None = None,
 ) -> tuple[Path, str]:
     """Verify ORIGINAL parent locally, then export ONLY selected canonical evidence."""
     if type(chapter_number) is not int or chapter_number < 1:
         raise SelectedSourceStop("chapter number must be positive integer")
     mapping = None
-    if contents is not None:
-        if chapter_section_ids:
+    if automatic or contents is not None:
+        if chapter_section_ids or (automatic and contents is not None):
             raise SelectedSourceStop("select one chapter boundary method")
         ref, book = runner.load_candidate_for_analysis(candidate_ref)
         mapping = chapter_map(
             book,
-            pipeline_plan.strict_json(pipeline_plan._read(contents, pipeline_plan.MAX_JSON)),
+            pipeline_plan.strict_json(pipeline_plan._read(contents, pipeline_plan.MAX_JSON))
+            if contents is not None
+            else None,
             opener_pdf=opener_pdf,
         )
         if chapter_number > len(mapping["chapters"]):
             raise SelectedSourceStop("chapter is absent from contents")
         chapter_section_ids = tuple(mapping["chapters"][chapter_number - 1])
     elif opener_pdf is not None:
-        raise SelectedSourceStop("opener OCR requires reviewed contents")
+        raise SelectedSourceStop("opener OCR requires automatic or reviewed chapter mapping")
     if (
         not chapter_section_ids
         or set(chapter_section_ids) & set(linked_section_ids)
@@ -679,23 +909,25 @@ def main(argv: list[str] | None = None) -> int:
     boundaries = parser.add_mutually_exclusive_group(required=True)
     boundaries.add_argument("--chapter-sections", nargs="+")
     boundaries.add_argument("--contents", type=Path)
+    boundaries.add_argument("--auto-chapters", action="store_true")
     parser.add_argument("--opener-pdf", type=Path)
     parser.add_argument("--linked-sections", nargs="*", default=[])
     args = parser.parse_args(argv)
     try:
         from .orchestrator import BookOrchestrator
 
+        method: dict[str, Any] = {}
+        if args.auto_chapters:
+            method["automatic"] = True
+        if args.contents or args.opener_pdf:
+            method.update(contents=args.contents, opener_pdf=args.opener_pdf)
         path, digest = export_chapter(
             BookOrchestrator(args.artifact_root),
             args.candidate_ref,
             chapter_number=args.chapter_number,
             chapter_section_ids=tuple(args.chapter_sections or ()),
             linked_section_ids=tuple(args.linked_sections),
-            **(
-                {"contents": args.contents, "opener_pdf": args.opener_pdf}
-                if args.contents or args.opener_pdf
-                else {}
-            ),
+            **method,
         )
         print(
             json.dumps({"status": "SELECTED_SCOPE_EXPORTED", "sha256": digest, "path": str(path)})

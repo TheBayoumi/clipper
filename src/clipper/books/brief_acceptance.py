@@ -1,4 +1,4 @@
-"""Mechanical product-spec acceptance checks for a constrained chapter brief.
+"""Mechanical product-spec acceptance checks for a configured chapter brief.
 
 These checks read only the brief and the frozen source ledger. They never call a
 model and never need a person. Each criterion returns pass/fail plus a short
@@ -140,7 +140,11 @@ def structural_boundary_valid(criteria: list[Criterion]) -> bool:
 
 
 def check_brief(
-    brief: dict[str, Any], ledger: dict[str, Any], loop_policy: str = "advisory"
+    brief: dict[str, Any],
+    ledger: dict[str, Any],
+    loop_policy: str = "advisory",
+    *,
+    require_narrative_flags: bool = True,
 ) -> list[Criterion]:
     if loop_policy not in LOOP_POLICIES:
         raise ValueError(f"loop_policy must be one of {LOOP_POLICIES}, got {loop_policy!r}")
@@ -152,7 +156,7 @@ def check_brief(
     def uid(span: dict[str, Any]) -> str:
         return str(span["id"] if span["id"] in by_id else by_source[span["original_source_id"]])
 
-    main_spine = Counter(hybrid._anchor_spine(e) for e in entries).most_common(1)[0][0]
+    main_spine = hybrid._main_spine(entries)
     beats = brief["beats"]
     coverage = brief["coverage"]
     out: list[Criterion] = []
@@ -264,8 +268,13 @@ def check_brief(
     add("final_beat_ends_on_narrative_unit", bad)
 
     bad = []
+    # Free-form profiles have no role/loop fields in their exact reply contract.
+    # Never infer that exemption from a field missing in a constrained reply.
     if "loop_in_final" not in brief:
-        bad.append("brief predates the narrative flags (legacy schema)")
+        if require_narrative_flags:
+            bad.append("brief predates the narrative flags (legacy schema)")
+        elif any(key in brief for key in hybrid.NARRATIVE_FLAGS):
+            bad.append("unexpected narrative flags")
     elif brief["loop_in_final"] != bool(final["loop_ending"]):
         bad.append("loop_in_final disagrees with final beat")
     if "loop_in_final" not in brief:

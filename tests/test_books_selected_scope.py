@@ -1137,3 +1137,165 @@ def test_private_sequence_pauses_replays_and_requires_human_acceptance(
     row.pop("config")
     with pytest.raises(chapter.ChapterStop, match="chapter job"):
         run()
+
+
+@pytest.mark.parametrize(
+    "headings",
+    [
+        ("Chapter 1", "CHAPTER 2: A New Trial"),
+        ("Chapter One", "Chapter Two"),
+        ("Chapter 1.", "Chapter 2."),
+        ("Chapter I", "Chapter II"),
+        ("1. First Trial", "2. A New Trial"),
+    ],
+)
+def test_discovery_uses_physical_order_without_reviewed_contents(tmp_path, headings, capsys):
+    runner, acquired, _ = ingested(
+        tmp_path,
+        with_image=False,
+        chapter_blocks=(
+            [headings[0], "The worker tried to adjust the dial before starting the engine."],
+            ["The worker repeated that same procedure after lunch."],
+            [headings[1], "Next the worker took a measurement with an oscilloscope."],
+        ),
+    )
+    bundle, _ = selected_scope.export_chapter(
+        runner, acquired.analysis_ref_path, chapter_number=1, automatic=True
+    )
+    data = json.loads(bundle.read_bytes())
+    ids = [s.chapter_id for s in acquired.book.sections]
+    assert data["chapter_section_ids"] == ids[:2]
+    (report,) = (runner.root / "book-candidates/chapter-maps").glob("*.json")
+    assert json.loads(report.read_bytes())["chapters"] == [ids[:2], ids[2:]]
+    assert "worker" not in report.read_text() and "Trial" not in report.read_text()
+    assert (
+        selected_scope.main(
+            [
+                "--artifact-root",
+                str(runner.root),
+                "--candidate-ref",
+                str(acquired.analysis_ref_path),
+                "--chapter-number",
+                "1",
+                "--auto-chapters",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["sha256"] == bundle.stem
+    with pytest.raises(selected_scope.SelectedSourceStop):
+        selected_scope.export_chapter(
+            runner,
+            acquired.analysis_ref_path,
+            chapter_number=1,
+            automatic=True,
+            chapter_section_ids=(ids[2],),
+        )
+
+
+def test_automatic_epub_and_pdf_backtest_rejects_uncertain_boundaries(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from clipper.books.contracts import SourceBlock
+
+    _, acquired, _ = ingested(tmp_path, with_image=False, paragraphs=8)
+
+    def source(lines, kind="p"):
+        return replace(
+            acquired.book,
+            blocks=tuple(
+                SourceBlock(f"s{i}:b0001", f"s{i}", "x", kind, line) for i, line in enumerate(lines)
+            ),
+        )
+
+    for lines in (
+        ["Chapter 1", "Chapter 3"],
+        ["Chapter 1", "Chapter 2", "Chapter 2"],
+        ["Chapter 1", "Chapter 2", "Chapter 4"],
+        ["Chapter 1", "Chapter 2\nChapter 3"],
+        ["Chapter 1", "Chapter 2 describes the way a process went wrong."],
+        ["No headings", "No chapter evidence"],
+        ["Chapter 1", "Appendix", "Chapter 2"],
+    ):
+        with pytest.raises(selected_scope.SelectedSourceStop):
+            selected_scope.chapter_map(source(lines))
+    titled = source(["Contents", "Steady Hands", "Quiet Engine", "Notes"], "h1")
+    result = selected_scope.chapter_map(titled)
+    assert result["chapters"] == [["s1"], ["s2"]]
+    with pytest.raises(selected_scope.SelectedSourceStop, match="multiple possible"):
+        selected_scope.chapter_map(
+            replace(
+                titled,
+                blocks=(
+                    *titled.blocks,
+                    SourceBlock("s1:b0002", "s1", "x", "h1", "Another Opening"),
+                ),
+            )
+        )
+    with pytest.raises(selected_scope.SelectedSourceStop, match="mixed"):
+        selected_scope.chapter_map(source(["Chapter 1", "Unknown", "Chapter 2"], "h1"))
+    pdf = replace(
+        acquired.book,
+        source=replace(acquired.book.source, format="pdf"),
+        blocks=(
+            SourceBlock("a", "page-0001", "p1", "image", ""),
+            SourceBlock("b", "page-0002", "p2", "pdf_text", "A continued paragraph."),
+            SourceBlock("c", "page-0003", "p3", "pdf_text", "Chapter 2"),
+            SourceBlock("d", "page-0004", "p4", "pdf_text", "Bibliography"),
+        ),
+    )
+    seen = []
+
+    def read_headers(book, path, sections):
+        seen.append(sections)
+        return {"page-0001": "Chapter 1"}, "b" * 64
+
+    monkeypatch.setattr(selected_scope, "_pdf_headings", read_headers)
+    result = selected_scope.chapter_map(pdf, opener_pdf=tmp_path / "edition.pdf")
+    assert seen == [["page-0001"]]
+    assert result["chapters"] == [["page-0001", "page-0002"], ["page-0003"]]
+    assert result["openers"]["page-0001"]["origin"] == "ocr"
+    assert result["ocr_identity_sha256"] == "b" * 64
+    monkeypatch.setattr(
+        selected_scope,
+        "_pdf_headings",
+        lambda *args: ({"page-0001": "Chapter 1\nChapter 2"}, "c" * 64),
+    )
+    with pytest.raises(selected_scope.SelectedSourceStop, match="multiple OCR"):
+        selected_scope.chapter_map(pdf, opener_pdf=tmp_path / "edition.pdf")
+
+
+def test_automatic_split_opener_excludes_page_numbers_and_repeated_headings(tmp_path):
+    from dataclasses import replace
+
+    from clipper.books.contracts import SourceBlock
+
+    _, acquired, _ = ingested(tmp_path, with_image=False, paragraphs=8)
+
+    def mapping(lines, **kwargs):
+        source = replace(acquired.book.source, format="pdf")
+        book = replace(
+            acquired.book,
+            source=source,
+            blocks=tuple(
+                SourceBlock(f"p{i}", f"page-{i:04d}", f"p{i}", "pdf_text", line)
+                for i, line in enumerate(lines, 1)
+            ),
+        )
+        return selected_scope.chapter_map(book, **kwargs)
+
+    result = mapping(
+        [
+            "Contents\n1. First Trial\n2. Second Trial",
+            "1\nFirst Trial",
+            "17\nThe story continues.",
+            "2.\nSecond Trial",
+            "Notes",
+        ]
+    )
+    assert result["chapters"] == [["page-0002", "page-0003"], ["page-0004"]]
+    with pytest.raises(selected_scope.SelectedSourceStop):
+        mapping(["1\nFirst Trial", "1\nFirst Trial", "2.\nSecond Trial"])
+    assert selected_scope._opener_number("الفصل ٢") == 2
+    assert selected_scope._opener_number("Chapter unknown") is None
+    assert selected_scope._opener_number("1. control the inlet") is None

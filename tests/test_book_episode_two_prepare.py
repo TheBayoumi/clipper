@@ -238,7 +238,7 @@ def test_a_plan_that_no_longer_matches_its_fingerprint_is_refused(tmp_path: Path
         pilot.seal(source)
 
 
-def test_approved_chapter_locks_master_and_contiguous_wan_jobs(tmp_path):
+def _synthetic_chapter(tmp_path):
     from PIL import Image
 
     base = tmp_path / "book-candidates"
@@ -305,6 +305,11 @@ def test_approved_chapter_locks_master_and_contiguous_wan_jobs(tmp_path):
         "reviewer": "Synthetic test reviewer",
         "reference_sha256": {"shot-001": pilot.timeline.file_sha(image)},
     }
+    return path, approval, review, source, samples, rate
+
+
+def test_approved_chapter_locks_master_and_contiguous_wan_jobs(tmp_path):
+    path, approval, review, source, samples, rate = _synthetic_chapter(tmp_path)
     target = tmp_path / "job" / "source"
     pilot.write(approval, {**review, "rights_confirmed": False})
     with pytest.raises(pilot.EpisodeTwoError):
@@ -345,3 +350,214 @@ def test_approved_chapter_locks_master_and_contiguous_wan_jobs(tmp_path):
     with pytest.raises(pilot.EpisodeTwoError, match="audio changed"):
         pilot.chapter_jobs(path, approval, tmp_path / "bad")
     assert not (tmp_path / "bad").exists()
+
+
+def test_private_render_requests_require_approvals_and_exact_inputs(tmp_path):
+    path, _, review, *_ = _synthetic_chapter(tmp_path)
+    folder = tmp_path / "private"
+    folder.mkdir()
+    assert assemble.advance_media(path, folder, "render")["status"] == "AWAITING_VISUAL_REFERENCE"
+    (tmp_path / "frames").rename(folder / "frames")
+    pilot.write(folder / "story-approval.json", review)
+    assert assemble.advance_media(path, folder, "visuals")["status"] == "VISUALS_VERIFIED"
+    assert not (folder / "source").exists()
+    status = assemble.advance_media(path, folder, "render")
+    assert status["status"] == "AWAITING_WAN_OUTPUTS" and status["jobs"] == 2
+    assert assemble.advance_media(path, folder, "render") == status
+    original = folder / "source" / "shot-00.wav"
+    original.write_bytes(b"stale")
+    with pytest.raises(editor.AssemblyError):
+        assemble.advance_media(path, folder, "render")
+    assert not (folder / "final").exists()
+
+
+def test_chapter_visual_requests_bound_to_approved_story_and_reference(tmp_path):
+    import shutil
+
+    path, _, review, *_ = _synthetic_chapter(tmp_path)
+    folder = tmp_path / "private"
+    folder.mkdir()
+    shutil.copyfile(tmp_path / "frames" / "shot-001.png", folder / "reference.png")
+    approval = {
+        "schema": "clipper-chapter-reference-approval-v1",
+        "storyboard_identity": review["storyboard_identity"],
+        "rights_confirmed": True,
+        "reviewer": "Test",
+        "reference_sha256": review["reference_sha256"]["shot-001"],
+        "decision": "APPROVE_KEYFRAME_INPUT",
+    }
+    pilot.write(folder / "reference-approval.json", approval)
+    status = assemble.advance_media(path, folder, "visuals")
+    assert status["status"] == "AWAITING_KEYFRAMES"
+    requests = pilot.load(folder / "keyframe-requests.json")
+    assert len(requests["jobs"]) == 1
+    req = requests["jobs"][0]
+    assert "Move the latch." in req["prompt"] and req["shot_id"] == "shot-001"
+    assert req["storyboard_plan_sha256"] == review["storyboard_identity"]
+    assert req["publish_eligible"] is False
+    assert assemble.advance_media(path, folder, "visuals") == status
+    # A copied digest on contradictory per-shot evidence cannot authorize the frame.
+    from PIL import Image
+
+    frames = folder / "frames"
+    frames.mkdir()
+    image = frames / "shot-001.png"
+    Image.effect_noise((832, 1472), 60).convert("RGB").save(image)
+    manifest = {
+        **req,
+        "stage": "KEYFRAME_AWAITING_VISUAL_REVIEW",
+        "status": "FRAME_GENERATED_TECHNICAL_CANDIDATE",
+        "image_sha256": pilot.timeline.file_sha(image),
+    }
+    pilot.write(image.with_suffix(".json"), dict(manifest, prompt="another shot"))
+    with pytest.raises(editor.AssemblyError, match="unverified"):
+        assemble.advance_media(path, folder, "visuals")
+    pilot.write(image.with_suffix(".json"), manifest)
+    assert assemble.advance_media(path, folder, "visuals")["status"] == "AWAITING_STORY_REVIEW"
+    review["reference_sha256"]["shot-001"] = manifest["image_sha256"]
+    pilot.write(folder / "story-approval.json", review)
+    assert assemble.advance_media(path, folder, "visuals")["status"] == "VISUALS_VERIFIED"
+    pilot.write(folder / "reference-approval.json", {**approval, "rights_confirmed": False})
+    with pytest.raises(ValueError):
+        assemble.advance_media(path, folder, "visuals")
+
+
+def _backtest_chapter_shots(tmp_path, make_clip):
+    """Offline fixture for the reviewed private assembly path. Synthetic inputs only."""
+    from test_book_assembly_trust_boundary import _write_approvals
+    from wan_shared_shot_cache import WAN_MODEL_ID, WAN_REVISION
+
+    path, _, review, *_ = _synthetic_chapter(tmp_path)
+    folder = tmp_path / "private"
+    folder.mkdir()
+    (tmp_path / "frames").rename(folder / "frames")
+    pilot.write(folder / "story-approval.json", review)
+    assert assemble.advance_media(path, folder, "render")["status"] == "AWAITING_WAN_OUTPUTS"
+    source = folder / "source"
+    edl = pilot.load(source / "audio-locked-edl.json")
+    requests = pilot.load(source / "render-jobs.json")
+    folders = []
+    for job in requests["jobs"]:
+        index = job["index"]
+        target = folder / "rendered" / f"shot-{index:02d}"
+        target.mkdir(parents=True)
+        folders.append(target)
+        clip = target / "wan-s2v-candidate.mp4"
+        make_clip(clip, index)
+        assert clip.stat().st_size >= 300000
+        pilot.write(
+            target / "model-evidence.json",
+            {
+                "schema": "clipper-wan-s2v-modal-v1",
+                "model_id": WAN_MODEL_ID,
+                "model_revision": WAN_REVISION,
+                "image_sha256": pilot.timeline.file_sha(source / "frames" / job["frame"]),
+                "audio_sha256": job["audio_sha256"],
+                "video_sha256": pilot.timeline.file_sha(clip),
+                "seed": job["seed"],
+                "prompt_sha256": hashlib.sha256(job["prompt"].encode()).hexdigest(),
+                "creative_review": "PENDING",
+                "publish_eligible": False,
+                "status": "CANDIDATE_GENERATED_NOT_VISUALLY_APPROVED",
+            },
+        )
+    assert assemble.advance_media(path, folder, "render")["status"] == "AWAITING_SHOT_REVIEW"
+    assert not (folder / "final").exists()
+    assert all(s["narration_text"] == "A synthetic example." for s in edl["shots"])
+    _write_approvals(
+        edl["shots"],
+        edl["fingerprint"],
+        folders,
+        source / "frames",
+        frame_names=[s["source_shot_id"] for s in edl["shots"]],
+    )
+    return path, folder
+
+
+def test_chapter_master_requires_bound_review_and_checks_every_resume(tmp_path, monkeypatch):
+    def media(command):
+        if command[0] == "ffprobe":
+            if "clean-master" in command[-1]:
+                return json.dumps(
+                    {
+                        "format": {"duration": "8.0"},
+                        "streams": [
+                            {
+                                "codec_type": "video",
+                                "width": 1080,
+                                "height": 1920,
+                                "r_frame_rate": "24/1",
+                                "nb_frames": "192",
+                                "duration": "8",
+                            },
+                            {"codec_type": "audio", "duration": "8"},
+                        ],
+                    }
+                )
+            return json.dumps({"format": {"duration": "4.0"}, "streams": [{"codec_type": "video"}]})
+        if "-filter_complex" in command:
+            Path(command[-1]).write_bytes(b"synthetic container")
+        return ""
+
+    monkeypatch.setattr(editor, "run", media)
+    path, folder = _backtest_chapter_shots(
+        tmp_path, lambda f, i: f.write_bytes(bytes([i]) * 310000)
+    )
+
+    def advance(target="render"):
+        return assemble.advance_media(path, folder, target)
+
+    assert advance("video")["status"] == "VIDEO_VERIFIED"
+    assert not (folder / "final").exists()
+    pending = advance()
+    assert pending["status"] == "AWAITING_MASTER_REVIEW" and pending["publish_eligible"] is False
+    approved = {k: v for k, v in pending.items() if k not in ("jobs", "status")}
+    approved.update(
+        schema="clipper-private-master-review-v1",
+        decision="ACCEPT_PRIVATE_MASTER",
+        reviewer="Synthetic fixture",
+    )
+    review = folder / "final-review.json"
+    pilot.write(review, {**approved, "assets_sha256": "0" * 64})
+    with pytest.raises(editor.AssemblyError, match="exact final"):
+        advance()
+    pilot.write(review, approved)
+    accepted = advance()
+    assert accepted["status"] == "PRIVATE_MASTER_ACCEPTED" and accepted["publish_eligible"] is False
+    receipt = folder / "final" / "clean-master-evidence.json"
+    prior = pilot.load(receipt)
+    pilot.write(receipt, {**prior, "shot_count": 1})
+    with pytest.raises(editor.AssemblyError, match="stale"):
+        advance()
+    pilot.write(receipt, prior)
+    (folder / "final" / "clean-master.mp4").write_bytes(b"altered")
+    with pytest.raises(editor.AssemblyError, match="stale"):
+        advance()
+
+
+@pytest.mark.parametrize("durations", [("8", "2"), ("3", "8"), ("8", None), ("8", "N/A")])
+def test_chapter_master_detects_truncated_stream_even_with_valid_container(
+    tmp_path, monkeypatch, durations
+):
+    probe = {
+        "format": {"duration": "8"},
+        "streams": [
+            {
+                "codec_type": "video",
+                "width": 1080,
+                "height": 1920,
+                "r_frame_rate": "24/1",
+                "nb_frames": "192",
+                "duration": durations[0],
+            },
+            {"codec_type": "audio", "duration": durations[1]},
+        ],
+    }
+    plan = {
+        "schema": pilot.timeline.CHAPTER_SCHEMA,
+        "audio": {"samples": 8 * 24000},
+        "output": {"frames": 192},
+    }
+    monkeypatch.setattr(editor, "run", lambda cmd: json.dumps(probe))
+    with pytest.raises(editor.AssemblyError):
+        editor.verify_master(tmp_path / "invalid.mp4", plan)

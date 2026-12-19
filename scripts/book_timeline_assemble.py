@@ -199,6 +199,35 @@ def _prepare(
     return checked, frames
 
 
+def verify_master(master: Path, plan: dict[str, Any]) -> float:
+    frames = plan["audio"]["samples"]
+    media = probe(master)
+    video = [s for s in media.get("streams", []) if s.get("codec_type") == "video"]
+    sound = [s for s in media.get("streams", []) if s.get("codec_type") == "audio"]
+    if (
+        len(video) != 1
+        or len(sound) != 1
+        or (video[0].get("width"), video[0].get("height")) != (1080, 1920)
+        or video[0].get("r_frame_rate") != "24/1"
+        or int(video[0].get("nb_frames", 0)) != plan["output"]["frames"]
+        or not math.isclose(float(media["format"]["duration"]), frames / RATE, abs_tol=0.12)
+    ):
+        raise AssemblyError("assembled master failed source duration/geometry QA")
+    if plan.get("schema") == CHAPTER_SCHEMA:
+        # A full-length picture can hide truncated narration in the container duration.
+        try:
+            streams_match = all(
+                math.isclose(float(stream["duration"]), frames / RATE, abs_tol=0.12)
+                for stream in (video[0], sound[0])
+            )
+        except (KeyError, ValueError, TypeError):
+            streams_match = False
+        if not streams_match:
+            raise AssemblyError("chapter master has missing or mismatched stream durations")
+    run(["ffmpeg", "-v", "error", "-xerror", "-i", str(master), "-f", "null", "-"])
+    return float(media["format"]["duration"])
+
+
 def assemble(
     plan: dict[str, Any],
     audio_path: Path,
@@ -206,7 +235,7 @@ def assemble(
     output_dir: Path,
 ) -> dict[str, Any]:
     """Render a clean master; all audio comes from the verified unmodified WAV."""
-    verified, frames = _prepare(plan, audio_path, assets)
+    verified, _ = _prepare(plan, audio_path, assets)
     output_dir.mkdir(parents=True, exist_ok=True)
     target = output_dir / "clean-master.mp4"
     temporary = output_dir / ".clean-master-incomplete.mp4"
@@ -261,31 +290,30 @@ def assemble(
     ]
     try:
         run(command)
-        media = probe(temporary)
-        video = [s for s in media.get("streams", []) if s.get("codec_type") == "video"]
-        sound = [s for s in media.get("streams", []) if s.get("codec_type") == "audio"]
-        if (
-            len(video) != 1
-            or len(sound) != 1
-            or (video[0].get("width"), video[0].get("height")) != (1080, 1920)
-            or video[0].get("r_frame_rate") != "24/1"
-            or int(video[0].get("nb_frames", 0)) != plan["output"]["frames"]
-            or not math.isclose(float(media["format"]["duration"]), frames / RATE, abs_tol=0.12)
-        ):
-            raise AssemblyError("assembled master failed source duration/geometry QA")
-        run(["ffmpeg", "-v", "error", "-i", str(temporary), "-f", "null", "-"])
+        duration = verify_master(temporary, plan)
         temporary.replace(target)
     finally:
         temporary.unlink(missing_ok=True)
-    evidence = {
+    evidence = master_evidence(plan, audio_path, target, duration)
+    evidence_path = output_dir / "clean-master-evidence.json"
+    evidence_path.write_text(
+        json.dumps(evidence, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    return evidence
+
+
+def master_evidence(
+    plan: dict[str, Any], audio_path: Path, target: Path, duration: float
+) -> dict[str, Any]:
+    return {
         "schema": EVIDENCE_SCHEMA,
         "episode_id": plan["episode_id"],
         "edl_fingerprint": plan["fingerprint"],
         "original_audio_sha256": file_sha(audio_path),
         "video_sha256": file_sha(target),
-        "shot_count": len(verified),
+        "shot_count": len(plan["shots"]),
         "picture_frames_requested": plan["output"]["frames"],
-        "duration_seconds": float(media["format"]["duration"]),
+        "duration_seconds": duration,
         "overlay_mode": "NONE",
         "embedded_clip_audio": "DISCARDED",
         "single_authoritative_narration": True,
@@ -293,11 +321,6 @@ def assemble(
         "creative_review": "PENDING",
         "publish_eligible": False,
     }
-    evidence_path = output_dir / "clean-master-evidence.json"
-    evidence_path.write_text(
-        json.dumps(evidence, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
-    return evidence
 
 
 def make_legacy_replay(

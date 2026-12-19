@@ -229,6 +229,7 @@ def freeze(
     if set(reading_order) != set(by_id) or len(set(reading_order)) != len(reading_order):
         raise HybridStop("selected chapter source traversal is incomplete or reordered")
     entries: list[dict[str, Any]] = []
+    linked = identity.get("linked_sections")
     for ordinal, sid in enumerate(reading_order, 1):
         unit = by_id[sid]
         short_id = f"s{ordinal:04d}"
@@ -243,6 +244,11 @@ def freeze(
                 "research_link_status": unit.get("research_link_status"),
                 "anchor": unit.get("anchor"),
                 "section_id": unit.get("section_id"),
+                **(
+                    {"linked_section": unit.get("section_id") in linked}
+                    if isinstance(linked, list)
+                    else {}
+                ),
                 "source_path": unit.get("source_path"),
                 "unit_fingerprint": unit.get("unit_fingerprint"),
                 "original_parent_ordinal": unit.get("original_parent_ordinal"),
@@ -1882,7 +1888,17 @@ def _indexed_decisions(audits: list[dict[str, Any]]) -> dict[str, dict[str, Any]
     return {row["id"]: row for audit in audits for row in audit["decisions"]}
 
 
+def _main_spine(entries: list[dict[str, Any]]) -> str:
+    # A chapter can cover many PDF pages or spine items. Only legacy ledgers
+    # without an explicit selection need the historical majority heuristic.
+    if any("linked_section" in entry for entry in entries):
+        return "selected-chapter"
+    return Counter(map(_anchor_spine, entries)).most_common(1)[0][0]
+
+
 def _anchor_spine(entry: dict[str, Any]) -> str:
+    if "linked_section" in entry:
+        return "linked-material" if entry["linked_section"] else "selected-chapter"
     anchor = entry.get("anchor")
     return anchor.partition(":")[0] if isinstance(anchor, str) else ""
 
@@ -1916,7 +1932,7 @@ def _non_narratable(entry: dict[str, Any], main_spine: str) -> str | None:
 def _host_omissions(entries: list[dict[str, Any]]) -> dict[str, str]:
     if not entries:
         return {}
-    main_spine = Counter(map(_anchor_spine, entries)).most_common(1)[0][0]
+    main_spine = _main_spine(entries)
     return {
         entry["id"]: reason
         for entry in entries

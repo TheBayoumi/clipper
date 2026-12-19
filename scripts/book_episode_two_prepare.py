@@ -483,7 +483,8 @@ def chapter_jobs(board_path: Path, approval_path: Path, target: Path) -> str:
         or result.get("publish_eligible") is not False
         or board.get("preproduction_identity") != timeline.digest(result)
         or not pipeline_plan.is_digest(result.get("script_approval_sha256"))
-        or result.get("text_provenances") != ["ACTUAL_CPU_QWEN"] * 5
+        or result.get("text_provenances")
+        not in (["ACTUAL_CPU_QWEN"] * 5, ["ACTUAL_CUDA_QWEN"] * 4 + ["ACTUAL_CPU_QWEN"])
         or result.get("audio_provenance") != "ACTUAL_CPU_KOKORO"
         or approval.get("schema") != "clipper-private-story-approval-v1"
         or approval.get("decision") != "APPROVE_PRIVATE_RENDER_INPUTS"
@@ -589,7 +590,7 @@ def chapter_jobs(board_path: Path, approval_path: Path, target: Path) -> str:
                         "source_shot_id": sid,
                         "character_action": shot["action"],
                         "setting": scene["environment_id"],
-                        "scene_narration": scene["narration"],
+                        "narration_text": scene["narration"],
                         "prompt": prompt,
                         "start_sample": cursor,
                         "end_sample": stop,

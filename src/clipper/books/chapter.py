@@ -1786,6 +1786,7 @@ def _stage(
     completion: Callable[[dict[str, object]], str | scripting.PinnedQwenRawReceipt] | None,
     *,
     replay_only: bool = False,
+    replay_device: str | None = None,
     prepared_request: dict[str, object] | None = None,
     contract_version: str | None = None,
     safe_context_tokens: int | None = None,
@@ -1858,9 +1859,12 @@ def _stage(
             prompt_tokens + plan.max_new_tokens > safe_context_tokens
         ):
             raise ChapterStop("hybrid complete prompt and reserved output exceed safe context")
-    provenance = (
-        f"ACTUAL_{scripting._qwen_device().upper()}_QWEN" if real_qwen else "INJECTED_TEST_PRODUCER"
-    )
+    if replay_device is not None and (
+        not replay_only or not real_qwen or replay_device not in {"cpu", "cuda"}
+    ):
+        raise ChapterStop("device binding requires a cache-only original provider")
+    device = replay_device or scripting._qwen_device()
+    provenance = f"ACTUAL_{device.upper()}_QWEN" if real_qwen else "INJECTED_TEST_PRODUCER"
     stage_key = content_fingerprint(
         {
             "contract": stage,
@@ -2785,6 +2789,7 @@ def _evaluate_hybrid_chapter(
     script_only: bool = False,
     pipeline_config: object | None = None,
     script_approval: object | None = None,
+    replay_device: str | None = None,
 ) -> dict[str, object]:
     """One exact-source chapter argument, disjoint audits, reconciliation and human gate.
 
@@ -3094,6 +3099,25 @@ def _evaluate_hybrid_chapter(
     else:
         raise ChapterStop("hybrid injected-test tokenizer counter is required")
 
+    material = whole_book.hybrid_chapter_producer_material()
+    if replay_device is not None:
+        # Rebuild a transferred cache key only. Never change the process device
+        # or let a producer run under the recorded device of a different worker.
+        if (
+            not authentic
+            or configured is None
+            or replay_device not in {"cpu", "cuda"}
+            or not (set(configured_stages) - {"source", "human_review", "narration", "direction"})
+            <= configured_replay
+        ):
+            raise ChapterStop("transferred text requires disabled generation stages")
+        material = {
+            **material,
+            "generation": {
+                **cast(dict[str, object], material["generation"]),
+                "device": replay_device,
+            },
+        }
     producer = chapter_hybrid.producer_identity(
         ledger_sha256=ledger["ledger_sha256"],
         chapter_scope_sha256=manifest_sha,
@@ -3103,7 +3127,7 @@ def _evaluate_hybrid_chapter(
             if configured is None
             else content_fingerprint({"contract": "CONFIGURED_HYBRID_SOURCE_V1"})
         ),
-        model_producer=whole_book.hybrid_chapter_producer_material(),
+        model_producer=material,
     )
     producer_sha256 = chapter_hybrid.digest(producer)
     summary["producer_identity_sha256"] = producer_sha256
@@ -3157,6 +3181,11 @@ def _evaluate_hybrid_chapter(
                 "configured_stage_contract": "CONFIGURED_HYBRID_STAGE_V1",
             }
             replay_only = replay_only or config_name in configured_replay
+            if replay_device is not None and config_name == "direction":
+                stage_producer = {
+                    **stage_producer,
+                    "model_producer": whole_book.hybrid_chapter_producer_material(),
+                }
         try:
             prepared, request_key, _count = chapter_hybrid.request(
                 request_stage,
@@ -3218,6 +3247,7 @@ def _evaluate_hybrid_chapter(
             validate,
             completion,
             replay_only=replay_only,
+            replay_device=None if config_name == "direction" else replay_device,
             prepared_request=prepared,
             contract_version=contract_version,
             safe_context_tokens=chapter_hybrid.SAFE_CONTEXT_TOKENS,
@@ -3557,6 +3587,20 @@ def _evaluate_hybrid_chapter(
             ),
         }
     )
+    if configured is not None:
+        from . import brief_acceptance
+
+        checks = brief_acceptance.check_brief(
+            brief, ledger, require_narrative_flags=constrain_audit_json
+        )
+        failures = [item.name for item in checks if not item.passed and not item.advisory]
+        summary["brief_acceptance_sha256"] = content_fingerprint([asdict(item) for item in checks])
+        summary["brief_acceptance_failures"] = failures
+        if (not checks or failures) and review_file is not None:
+            raise ChapterStop(
+                "reviewed chapter failed mandatory brief acceptance criteria: "
+                + ", ".join(failures)
+            )
     if configured is not None and configured["targets"] == ["brief"]:
         summary["status"] = "BRIEF_READY_UNREVIEWED"
         retain_configured_receipt()
@@ -3598,13 +3642,6 @@ def _evaluate_hybrid_chapter(
         configured_results["human_review"] = "HUMAN_ATTESTED"
     summary["human_review_sha256"] = review_sha
     summary["human_attested_beat_count"] = len(human["beat_decisions"])
-    if configured is not None and model_profile.active().constrain_audit_json:
-        from . import brief_acceptance
-
-        checks = brief_acceptance.check_brief(brief, ledger)
-        if any(not item.passed and not item.advisory for item in checks):
-            raise ChapterStop("reviewed chapter failed mandatory brief acceptance criteria")
-        summary["brief_acceptance_sha256"] = content_fingerprint([asdict(item) for item in checks])
     if on_resume_verified is not None:
         if not replay:
             raise ChapterStop("hybrid resume claim requires exact journaled brief")
@@ -3703,6 +3740,11 @@ def _evaluate_hybrid_chapter(
     if script_only or configured is not None:
         record = {
             "schema": "clipper-chapter-private-script-result-v1",
+            **(
+                {"brief_acceptance_sha256": summary["brief_acceptance_sha256"]}
+                if configured is not None
+                else {}
+            ),
             "chapter_scope_identity": chapter_key,
             "source_ledger_sha256": summary["source_ledger_sha256"],
             "selected_source_bundle_sha256": verified.bundle_sha256,
@@ -3804,7 +3846,20 @@ def _evaluate_hybrid_chapter(
     )
     if on_stage_progress is not None:
         on_stage_progress("DIRECTION_VERIFIED", direction_key)
-    if any(origin != argument_origin for origin in (adapt_origin, script_origin, direction_origin)):
+    expected_direction = argument_origin
+    if (
+        downstream
+        and replay_device == "cuda"
+        and scripting._qwen_device() == "cpu"
+        and argument_origin == "ACTUAL_CUDA_QWEN"
+    ):
+        # Only the already verified, fully replayed script may pass to a local director.
+        expected_direction = "ACTUAL_CPU_QWEN"
+    if (
+        adapt_origin != argument_origin
+        or script_origin != argument_origin
+        or direction_origin != expected_direction
+    ):
         raise ChapterStop("hybrid chapter text stages have mismatched producer provenance")
     synthetic = (
         argument_origin not in {"ACTUAL_CPU_QWEN", "ACTUAL_CUDA_QWEN"}

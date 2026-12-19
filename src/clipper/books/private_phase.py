@@ -8,6 +8,7 @@ import re
 import stat
 import tempfile
 from contextlib import AbstractContextManager, redirect_stderr, redirect_stdout
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -561,6 +562,19 @@ def verify_completed(files: dict[str, bytes], run: dict[str, Any], report: dict[
                 "checkpoint review packet mismatch",
             )
             return
+        from . import brief_acceptance
+
+        try:
+            criteria = brief_acceptance.check_brief(
+                brief, source, require_narrative_flags=model_profile.active().constrain_audit_json
+            )
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+            raise PrivatePhaseError("malformed checkpoint brief") from None
+        require(
+            bool(criteria) and all(c.passed or c.advisory for c in criteria),
+            "checkpoint brief acceptance",
+        )
+        acceptance = content_fingerprint([asdict(c) for c in criteria])
         adaptation = _artifact(
             files, "adaptation", ids.get("adaptation_identity"), provenance, index
         )
@@ -573,6 +587,7 @@ def verify_completed(files: dict[str, bytes], run: dict[str, Any], report: dict[
         isinstance(scenes, list)
         and len(scenes) >= 2
         and result.get("scene_count") == len(scenes)
+        and result.get("brief_acceptance_sha256") == acceptance
         and adaptation.get("brief_sha256") == script.get("brief_sha256") == brief["brief_sha256"]
         and result.get("schema") == "clipper-chapter-private-script-result-v1"
         and content_fingerprint(result) == result_id == ids.get("final_result_identity")

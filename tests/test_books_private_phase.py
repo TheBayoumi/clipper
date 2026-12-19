@@ -323,22 +323,46 @@ def _completed(script=False):
         )
         return aid
 
+    from dataclasses import asdict
+
+    from clipper.books import brief_acceptance
+
+    sentences = ["The operator moved the lever carefully.", "Afterward the machine came to rest."]
     ledger = chapter_hybrid.freeze(
         [
             dict(
-                source_id="input",
+                source_id=f"input{i}",
                 kind="CANONICAL_WORK_UNIT",
-                text="test",
-                text_sha256=phase.sha(b"test"),
+                text=text,
+                text_sha256=phase.sha(text.encode()),
             )
+            for i, text in enumerate(sentences)
         ],
         [],
-        ["input"],
+        ["input0", "input1"],
         dict(chapter=1, selected_bundle_sha256=bundle, section_manifest_sha256=section),
     )
     files[f"{base}/source-ledger.json"] = encode(ledger)
     ledger_sha = phase.sha(encode(ledger))
-    brief = dict(ledger_sha256=ledger["ledger_sha256"], beats=[{"beat_id": "beat-001"}])
+    brief = dict(
+        ledger_sha256=ledger["ledger_sha256"],
+        coverage=[{"id": e["id"], "decision": "keep"} for e in ledger["entries"]],
+        beats=[
+            dict(
+                beat_id=f"beat-{i:03d}",
+                meaning=e["text"],
+                qualification="The lever was moved carefully."
+                if i == 1
+                else "The rest followed the motion.",
+                causal_link="Motion happens first." if i == 1 else "The machine stops last.",
+                spans=[dict(id=e["id"], start=0, end=len(e["text"]), quote=e["text"])],
+            )
+            for i, e in enumerate(ledger["entries"], 1)
+        ],
+    )
+    checks = brief_acceptance.check_brief(brief, ledger, require_narrative_flags=False)
+    assert all(c.passed or c.advisory for c in checks)
+    acceptance = content_fingerprint([asdict(c) for c in checks])
     brief["brief_sha256"] = chapter_hybrid.digest(brief)
     bid = artifact("hybrid_reconcile", brief)
     ids = dict(
@@ -381,6 +405,7 @@ def _completed(script=False):
         )
         result = dict(
             schema="clipper-chapter-private-script-result-v1",
+            brief_acceptance_sha256=acceptance,
             brief_key=bid,
             argument_key=ids["argument_identity"],
             audit_keys=ids["audit_identities"],
@@ -492,13 +517,48 @@ def test_reviewed_script_resume_validates_before_inference(monkeypatch):
     assert "book-candidates/failed-phase.json" in phase.unpack(partial)
 
 
+def _inject_model(monkeypatch, model):
+    from clipper.books import constrained, scripting
+
+    def producer(req):
+        kind = req["messages"][0]["content"].split("This request is for the ")[1].split(" step.")[0]
+        raw = model.complete(kind, req)
+        return scripting.PinnedQwenRawReceipt(raw, phase.sha(raw.encode()), 55, 7, "EOS_VERIFIED")
+
+    monkeypatch.setattr(scripting, "_ORIGINAL_LOCAL_CHAPTER_COMPLETION", producer)
+    monkeypatch.setattr(scripting, "_local_chapter_completion", producer)
+    monkeypatch.setattr(scripting, "_public_book_context", lambda **kw: (None, 10000))
+    monkeypatch.setattr(scripting, "_chapter_context_tokens", lambda *a, **kw: 1000)
+    monkeypatch.setattr(
+        scripting,
+        "_chapter_prompt_encoding",
+        lambda *a, **kw: dict(
+            token_ids=[1, 2, 3],
+            tokenizer_config_sha256="a" * 64,
+            chat_template_sha256="b" * 64,
+            tokenizer_json_sha256=constrained.PINNED_TOKENIZER_SHA256,
+        ),
+    )
+
+
+def _review_bytes(packet):
+    review = packet["review_template"]
+    review["reviewer"] = "Synthetic test reviewer"
+    for row in review["unit_decisions"]:
+        row.update(review="accept", reason="Synthetic source disposition checked")
+    for row in review["beat_decisions"]:
+        row.update(review="support_attested", reason="Synthetic beat support checked")
+    return json.dumps(review).encode()
+
+
+@pytest.mark.parametrize("accelerator", ["none", "L4"])
 def test_private_handoff_requires_every_artifact_and_replays_without_inference(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, accelerator
 ):
     """Simulate the model only. Exercise real private storage, transport, validation and replay."""
     from _integration_fixtures import PROFILE, Model, chapter_texts, selected_source
 
-    from clipper.books import constrained, model_profile, scripting
+    from clipper.books import model_profile, scripting
     from clipper.books.configured_replay import run_sequence
 
     for var in ("GITHUB_ACTIONS", "CODESPACES", "CLIPPER_QWEN_DEVICE"):
@@ -508,38 +568,22 @@ def test_private_handoff_requires_every_artifact_and_replays_without_inference(
         _, selected, section = selected_source(tmp_path, texts)
         model = Model(texts)
 
-        def producer(req):
-            kind = (
-                req["messages"][0]["content"]
-                .split("This request is for the ")[1]
-                .split(" step.")[0]
-            )
-            raw = model.complete(kind, req)
-            return scripting.PinnedQwenRawReceipt(
-                raw, phase.sha(raw.encode()), 55, 7, "EOS_VERIFIED"
-            )
-
-        monkeypatch.setattr(scripting, "_ORIGINAL_LOCAL_CHAPTER_COMPLETION", producer)
-        monkeypatch.setattr(scripting, "_local_chapter_completion", producer)
-        monkeypatch.setattr(scripting, "_public_book_context", lambda **kw: (None, 10000))
-        monkeypatch.setattr(scripting, "_chapter_context_tokens", lambda *a, **kw: 1000)
-        monkeypatch.setattr(
-            scripting,
-            "_chapter_prompt_encoding",
-            lambda *a, **kw: dict(
-                token_ids=[1, 2, 3],
-                tokenizer_config_sha256="a" * 64,
-                chat_template_sha256="b" * 64,
-                tokenizer_json_sha256=constrained.PINNED_TOKENIZER_SHA256,
-            ),
-        )
+        _inject_model(monkeypatch, model)
         packin = {"selected.json": selected.read_bytes(), "section.json": section.read_bytes()}
         manifest, _ = _brief(PROFILE)
         manifest.update(
             bundle_sha256=phase.sha(packin["selected.json"]),
             section_sha256=phase.sha(packin["section.json"]),
         )
+        if accelerator == "L4":
+            monkeypatch.setenv("CLIPPER_QWEN_DEVICE", "cuda")
+            manifest.update(accelerator="L4", resource_approval="EXPLICIT_PRIVATE_L4_PHASE")
         previous = None
+        transfers = tmp_path / "transfers"
+        transfers.mkdir()
+        selected_copy = transfers / "book-candidates" / "selected-scopes" / selected.name
+        selected_copy.parent.mkdir(parents=True)
+        selected_copy.write_bytes(packin["selected.json"])
         for target in ("brief", "script"):
             config = pipeline_plan.template(selected.stem, target, PROFILE)
             if target == "script":
@@ -548,13 +592,7 @@ def test_private_handoff_requires_every_artifact_and_replays_without_inference(
                         "book-candidates/private-host/chapter-1-review-packet.json"
                     ]
                 )
-                review = packet["review_template"]
-                review["reviewer"] = "Synthetic test reviewer"
-                for row in review["unit_decisions"]:
-                    row.update(review="accept", reason="Synthetic source disposition checked")
-                for row in review["beat_decisions"]:
-                    row.update(review="support_attested", reason="Synthetic beat support checked")
-                packin["review.json"] = json.dumps(review).encode()
+                packin["review.json"] = _review_bytes(packet)
                 for name in ("argument", "audits", "reconcile", "human_review"):
                     config["stages"][name]["enabled"] = False
                 manifest.update(
@@ -577,6 +615,9 @@ def test_private_handoff_requires_every_artifact_and_replays_without_inference(
             )
             checked = private_modal.response(report, raw, manifest, content_fingerprint(manifest))
             files = phase.unpack(raw)
+            (transfers / f"{target}.json").write_text(json.dumps(manifest))
+            (transfers / f"{target}.bin").write_bytes(raw)
+            (transfers / f"{target}-report.json").write_text(json.dumps(report))
             removed = set()
             for name in files:
                 if not (
@@ -628,6 +669,232 @@ def test_private_handoff_requires_every_artifact_and_replays_without_inference(
         }
         (restore / "job.json").write_text(json.dumps(job))
         before = len(model.calls)
-        response = run_sequence(restore / "job.json", restore)
-        assert response["status"] == "SCRIPTS_ACCEPTED"
+        monkeypatch.delenv("CLIPPER_QWEN_DEVICE", raising=False)
+        if accelerator == "none":
+            response = run_sequence(restore / "job.json", restore)
+            assert response["status"] == "SCRIPTS_ACCEPTED"
+        (transfers / "cfg.json").write_text(
+            json.dumps(pipeline_plan.template(selected.stem, "script", PROFILE))
+        )
+        (transfers / "review.json").write_bytes(packin["review.json"])
+        (transfers / "accept.json").write_text(json.dumps(approval))
+        row = job["chapters"][0]
+        transfer = {
+            "manifest": "script.json",
+            "manifest_sha256": content_fingerprint(manifest),
+            "previous": "brief.bin",
+            "report": None,
+            "checkpoint": None,
+        }
+        row["transfer"] = transfer
+
+        def run():
+            path = transfers / "sequence.json"
+            path.write_text(json.dumps(job))
+            return run_sequence(path, transfers)
+
+        row["approval"] = None
+        row["transfer"] = {}
+        with pytest.raises(chapter.ChapterStop, match="descriptor"):
+            run()
+        row["transfer"] = transfer
+        transfer["report"] = "script-report.json"
+        with pytest.raises(chapter.ChapterStop, match="does not match"):
+            run()
+        transfer["report"] = None
+        progress = run()
+        assert progress["status"] == "AWAITING_PRIVATE_SCRIPT"
+        prepared = (
+            transfers / "book-candidates" / "private-host" / (progress["input_sha256"] + ".packet")
+        )
+        assert phase.sha(prepared.read_bytes()) == progress["input_sha256"]
+        phase.preflight(manifest, prepared.read_bytes(), (transfers / "brief.bin").read_bytes())
+        transfer.update(report="script-report.json", checkpoint="script.bin")
+        assert run()["status"] == "AWAITING_SCRIPT_REVIEW"
+        row["approval"] = "accept.json"
+        assert run()["status"] == "SCRIPTS_ACCEPTED"
+        assert scripting._qwen_device() == "cpu"
+        transfer["manifest_sha256"] = "1" * 64
+        with pytest.raises(ValueError):
+            run()
+        transfer.update(manifest_sha256=content_fingerprint(manifest), checkpoint="brief.bin")
+        with pytest.raises(ValueError):
+            run()
+        prior_manifest = json.loads((transfers / "brief.json").read_bytes())
+        transfer.update(
+            manifest="brief.json",
+            manifest_sha256=content_fingerprint(prior_manifest),
+            previous=None,
+            report="brief-report.json",
+            checkpoint="brief.bin",
+        )
+        row.update(brief_identity=None, review=None, approval=None)
+        assert run()["status"] == "AWAITING_BRIEF_REVIEW"
         assert len(model.calls) == before
+
+        # Continue a verified CPU or L4 cache with a CPU test waveform and director.
+        from public_book_fixture_support import _hybrid_wav
+
+        from clipper.books import narration
+
+        monkeypatch.setattr(narration, "_kokoro_wav", _hybrid_wav)
+        transfer.update(
+            manifest="script.json",
+            manifest_sha256=content_fingerprint(manifest),
+            previous="brief.bin",
+            report="script-report.json",
+            checkpoint="script.bin",
+        )
+        row.update(
+            brief_identity=checked["brief_identity"], review="review.json", approval="accept.json"
+        )
+        (transfers / "cfg.json").write_text(
+            json.dumps(pipeline_plan.template(selected.stem, "render", PROFILE))
+        )
+        with pytest.raises(chapter.ChapterHostBlocked):
+            run()
+        path = transfers / "sequence.json"
+
+        def advance_media():
+            return run_sequence(
+                path,
+                transfers,
+                allow_local_inference=True,
+                allow_preproduction=True,
+                allow_private_media=True,
+            )
+
+        with pytest.raises(chapter.ChapterHostBlocked):
+            run_sequence(path, transfers, allow_private_media=True)
+        config_path = transfers / "cfg.json"
+        valid = config_path.read_bytes()
+        disabled = json.loads(valid)
+        disabled["stages"]["video"]["enabled"] = False
+        config_path.write_text(json.dumps(disabled))
+        with pytest.raises(chapter.ChapterStop, match="disabled downstream"):
+            advance_media()
+        config_path.write_bytes(valid)
+        output = advance_media()
+        assert output["status"] == "AWAITING_VISUAL_REFERENCE" and not output["publish_eligible"]
+        assert [x[0] for x in model.calls[before:]] == ["chapter_direction"]
+        assert advance_media() == output
+        from clipper.books import configured_replay
+
+        verified = {
+            "storyboard_identity": output["storyboard_identity"],
+            "status": "PRIVATE_MASTER_ACCEPTED",
+            "publish_eligible": False,
+        }
+        monkeypatch.setattr(configured_replay, "_media", lambda *args: verified)
+        finished = advance_media()
+        assert finished["status"] == "PRIVATE_MEDIA_COMPLETE"
+        assert finished["completed"][0]["media"] == verified
+        assert len(model.calls) == before + 1
+
+
+def test_synthetic_chapters_one_then_seven_stop_resume_and_replay(tmp_path, monkeypatch):
+    """Use real selected evidence, private artifacts and reviews with synthetic Qwen receipts."""
+    from _integration_fixtures import PROFILE, Model, chapter_texts
+    from public_book_fixture_support import ingested
+
+    from clipper.books import model_profile, selected_scope
+    from clipper.books.configured_replay import run_sequence
+
+    for name in ("GITHUB_ACTIONS", "CODESPACES", "CLIPPER_QWEN_DEVICE"):
+        monkeypatch.delenv(name, raising=False)
+    one = chapter_texts()
+    seven = [line.replace("Trial ", "Experiment ") for line in one]
+    export, source, _ = ingested(
+        tmp_path, with_image=False, chapter_blocks=(one[:-2], seven[:-2], one[-2:])
+    )
+    ids = [s.chapter_id for s in source.book.sections]
+    root = tmp_path / "private"
+    selected = root / "book-candidates" / "selected-scopes"
+    selected.mkdir(parents=True)
+    rows = []
+    job = root / "sequence.json"
+
+    def run(allow=True):
+        job.write_text(json.dumps({"schema": "clipper-private-sequence-v1", "chapters": rows}))
+        return run_sequence(job, root, allow_local_inference=allow)
+
+    with model_profile.use(PROFILE):
+        for index, number in enumerate((1, 7)):
+            bundle, digest = selected_scope.export_chapter(
+                export,
+                source.analysis_ref_path,
+                chapter_number=number,
+                chapter_section_ids=(ids[index],),
+                linked_section_ids=(ids[2],),
+            )
+            (selected / bundle.name).write_bytes(bundle.read_bytes())
+            name = f"chapter-{number}.json"
+            (root / name).write_text(json.dumps(pipeline_plan.template(digest, "script", PROFILE)))
+            rows.append({"config": name, "review": None, "brief_identity": None, "approval": None})
+
+        identities = []
+        for number, texts, row in zip((1, 7), (one, seven), rows, strict=True):
+            model = Model(texts)
+            _inject_model(monkeypatch, model)
+            waiting = run()
+            assert waiting["status"] == "AWAITING_BRIEF_REVIEW" and waiting["chapter"] == number
+            assert [entry["chapter"] for entry in waiting["completed"]] == (
+                [] if number == 1 else [1]
+            )
+            assert [stage for stage, _ in model.calls].count("argument") == 1
+            review = (
+                root / "book-candidates" / "private-host" / f"chapter-{number}-review-packet.json"
+            )
+            packet = json.loads(review.read_bytes())
+            row.update(review=f"review-{number}.json", brief_identity=waiting["brief_identity"])
+            (root / row["review"]).write_bytes(_review_bytes(packet))
+            script = run()
+            assert script["status"] == "AWAITING_SCRIPT_REVIEW" and script["chapter"] == number
+            identities.append(script["result_identity"])
+            count = len(model.calls)
+            assert run(False) == script and len(model.calls) == count
+            row["approval"] = f"accept-{number}.json"
+            approval = {
+                "schema": "clipper-private-script-approval-v1",
+                "reviewer": "Synthetic",
+                "result_identity": "1" * 64,
+                "decision": "ACCEPT_FAITHFUL_SCRIPT",
+            }
+            file = root / row["approval"]
+            file.write_text(json.dumps(approval))
+            with pytest.raises(chapter.ChapterReviewPending):
+                run()
+            assert len(model.calls) == count
+            approval["result_identity"] = identities[-1]
+            file.write_text(json.dumps(approval))
+        assert identities[0] != identities[1]
+        final = run(False)
+        assert final["status"] == "SCRIPTS_ACCEPTED"
+        assert [item["chapter"] for item in final["completed"]] == [1, 7]
+        assert run() == final and len(model.calls) == count
+        rows.reverse()
+        with pytest.raises(chapter.ChapterStop, match="increasing"):
+            run()
+        assert len(model.calls) == count
+
+
+def test_private_media_refuses_unverified_status_and_invalid_targets(tmp_path, monkeypatch):
+    from clipper.books import configured_replay as flow
+
+    root = tmp_path / ("a" * 64)
+    board = tmp_path / "private.json"
+    with pytest.raises(chapter.ChapterStop):
+        flow._media(board, root, "publish")
+    response = Mock()
+    monkeypatch.setattr(flow.subprocess, "run", lambda *args, **kwargs: response)
+    for report in (
+        {},
+        {"storyboard_identity": root.name, "publish_eligible": True},
+        {"storyboard_identity": root.name, "publish_eligible": False, "status": "UNKNOWN"},
+    ):
+        response.stdout = json.dumps(report).encode()
+        with pytest.raises(chapter.ChapterStop, match="unbound"):
+            flow._media(board, root, "render")
+    response.stdout = b"invalid-json"
+    with pytest.raises(chapter.ChapterStop, match="verification failed"):
+        flow._media(board, root, "render")

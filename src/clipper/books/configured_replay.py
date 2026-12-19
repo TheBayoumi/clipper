@@ -4,12 +4,23 @@ from __future__ import annotations
 
 import copy
 import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 from clipper.stage_contracts import content_fingerprint
 
-from . import chapter, chapter_host, evaluation, narration, pipeline_plan, scripting, selected_scope
+from . import (
+    acquisition,
+    chapter,
+    chapter_host,
+    evaluation,
+    narration,
+    pipeline_plan,
+    scripting,
+    selected_scope,
+)
 from .orchestrator import BookOrchestrator
 
 
@@ -70,17 +81,157 @@ def _job_file(root: Path, relative: object) -> Path:
     return path
 
 
+def _transfer(
+    root: Path,
+    row: dict[str, Any],
+    config: dict[str, Any],
+    selected: Path,
+    section: Path,
+    review: Path | None,
+) -> tuple[dict[str, Any], Path | None]:
+    """Build CPU/L4 phase inputs or verify their returned checkpoint. Never dispatch."""
+    from . import private_modal, private_phase
+
+    descriptor = row["transfer"]
+    if not isinstance(descriptor, dict) or set(descriptor) != {
+        "manifest",
+        "manifest_sha256",
+        "previous",
+        "report",
+        "checkpoint",
+    }:
+        raise chapter.ChapterStop("invalid private transfer descriptor")
+
+    def read(name: str, limit: int) -> bytes:
+        return evaluation._read(_job_file(root, descriptor[name]), limit)
+
+    manifest = private_phase.validate_manifest(pipeline_plan.strict_json(read("manifest", 16384)))
+    digest = content_fingerprint(manifest)
+    target = "script" if review is not None else "brief"
+    if (
+        manifest["phase"] != target
+        or digest != descriptor["manifest_sha256"]
+        or manifest["expected_brief_identity"] != row["brief_identity"]
+        or (descriptor["report"] is None) != (descriptor["checkpoint"] is None)
+        or (descriptor["previous"] is None) != (target == "brief")
+    ):
+        raise chapter.ChapterStop("private phase does not match chapter request")
+    request = copy.deepcopy(config)
+    request["targets"] = [target]
+    for name, entry in request["stages"].items():
+        if name != "source" and (
+            name
+            not in (
+                {"argument", "audits", "reconcile"}
+                if target == "brief"
+                else {"adaptation", "script"}
+            )
+        ):
+            entry["enabled"] = False
+    inputs = {
+        "config.json": evaluation._json_bytes(request),
+        "selected.json": evaluation._read(selected, selected_scope.MAX_BUNDLE_BYTES),
+        "section.json": evaluation._read(section, 16384),
+    }
+    previous = None
+    if review is not None:
+        inputs["review.json"] = evaluation._read(review, 250000)
+        previous = read("previous", private_phase.MAX_PACKET)
+    packet = private_phase.pack(inputs)
+    _, _, prior = private_phase.preflight(manifest, packet, previous)
+    base = root / "book-candidates"
+    key = private_phase.sha(packet)
+    acquisition._private_write(base / "private-host" / f"{key}.packet", packet, private_root=base)
+    if descriptor["report"] is None:
+        return {
+            "status": f"AWAITING_PRIVATE_{target.upper()}",
+            "manifest_sha256": digest,
+            "input_sha256": key,
+            "accelerator": manifest["accelerator"],
+        }, None
+    raw = read("checkpoint", private_phase.MAX_PACKET)
+    report = private_modal.response(
+        pipeline_plan.strict_json(read("report", 16384)), raw, manifest, digest
+    )
+    if report["retention"] != "COMPLETE":
+        raise chapter.ChapterStop("incomplete private phase cannot advance")
+    files = private_phase.unpack(raw)
+    if any(files.get(name) != data for name, data in prior.items()):
+        raise chapter.ChapterStop("private phase changed earlier evidence")
+    # Isolate all members, even unused extras, from the local provider cache.
+    work = base / "private-imports" / report["checkpoint_sha256"]
+    for name, data in files.items():
+        acquisition._private_write(work / name, data, private_root=base)
+    report["device"] = "cpu" if manifest["accelerator"] == "none" else "cuda"
+    return report, work
+
+
+def _media(board: Path, root: Path, target: str) -> dict[str, Any]:
+    """Invoke only the checked-in CPU bridge. Keep private diagnostics off the console."""
+    checkout = Path(__file__).resolve().parents[3]
+    driver = checkout / "scripts" / "book_episode_two_assemble.py"
+    if (
+        target not in {"visuals", "video", "render"}
+        or not driver.is_file()
+        or driver.resolve() != driver
+    ):
+        raise chapter.ChapterStop("chapter media requires a source checkout")
+    try:
+        output = subprocess.run(
+            [
+                sys.executable,
+                str(driver),
+                "--root",
+                str(root),
+                "--chapter-board",
+                str(board),
+                "--target",
+                target,
+            ],
+            cwd=checkout,
+            env={**os.environ, "PYTHONPATH": str(checkout / "src")},
+            capture_output=True,
+            check=True,
+            timeout=3600,
+        )
+        report = pipeline_plan.strict_json(output.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raise chapter.ChapterStop("private chapter media verification failed") from None
+    if (
+        report.get("publish_eligible") is not False
+        or report.get("storyboard_identity") != root.name
+        or not isinstance(report.get("status"), str)
+        or report["status"]
+        not in (
+            "AWAITING_VISUAL_REFERENCE",
+            "AWAITING_KEYFRAMES",
+            "AWAITING_STORY_REVIEW",
+            "AWAITING_WAN_OUTPUTS",
+            "AWAITING_SHOT_REVIEW",
+            "AWAITING_MASTER_REVIEW",
+            "VISUALS_VERIFIED",
+            "VIDEO_VERIFIED",
+            "PRIVATE_MASTER_ACCEPTED",
+        )
+    ):
+        raise chapter.ChapterStop("unbound media status")
+    return report
+
+
 def run_sequence(
     job_path: Path,
     artifact_root: Path,
     *,
     allow_local_inference: bool = False,
     allow_preproduction: bool = False,
+    allow_private_media: bool = False,
 ) -> dict[str, Any]:
     """Advance in source order. Replay approved results with all text producers off."""
     if (
         type(allow_local_inference) is not bool
         or type(allow_preproduction) is not bool
+        or type(allow_private_media) is not bool
+        or (allow_private_media and not allow_preproduction)
         or (allow_preproduction and not allow_local_inference)
         or scripting._qwen_device() != "cpu"
         or os.environ.get("CODESPACES") == "true"
@@ -104,7 +255,7 @@ def run_sequence(
     parent = None
     producer = scripting._ORIGINAL_LOCAL_CHAPTER_COMPLETION
     for row in rows:
-        if not isinstance(row, dict) or set(row) != {
+        if not isinstance(row, dict) or set(row) - {"transfer"} != {
             "config",
             "review",
             "brief_identity",
@@ -116,10 +267,26 @@ def run_sequence(
         )
         with pipeline_plan.profile_scope(raw):
             config = pipeline_plan.validate_config(raw, pipeline_plan.registry())
-        if config["targets"] != ["script"] or any(
-            v["input"] is not None for v in config["stages"].values()
+        requested = config["targets"]
+        if (
+            len(requested) != 1
+            or requested[0] not in {"script", "preproduction", "visuals", "video", "render"}
+            or any(v["input"] is not None for v in config["stages"].values())
         ):
-            raise chapter.ChapterStop("sequence requires a native script configuration")
+            raise chapter.ChapterStop("sequence requires a native chapter configuration")
+        target = requested[0]
+        media_target = target in {"visuals", "video", "render"}
+        if (target != "script" and not allow_preproduction) or (
+            media_target and not allow_private_media
+        ):
+            raise chapter.ChapterHostBlocked("requested chapter target lacks explicit permission")
+        if target != "script":
+            required = ["narration", "direction"]
+            if media_target:
+                downstream = ["visuals", "video", "render"]
+                required.extend(downstream[: downstream.index(target) + 1])
+            if any(not config["stages"][name]["enabled"] for name in required):
+                raise chapter.ChapterStop("disabled downstream chapter stage")
         selected = base / "selected-scopes" / f"{config['source_sha256']}.json"
         source = selected_scope.import_chapter(root, selected)
         number = source.chapter_number
@@ -139,6 +306,17 @@ def run_sequence(
         ):
             raise chapter.ChapterReviewPending("review requires exact brief identity")
 
+        progress = {"chapter": number, "completed": completed, "publish_eligible": False}
+        report: dict[str, Any] = {}
+        chapter_runner = runner
+        if "transfer" in row:
+            report, work = _transfer(root, row, config, selected, section, review)
+            if work is None:
+                return {**progress, **report}
+            chapter_runner = BookOrchestrator(work)
+            selected = work / selected.relative_to(root)
+            section = work / section.relative_to(root)
+
         def advance(
             target: str,
             *,
@@ -149,12 +327,16 @@ def run_sequence(
             scope: Path = section,
             review_path: Path | None = review,
             expected: str | None = brief_id,
+            worker: BookOrchestrator = chapter_runner,
+            device: str | None = report.get("device"),
         ) -> dict[str, Any]:
             request = copy.deepcopy(settings)
             request["targets"] = [target]
             media = target == "preproduction"
             for name, stage in request["stages"].items():
-                if name in {"narration", "direction"}:
+                if name in {"visuals", "video", "render", "publish"}:
+                    stage["enabled"] = False
+                elif name in {"narration", "direction"}:
                     stage["enabled"] = media
                 elif name != "source" and (
                     replay
@@ -167,13 +349,14 @@ def run_sequence(
                 ):
                     stage["enabled"] = False
             return chapter.evaluate_hybrid_chapter(
-                runner,
+                worker,
                 bundle,
                 scope,
                 pipeline_config=request,
                 review_file=review_path,
                 expected_brief_identity=expected,
                 script_approval=approval,
+                replay_device=device,
                 argument_completion=producer,
                 audit_completion=producer,
                 reconcile_completion=producer,
@@ -190,17 +373,28 @@ def run_sequence(
                 ),
             )
 
-        progress = {"chapter": number, "completed": completed, "publish_eligible": False}
         if review is None:
-            waiting = advance("brief", replay=not allow_local_inference)
-            chapter_host._hybrid_review_packet(runner, number, waiting)
+            waiting = advance("brief", replay=bool(report) or not allow_local_inference)
+            if report and report["brief_identity"] != waiting["brief_identity"]:
+                raise chapter.ChapterStop("transferred brief replay differs")
+            if waiting.get("brief_acceptance_failures"):
+                raise chapter.ChapterStop("chapter failed mandatory brief acceptance criteria")
+            chapter_host._hybrid_review_packet(chapter_runner, number, waiting)
             return {
                 **progress,
                 "status": "AWAITING_BRIEF_REVIEW",
                 "brief_identity": waiting["brief_identity"],
+                **({"checkpoint_sha256": report["checkpoint_sha256"]} if report else {}),
             }
-        result = advance("script", replay=not allow_local_inference or row["approval"] is not None)
+        result = advance(
+            "script",
+            replay=bool(report) or not allow_local_inference or row["approval"] is not None,
+        )
         result_id = result["final_result_identity"]
+        if report and (
+            report["final_result_identity"] != result_id or report["brief_identity"] != brief_id
+        ):
+            raise chapter.ChapterStop("transferred script replay differs")
         if row["approval"] is None:
             return {
                 **progress,
@@ -235,9 +429,36 @@ def run_sequence(
                 raise chapter.ChapterStop("private preproduction requires verified providers")
             summary["preproduction_identity"] = stage_result["final_result_identity"]
             summary["storyboard_identity"] = stage_result["storyboard_identity"]
+            if media_target:
+                key = stage_result["storyboard_identity"]
+                scope = stage_result["chapter_scope_identity"]
+                if not pipeline_plan.is_digest(key) or not pipeline_plan.is_digest(scope):
+                    raise chapter.ChapterStop("invalid storyboard location")
+                board = (
+                    chapter_runner.root
+                    / "book-candidates"
+                    / "chapter-evaluations"
+                    / scope
+                    / f"storyboard-{key}.json"
+                )
+                media_root = base / "private-media" / key
+                acquisition._private_directory(media_root, private_root=base)
+                current = _media(board, media_root, target)
+                expected = {
+                    "visuals": "VISUALS_VERIFIED",
+                    "video": "VIDEO_VERIFIED",
+                    "render": "PRIVATE_MASTER_ACCEPTED",
+                }[target]
+                if current["status"] != expected:
+                    return {**progress, **current}
+                summary["media"] = current
         completed.append(summary)
     return {
-        "status": "AWAITING_STORY_REVIEW" if allow_preproduction else "SCRIPTS_ACCEPTED",
+        "status": "PRIVATE_MEDIA_COMPLETE"
+        if all("media" in entry for entry in completed)
+        else "AWAITING_STORY_REVIEW"
+        if allow_preproduction
+        else "SCRIPTS_ACCEPTED",
         "completed": completed,
         "publish_eligible": False,
     }

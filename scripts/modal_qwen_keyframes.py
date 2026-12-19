@@ -53,11 +53,57 @@ app = modal.App(os.environ.get("CLIPPER_MODAL_APP_NAME", "clipper-qwen-cinematic
 
 
 def validate_request(reference: bytes, req: dict[str, Any]) -> None:
-    if not isinstance(req, dict) or req.get("schema") != SCHEMA:
+    if not isinstance(req, dict) or req.get("schema") not in (
+        SCHEMA,
+        "clipper-chapter-keyframe-v1",
+    ):
         raise ValueError("invalid versioned Qwen keyframe request")
     if req.get("model_id") != MODEL_ID or req.get("model_revision") != MODEL_REVISION:
         raise ValueError("Qwen model id or revision changed")
-    if req.get("shot_id") not in SHOTS:
+    if req["schema"] == "clipper-chapter-keyframe-v1":
+        import re
+
+        shot = req.get("shot_id")
+        approval = req.get("approval")
+        if (
+            not isinstance(approval, dict)
+            or set(approval)
+            != {
+                "schema",
+                "decision",
+                "rights_confirmed",
+                "storyboard_identity",
+                "reference_sha256",
+                "reviewer_sha256",
+            }
+            or approval["schema"] != "clipper-chapter-reference-approval-v1"
+            or approval["decision"] != "APPROVE_KEYFRAME_INPUT"
+            or approval["rights_confirmed"] is not True
+            or not isinstance(approval["reviewer_sha256"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", approval["reviewer_sha256"])
+            or approval["storyboard_identity"] != req.get("storyboard_plan_sha256")
+            or approval["reference_sha256"] != req.get("source_image_sha256")
+            or hashlib.sha256(
+                json.dumps(
+                    approval, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+                ).encode()
+            ).hexdigest()
+            != req.get("approval_sha256")
+            or not isinstance(shot, str)
+            or not re.fullmatch(r"shot-[0-9]{3}", shot)
+            or not 1 <= int(shot[5:]) <= 80
+            or type(req.get("seed")) is not int
+            or req["seed"] != 724 + int(shot[5:])
+            or any(
+                not isinstance(req.get(k), str) or re.fullmatch(r"[0-9a-f]{64}", req[k]) is None
+                for k in ("storyboard_plan_sha256", "approval_sha256")
+            )
+            or req.get("creative_review") != "PENDING"
+            or not isinstance(req.get("prompt"), str)
+            or len(req["prompt"]) > 3200
+        ):
+            raise ValueError("invalid chapter keyframe binding")
+    elif req.get("shot_id") not in SHOTS:
         raise ValueError("unapproved shot")
     if req.get("stage") != "KEYFRAME_REQUEST_NOT_RENDERED":
         raise ValueError("unexpected shot lifecycle state")

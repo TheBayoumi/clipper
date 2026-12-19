@@ -364,7 +364,7 @@ def test_a_second_run_replays_every_batch_from_cache(tmp_path: Path) -> None:
 def test_resume_after_review_replays_batched_argument_when_the_script_config_matches(
     tmp_path: Path,
 ) -> None:
-    from public_book_fixture_support import _hybrid_creative_output
+    from public_book_fixture_support import _configured_reconcile, _hybrid_creative_output
 
     # The editorial pass needs enough complete sentences for the 130-word script floor.
     runner, selected, section = _selected_hybrid_source(tmp_path, paragraphs=48)
@@ -379,7 +379,7 @@ def test_resume_after_review_replays_batched_argument_when_the_script_config_mat
         pipeline_config=brief_config,
         argument_completion=_producer(seen),
         audit_completion=lambda r: _injected_hybrid_response("audit", r),
-        reconcile_completion=lambda r: _injected_hybrid_response("reconcile", r),
+        reconcile_completion=_configured_reconcile,
         token_counter=_by_text,
     )
     assert [s["kind"] for s in seen].count("batch") >= 2
@@ -431,7 +431,7 @@ def test_resume_after_review_replays_batched_argument_when_the_script_config_mat
         pipeline_config=script_config,
         argument_completion=_producer(seen),
         audit_completion=lambda r: _injected_hybrid_response("audit", r),
-        reconcile_completion=lambda r: _injected_hybrid_response("reconcile", r),
+        reconcile_completion=_configured_reconcile,
         adaptation_completion=creative("adaptation"),
         script_completion=creative("chapter_script"),
         token_counter=_by_text,

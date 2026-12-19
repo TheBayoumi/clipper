@@ -96,9 +96,21 @@ def registry() -> dict[str, StageSpec]:
             "max_words",
             "max_shots_per_scene",
         ),
-        "visuals": StageSpec(("direction",), "unported-book-visuals", "none", "UNSUPPORTED"),
-        "video": StageSpec(("visuals", "narration"), "unported-book-video", "none", "UNSUPPORTED"),
-        "render": StageSpec(("video",), "unported-book-render", "none", "UNSUPPORTED"),
+        "visuals": StageSpec(
+            ("direction", "narration"),
+            "clipper-chapter-visuals-v1",
+            "reviewed-keyframes",
+            model="Qwen/Qwen-Image-Edit-2511",
+            revision="6f3ccc0b56e431dc6a0c2b2039706d7d26f22cb9",
+        ),
+        "video": StageSpec(
+            ("visuals", "narration"),
+            "clipper-chapter-video-v1",
+            "verified-wan-shots",
+            model="Wan-AI/Wan2.2-S2V-14B",
+            revision="dab4e9c55bbe4c8c4d03db1c2c98c7f0ac9c454b",
+        ),
+        "render": StageSpec(("video",), "clipper-chapter-master-v1", "private-ffmpeg"),
         "publish": StageSpec(("render",), "unported-book-publish", "none", "UNSUPPORTED"),
     }
 
@@ -532,6 +544,12 @@ def _resolve_active(
             )
         elif not entry["enabled"]:
             row.update(status="BLOCKED_DEPENDENCY", reason="DISABLED_WITHOUT_VALIDATED_INPUT")
+        elif name in {"visuals", "video", "render"}:
+            row.update(
+                status="AWAITING_HUMAN_REVIEW",
+                reason="PRIVATE_MEDIA_REVIEW_REQUIRED",
+                human_attestation="REQUIRED_NOT_ATTESTED",
+            )
         elif spec.provider == "owner-input":
             row.update(status="BLOCKED_DEPENDENCY", reason="EXPLICIT_SOURCE_INPUT_REQUIRED")
         else:

@@ -65,8 +65,11 @@ def synthetic_candidate(
         for chapter in range(3):
             parts = [f"<h2>Fabricated heading {chapter}</h2>"]
             for index in range(chapter, paragraphs, 3):
+                # Vary adjacent sentence openings so the fixture can be split
+                # without cutting a parallel list at the editorial boundary.
+                opening = "Invented paragraph" if index // 3 % 2 == 0 else "Another example"
                 parts.append(
-                    f"<p>Invented paragraph {index} describes a reproducible "
+                    f"<p>{opening} {index} describes a reproducible "
                     "synthetic learning example, without borrowing text.</p>"
                 )
             if chapter_blocks is not None:
@@ -285,6 +288,23 @@ def _injected_hybrid_response(kind: str, request: dict[str, object]) -> str:
             }
         )
     raise AssertionError("unexpected synthetic stage")
+
+
+def _configured_reconcile(request: dict[str, object]) -> str:
+    """Supply distinct supported beats without changing the repeated-voice rehearsal."""
+    response = json.loads(_injected_hybrid_response("reconcile", request))
+    first, second = response["beats"]
+    first.update(
+        meaning="The first passage sets up the example.",
+        qualification="The initial procedure is illustrative.",
+        causal_link="The setup precedes the results.",
+    )
+    second.update(
+        meaning="The later passage describes the outcome.",
+        qualification="The example has a limited scope.",
+        causal_link="The outcome follows the original setup.",
+    )
+    return json.dumps(response)
 
 
 def _hybrid_creative_output(kind: str, request: dict[str, object]) -> str:

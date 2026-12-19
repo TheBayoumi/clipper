@@ -2,8 +2,9 @@
 
 `pipeline-plan` is offline. `pipeline-replay` cannot invoke a model. The separate
 `pipeline-run` command advances a private CPU sequence through human reviews.
-New inference and preproduction each require an explicit flag. No command here
-authorizes publication or starts a paid worker.
+Local inference, preproduction and private media each require an explicit flag.
+The sequence can prepare and verify private worker packets. It never launches
+a worker, retries an ambiguous job, approves a creative decision or publishes.
 
 ## Operator commands
 
@@ -17,10 +18,10 @@ clipper books pipeline-plan --config "$PRIVATE/config.json" --artifact-root "$PR
 
 The configuration declares every stage explicitly. Edit `enabled`, `semantic`,
 and `input` independently. Targets are source, brief, script, narration,
-direction, preproduction, visuals, video, render and publish. The last four
-remain unavailable as generic planner targets. Use the private storyboard export
-below for reviewed render inputs. Standalone direction uses estimated timing.
-Preproduction measures the actual narration before calling the director.
+direction, preproduction, visuals, video, render and publish. The planner marks
+private media as awaiting human review. Publication remains unsupported.
+Standalone direction uses estimated timing. Preproduction measures the actual
+narration before calling the director.
 
 A source descriptor can be prepared using the actual public planner API:
 
@@ -87,8 +88,25 @@ not independent semantic certification.
 
 ## Chapter boundaries
 
-On the retained-source host, select explicit sections or use a private reviewed
-contents file. Its source digest identifies the original edition. Use contiguous
+On the retained-source host, choose exactly one of `--chapter-sections`,
+`--auto-chapters` and `--contents`. For example, to discover chapters locally
+without supplying a contents file, run
+
+```sh
+python -m clipper.books.selected_scope --artifact-root "$PRIVATE" \
+  --candidate-ref "$PRIVATE/candidate.json" --chapter-number 1 --auto-chapters
+```
+
+Automatic mapping uses whole sections in physical order. It recognizes contiguous
+numbered headings beginning at 1, including short split number/title openers.
+With no numbers it uses the highest detected EPUB heading level (h1 or h2).
+It requires 2–256 chapters within 4,096 sections. Inspect the private map and
+confirm the boundaries, especially for part titles, repeated running headings,
+end matter and unnumbered books. Supply reviewed boundaries if the structure is
+ambiguous. Retain all selected body sections and mark linked notes separately.
+Changing this selection changes ledger identity and can require fresh evidence.
+
+For a reviewed contents file, its source digest identifies the edition. Use contiguous
 chapter numbers beginning with 1. Supply the first excluded section ID as
 `end_before` or explicitly use `END_OF_BOOK` when no back matter follows.
 
@@ -144,7 +162,9 @@ clipper books pipeline-run --job "$PRIVATE/sequence.json" --artifact-root "$PRIV
    Leave `loop_question` null for a statement ending. Set the job row's `review`
    to the relative review filename and `brief_identity` to the returned digest.
 2. Run the command again. It replays the exact analysis before adaptation.
-   Constrained briefs must pass the mandatory acceptance checks. The editorial
+   Every configured profile must pass source, coverage, ordering, evidence and
+   beat checks. Constrained profiles also verify narrative flags. Script results
+   bind the acceptance report digest, which is checked again on import. The editorial
    rewrite selects complete source passages within the budget. The host inserts
    each reviewed caveat, preserves beat order and rejects model-supplied speech.
    An insufficient or ambiguous source stops the chapter. Inspect the actual
@@ -173,7 +193,80 @@ clipper books pipeline-run --job "$PRIVATE/sequence.json" --artifact-root "$PRIV
    It returns the storyboard identity and stops for story review. There is no
    automated approval of narration, shots or publication.
 
+## Offline private worker handoff
+
+A chapter row may include the following `transfer` object. Paths are relative to
+the artifact root. The manifest digest is the canonical `content_fingerprint` of
+the independently reviewed phase manifest.
+
+```json
+{
+  "manifest": "brief-manifest.json",
+  "manifest_sha256": "<reviewed digest>",
+  "previous": null,
+  "report": null,
+  "checkpoint": null
+}
+```
+
+1. Use a native script or media configuration. A row without a brief review
+   prepares the brief phase. Its configuration enables source, argument, audits
+   and reconciliation. Other stages are disabled. The manifest must bind this
+   phase configuration and exact inputs.
+2. Run `pipeline-run` without inference flags for text transfer. At
+   `AWAITING_PRIVATE_BRIEF` or `AWAITING_PRIVATE_SCRIPT` the verified input is
+   `book-candidates/private-host/<input_sha256>.packet`. The sequence stops here
+   until an independently authorized provider returns evidence. No GPU is allocated.
+3. Set `report` and `checkpoint` together to the worker response JSON and the
+   unpackaged binary checkpoint from that same phase. Run again. Only a complete,
+   matching response can be imported. The isolated replay root is
+   `book-candidates/private-imports/<checkpoint_sha256>`. Read its brief review
+   packet under `book-candidates/private-host`. The CPU host still needs matching
+   runtime identities and tokenizer files for cache verification.
+4. For script resume set the row's `review` and `brief_identity`, replace the
+   manifest and digest with those for script, set `previous` to the verified
+   brief checkpoint and reset `report` and `checkpoint` to null. The script
+   configuration enables source, adaptation and script. The incoming archive
+   must preserve the prior evidence. Supply the script approval only after
+   reviewing the verified result. CPU and CUDA text provenance stay distinct.
+
 ## Approved private rendering
+
+For a sequence from a source checkout, choose `visuals`, `video` or `render` in
+the configuration template. Enable all required downstream stages. Run
+
+```sh
+clipper books pipeline-run --job "$PRIVATE/sequence.json" --artifact-root "$PRIVATE" \
+  --allow-local-inference --allow-preproduction --allow-private-media
+```
+
+Keep the following files under `book-candidates/private-media/<storyboard_identity>`.
+Rerun the same command after each independently reviewed handoff.
+
+- For reference-conditioned keyframes supply `reference.png` and
+  `reference-approval.json`. Use schema `clipper-chapter-reference-approval-v1`,
+  decision `APPROVE_KEYFRAME_INPUT`, a nonempty `reviewer`, `rights_confirmed`
+  set to true, the exact `storyboard_identity` and the file's `reference_sha256`.
+  The sequence writes `keyframe-requests.json` with one pinned Qwen Image Edit
+  request per directed shot. A separate producer must return each
+  `frames/shot-001.png` and matching `frames/shot-001.json` candidate evidence.
+  Changed prompts, references and approvals invalidate reuse.
+- You can instead supply already reviewed frames directly. Both paths require
+  `story-approval.json` in the format below. The `visuals` target stops after
+  validating the frames against the storyboard and narration.
+- For `video` and `render`, consume `source/render-jobs.json` and return the
+  Wan clips, model evidence and shot reviews in the numbered directories below.
+  The `video` target stops after validating the shots.
+- The `render` target uses FFmpeg and ffprobe. Inspect `final/clean-master.mp4`
+  at `AWAITING_MASTER_REVIEW`. For an accepted private master, supply
+  `final-review.json` with schema `clipper-private-master-review-v1`, decision
+  `ACCEPT_PRIVATE_MASTER`, a nonempty `reviewer`, `publish_eligible` set to false
+  and the returned `storyboard_identity`, `edl_fingerprint`, `assets_sha256` and
+  `video_sha256`. Resume rechecks the inputs, individual stream durations,
+  geometry, frame count and full decode. The sequence advances only after the
+  requested target passes. Publication stays disabled.
+
+### Standalone preparation and assembly
 
 The private storyboard contains source material. Inspect it before preparing
 visuals. Place a reviewed PNG per directed shot in a `frames` directory beside
@@ -322,13 +415,14 @@ python -m clipper.books.private_modal \
 
 A script phase also takes `--checkpoint` for the exact previous brief archive.
 The reviewed digest is the canonical content_fingerprint of the manifest.
-Only a separately approved invocation may add `--execute`. The launcher uses
-the pinned 1.5.5 SDK, explicit securely injected environment credentials and
+The public `launch` entry point returns only preflight status. Even `--execute`
+only adds the resource and merchant qualification check there. Separate worker
+integration code uses the pinned 1.5.5 SDK, injected environment credentials and
 live workspace validation before constructing an App. Do not pass credentials
 on command lines or use public Actions for private bytes. An exclusive durable
 phase directory prevents a second dispatch in the same journal root.
 
-The Function is ephemeral, without a public endpoint, GPU or volume. It uses
+The CPU Function design uses an ephemeral worker without a public endpoint. It uses
 the public pinned repository checkout, no ambient source mount, a single
 container and explicit CPU/memory request/limit pairs. The SDK returns private
 bytes; checkpoint persistence and reread precede App context exit. Positive

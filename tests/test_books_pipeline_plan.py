@@ -120,11 +120,23 @@ def test_untrusted_provenance_and_disabled_review(tmp_path: Path) -> None:
     assert rows["script"]["status"] == "BLOCKED_DEPENDENCY"
 
 
-@pytest.mark.parametrize("target", ["visuals", "video", "render", "publish"])
-def test_unported_targets_explicit(tmp_path: Path, target: str) -> None:
-    report = plan.resolve(plan.template("a" * 64, target), tmp_path)
-    assert _rows(report)[target]["status"] == "UNSUPPORTED"
+def test_publication_is_still_unsupported(tmp_path):
+    report = plan.resolve(plan.template("a" * 64, "publish"), tmp_path)
+    assert _rows(report)["publish"]["status"] == "UNSUPPORTED"
     assert report["status"] == "PLAN_BLOCKED"
+
+
+@pytest.mark.parametrize("target", ["visuals", "video", "render"])
+def test_private_media_depends_on_measured_narration_and_review(tmp_path, target):
+    config = plan.template("a" * 64, target)
+    report = plan.resolve(config, tmp_path)
+    rows = _rows(report)
+    assert rows[target]["status"] == "BLOCKED_DEPENDENCY"
+    assert rows[target]["support"] == "IMPLEMENTED"
+    assert rows["direction"]["requested"] and rows["narration"]["requested"]
+    assert not report["execution_authorized"] and not report["publish_eligible"]
+    assert not rows["publish"]["requested"]
+    assert "narration" in rows["visuals"]["dependencies"]
 
 
 @pytest.mark.parametrize(

@@ -1923,6 +1923,8 @@ def test_constrained_reconcile_refreshes_fourteen_beats(
 def test_full_hybrid_model_free_creative_path_keeps_spans_and_review_provenance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script_only: bool, configured: bool
 ) -> None:
+    from public_book_fixture_support import _configured_reconcile
+
     from clipper.books import pipeline_plan
 
     runner, selected, section = _selected_hybrid_source(tmp_path, paragraphs=48)
@@ -1940,6 +1942,8 @@ def test_full_hybrid_model_free_creative_path_keeps_spans_and_review_provenance(
     def producer(kind: str):
         def run(req: dict[str, object]) -> str:
             calls.append(kind)
+            if configured and kind == "reconcile":
+                return _configured_reconcile(req)
             if kind in {"argument", "audit", "reconcile"}:
                 return _injected_hybrid_response(kind, req)
             return _hybrid_creative_output(kind, req)
@@ -2005,6 +2009,27 @@ def test_full_hybrid_model_free_creative_path_keeps_spans_and_review_provenance(
         config["stages"]["narration"]["semantic"]["voice"] = "af_bella"
         args["pipeline_config"] = config
         args["plan"] = chapter.ChapterPlan(adaptation_cpu=True, script_cpu=True, voice="af_bella")
+        from clipper.books import brief_acceptance
+
+        before = list(calls)
+        with monkeypatch.context() as local:
+            local.setattr(
+                brief_acceptance,
+                "check_brief",
+                lambda *a, **kw: [
+                    brief_acceptance.Criterion("coverage_complete", False, "test failure", False)
+                ],
+            )
+            with pytest.raises(chapter.ChapterStop, match="mandatory brief acceptance"):
+                chapter.evaluate_hybrid_chapter(
+                    runner,
+                    selected,
+                    section,
+                    review_file=review_file,
+                    expected_brief_identity=waiting["brief_identity"],
+                    **args,
+                )
+        assert calls == before
     checkpoint = chapter.evaluate_hybrid_chapter(
         runner,
         selected,
@@ -2014,6 +2039,7 @@ def test_full_hybrid_model_free_creative_path_keeps_spans_and_review_provenance(
         **args,
     )
     if configured:
+        assert checkpoint["brief_acceptance_sha256"] == waiting["brief_acceptance_sha256"]
         assert checkpoint["chapter_scope_identity"] == waiting["chapter_scope_identity"]
         assert checkpoint["brief_identity"] == waiting["brief_identity"]
         results = checkpoint["configured_stage_results"]
@@ -6284,3 +6310,14 @@ def test_recovery_archive_retries_until_pending_event_is_committed(
     else:
         assert inventory == {**manifest, "inventory_status": "VERIFIED"}
         assert status["recovery_state"] == "READY"
+
+
+def test_selected_physical_continuation_is_body_even_if_notes_are_longer():
+    units, gaps, order = _original(5)
+    for n, unit in enumerate(units):
+        sid = f"page-{min(n + 1, 3):04d}"
+        unit.update(section_id=sid, anchor=f"{sid}:b{n:04d}")
+    ledger = hybrid.freeze(units, gaps, order, {"linked_sections": ["page-0003"]})
+    entries = hybrid.validate_ledger(ledger)
+    assert hybrid._host_omissions(entries) == {"s0003": "note", "s0004": "note", "s0005": "note"}
+    assert [e["anchor"] for e in entries[:-1]] == [u["anchor"] for u in units]

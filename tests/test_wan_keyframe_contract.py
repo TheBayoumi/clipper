@@ -276,3 +276,62 @@ def test_the_gpu_entry_point_refuses_before_loading_a_model(source_image) -> Non
     request["prompt"] = request["prompt"] + " edited"
     with pytest.raises(ValueError, match="cache identity does not match its own fields"):
         worker.generate_keyframe.local(source_image.read_bytes(), request)
+
+
+def test_chapter_requests_bind_private_rights_story_and_shot_at_worker(source_image: Path) -> None:
+    from clipper.stage_contracts import content_fingerprint
+
+    worker = _worker()
+    raw = source_image.read_bytes()
+    board = {
+        "schema": "clipper-private-chapter-storyboard-v1",
+        "publish_eligible": False,
+        "shots": [{"shot_id": "shot-001", "action": "Lift the dial", "camera": "medium"}],
+    }
+    attestation = {
+        "schema": "clipper-chapter-reference-approval-v1",
+        "decision": "APPROVE_KEYFRAME_INPUT",
+        "rights_confirmed": True,
+        "storyboard_identity": content_fingerprint(board),
+        "reference_sha256": hashlib.sha256(raw).hexdigest(),
+        "reviewer": "Private reviewer",
+    }
+    with pytest.raises(keyframes.KeyframeContractError):
+        keyframes.chapter_requests(source_image, board, dict(attestation, rights_confirmed=False))
+    (job,) = keyframes.chapter_requests(source_image, board, attestation)
+    worker.validate_request(raw, job)
+    assert attestation["reviewer"] not in json.dumps(job)
+    assert "Lift the dial" in job["prompt"]
+    with pytest.raises(ValueError, match="identity"):
+        worker.validate_request(raw, dict(job, prompt=job["prompt"] + " edited"))
+    # A new cache key cannot make an invalid approval or a mismatched reference valid.
+    for changes in (
+        {"storyboard_plan_sha256": "1" * 64},
+        {"seed": 781},
+        {"shot_id": "shot-081"},
+        {"approval_sha256": "a" * 64},
+        {"approval": None},
+        {"stage": "FINISHED"},
+        {"creative_review": "APPROVED"},
+        {"publish_eligible": True},
+    ):
+        bad = dict(job, **changes)
+        bad["fingerprint"] = keyframes.fingerprint_of(
+            {
+                k: v
+                for k, v in bad.items()
+                if k not in {"stage", "creative_review", "publish_eligible"}
+            }
+        )
+        with pytest.raises(ValueError):
+            worker.validate_request(raw, bad)
+    for changes in (
+        {"rights_confirmed": False},
+        {"reference_sha256": "4" * 64},
+        {"reviewer_sha256": None},
+        {"decision": "UNREVIEWED"},
+    ):
+        approval = dict(job["approval"], **changes)
+        bad = dict(job, approval=approval, approval_sha256=content_fingerprint(approval))
+        with pytest.raises(ValueError, match="binding"):
+            worker.validate_request(raw, bad)

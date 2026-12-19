@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -122,10 +123,182 @@ def build_assets(root: Path) -> dict[str, Any]:
     }
 
 
+def _evidence(path: Path, maximum: int = 256000) -> dict[str, Any]:
+    from clipper.books import evaluation, pipeline_plan
+
+    return pipeline_plan.strict_json(evaluation._read(path, maximum))
+
+
+def _seal_sources(board: Path, approval: Path, source: Path) -> dict[str, Any]:
+    """Rebuild from the approved audio and references before accepting a cached matrix."""
+    from book_episode_two_prepare import chapter_jobs
+
+    with tempfile.TemporaryDirectory(dir=source.parent) as tmp:
+        fresh = Path(tmp) / "locked"
+        chapter_jobs(board, approval, fresh)
+        if not source.exists():
+            fresh.rename(source)
+        else:
+            for entry in fresh.rglob("*"):
+                if entry.is_file():
+                    existing = source / entry.relative_to(fresh)
+                    if (
+                        not existing.is_file()
+                        or existing.stat().st_size != entry.stat().st_size
+                        or timeline.file_sha(entry) != timeline.file_sha(existing)
+                    ):
+                        raise editor.AssemblyError("cached media inputs changed")
+    return _evidence(source / "audio-locked-edl.json", 16_000_000)
+
+
+def _finish(root: Path, edl: dict[str, Any], assets: dict[str, Any]) -> dict[str, Any]:
+    """Verify each shot approval again on resume and bind final review to immutable bytes."""
+    from clipper.books import evaluation
+
+    out = root / "final"
+    audio = root / "source" / "full-kokoro.wav"
+    master = out / "clean-master.mp4"
+    receipt = out / "clean-master-evidence.json"
+    asset_key = timeline.digest(assets)
+    if out.exists():
+        prior = _evidence(out / "verified-shot-assets.json", 4_000_000)
+        result = _evidence(receipt)
+        if (
+            prior != assets
+            or result.get("edl_fingerprint") != edl["fingerprint"]
+            or result.get("original_audio_sha256") != timeline.file_sha(audio)
+            or result.get("video_sha256") != timeline.file_sha(master)
+            or result.get("publish_eligible") is not False
+        ):
+            raise editor.AssemblyError("stale private master")
+        editor._prepare(edl, audio, assets)
+        duration = editor.verify_master(master, edl)
+        if result != editor.master_evidence(edl, audio, master, duration):
+            raise editor.AssemblyError("stale private master evidence")
+    else:
+        with tempfile.TemporaryDirectory(dir=root) as temp:
+            staging = Path(temp) / "final"
+            evaluation._store(root, staging / "verified-shot-assets.json", assets)
+            result = editor.assemble(edl, audio, assets, staging)
+            staging.rename(out)
+    binding = {
+        "storyboard_identity": edl["episode_id"],
+        "edl_fingerprint": edl["fingerprint"],
+        "assets_sha256": asset_key,
+        "video_sha256": result["video_sha256"],
+    }
+    review = root / "final-review.json"
+    if not review.exists():
+        return {**binding, "status": "AWAITING_MASTER_REVIEW"}
+    approval = _evidence(review)
+    if (
+        approval.get("schema") != "clipper-private-master-review-v1"
+        or approval.get("decision") != "ACCEPT_PRIVATE_MASTER"
+        or not isinstance(approval.get("reviewer"), str)
+        or not approval["reviewer"].strip()
+        or any(approval.get(k) != v for k, v in binding.items())
+        or approval.get("publish_eligible") is not False
+    ):
+        raise editor.AssemblyError("exact final master review required")
+    return {
+        **binding,
+        "status": "PRIVATE_MASTER_ACCEPTED",
+        "review_sha256": timeline.digest(approval),
+    }
+
+
+def advance_media(board_path: Path, root: Path, target: str) -> dict[str, Any]:
+    """Advance local media only. No dispatch, inferred approvals, or publication."""
+    from wan_keyframe_contract import chapter_requests, verified_local_keyframe
+
+    from clipper.books import evaluation
+
+    if (
+        target not in {"visuals", "video", "render"}
+        or root.resolve() != root
+        or not root.is_dir()
+        or board_path.resolve() != board_path
+        or any(x.is_symlink() for x in root.rglob("*"))
+    ):
+        raise editor.AssemblyError("invalid private media location or target")
+    board = _evidence(board_path, 4_000_000)
+    key = timeline.digest(board)
+    if (
+        board_path.name != f"storyboard-{key}.json"
+        or board.get("schema") != "clipper-private-chapter-storyboard-v1"
+        or board.get("publish_eligible") is not False
+        or board["result"].get("publish_eligible") is not False
+        or board["preproduction_identity"] != timeline.digest(board["result"])
+        or not 1 <= len(board["shots"]) <= 80
+    ):
+        raise editor.AssemblyError("invalid private storyboard")
+    common = {"storyboard_identity": key, "publish_eligible": False}
+    approval = root / "story-approval.json"
+    reference = root / "reference-approval.json"
+    requests = root / "keyframe-requests.json"
+    frames = root / "frames"
+    if reference.exists() or requests.exists():
+        jobs = chapter_requests(root / "reference.png", board, _evidence(reference))
+        evaluation._store(
+            root, requests, {"schema": "clipper-chapter-visuals-v1", "jobs": jobs, **common}
+        )
+        missing = 0
+        for job in jobs:
+            pic = frames / (job["shot_id"] + ".png")
+            manifest = pic.with_suffix(".json")
+            if not pic.exists() and not manifest.exists():
+                missing += 1
+            elif not verified_local_keyframe(pic, manifest, job):
+                raise editor.AssemblyError("unverified keyframe")
+        if missing:
+            return {
+                **common,
+                "status": "AWAITING_KEYFRAMES",
+                "remaining": missing,
+                "jobs": len(jobs),
+            }
+    elif not approval.exists():
+        return {**common, "status": "AWAITING_VISUAL_REFERENCE"}
+    if not approval.exists():
+        return {**common, "status": "AWAITING_STORY_REVIEW"}
+    source = root / "source"
+    if target == "visuals":
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            _seal_sources(board_path, approval, Path(tmp) / "source")
+        return {**common, "status": "VISUALS_VERIFIED", "frames": len(board["shots"])}
+    edl = _seal_sources(board_path, approval, source)
+    count = len(edl["shots"])
+    common.update(jobs=count, edl_fingerprint=edl["fingerprint"])
+    locations = [root / "rendered" / f"shot-{i:02d}" for i in range(count)]
+    for folder in locations:
+        if (folder / "model-evidence.json").exists() != (folder / "wan-s2v-candidate.mp4").exists():
+            raise editor.AssemblyError("incomplete provider submission requires reconciliation")
+    missing = sum(not (folder / "model-evidence.json").exists() for folder in locations)
+    if missing:
+        return {**common, "status": "AWAITING_WAN_OUTPUTS", "remaining": missing}
+    assets = build_assets(root)
+    if any(not entry["review_sha256"] for entry in assets["assets"]):
+        return {**common, "status": "AWAITING_SHOT_REVIEW"}
+    if target == "video":
+        editor._prepare(edl, source / "full-kokoro.wav", assets)
+        return {**common, "status": "VIDEO_VERIFIED", "assets_sha256": timeline.digest(assets)}
+    return {**common, **_finish(root, edl, assets)}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--chapter-board", type=Path)
+    parser.add_argument("--target", choices=("visuals", "video", "render"))
     args = parser.parse_args()
+    if args.chapter_board is not None or args.target is not None:
+        if args.chapter_board is None or args.target is None:
+            parser.error("chapter board and target must be supplied together")
+        try:
+            print(json.dumps(advance_media(args.chapter_board, args.root, args.target)))
+        except Exception:
+            parser.exit(2, "private media verification stopped\n")
+        return
     source = args.root / "source"
     edl = json.loads((source / "audio-locked-edl.json").read_text(encoding="utf-8"))
     assets = build_assets(args.root)

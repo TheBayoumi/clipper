@@ -49,6 +49,11 @@ def configure_books_parser(subparsers: Any) -> None:
     sequence.add_argument("--artifact-root", type=Path, required=True)
     sequence.add_argument("--allow-local-inference", action="store_true")
     sequence.add_argument("--allow-preproduction", action="store_true")
+    sequence.add_argument(
+        "--allow-private-media",
+        action="store_true",
+        help="prepare private job files or assemble reviewed local assets, without worker dispatch",
+    )
 
     replay = actions.add_parser(
         "pipeline-replay", help="private configured native replay, no inference"
@@ -253,6 +258,7 @@ def dispatch_books(args: argparse.Namespace) -> int:
                     args.artifact_root,
                     allow_local_inference=args.allow_local_inference,
                     allow_preproduction=args.allow_preproduction,
+                    allow_private_media=args.allow_private_media,
                 )
         except Exception:
             print(json.dumps({"status": "PRIVATE_SEQUENCE_STOPPED", "publish_eligible": False}))
