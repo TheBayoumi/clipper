@@ -65,10 +65,14 @@ def _fingerprinted(plan: dict[str, Any]) -> None:
 
 
 def _prepare(
-    plan: dict[str, Any], audio_path: Path, assets: dict[str, Any]
+    plan: dict[str, Any], audio_path: Path, assets: dict[str, Any], *, draft_pin: str | None = None
 ) -> tuple[list[tuple[Path, int, int]], int]:
     """Validate all sources and frame coverage before allocating encoding time."""
     _fingerprinted(plan)
+    if plan.get("draft_policy_sha256") != draft_pin or (
+        draft_pin is not None and plan["schema"] != CHAPTER_SCHEMA
+    ):
+        raise AssemblyError("draft timeline requires its private policy")
     if plan.get("publish_eligible") is not False:
         raise AssemblyError("publication boundary was crossed")
     frames, audio_sha = inspect_audio(audio_path, chapter=plan["schema"] == CHAPTER_SCHEMA)
@@ -165,18 +169,42 @@ def _prepare(
             or not record["model_revision"]
         ):
             raise AssemblyError(f"unqualified cached model evidence for {shot_id}")
-        try:
-            verify_review(
-                Path(asset["review_path"]),
-                video=video,
-                reference_sha256=asset["reference_sha256"],
-                shot=shot,
-                plan_fingerprint=plan["fingerprint"],
-                previous_video_sha256=previous_video_sha256,
-                review_sha256=asset["review_sha256"],
-            )
-        except (CreativeReviewError, TypeError, ValueError) as exc:
-            raise AssemblyError(f"shot {shot_id} creative review rejected: {exc}") from exc
+        if draft_pin is not None:
+            from wan_shared_shot_cache import WAN_MODEL_ID, WAN_REVISION
+
+            expected = {
+                "schema": "clipper-draft-decision-v1",
+                "policy": draft_pin,
+                "decision": "PASS",
+                "plan": plan["fingerprint"],
+                "shot_id": shot_id,
+                "reference_sha256": asset["reference_sha256"],
+                "previous": previous_video_sha256,
+                "model_id": WAN_MODEL_ID,
+                "model_revision": WAN_REVISION,
+            }
+            if (
+                any(record.get(k) != v for k, v in expected.items())
+                or asset["review_path"] != asset["evidence_path"]
+                or asset["review_sha256"] != asset["evidence_sha256"]
+                or source_start != 0
+                or record.get("digest")
+                != digest({k: v for k, v in record.items() if k != "digest"})
+            ):
+                raise AssemblyError("unbound private draft evidence")
+        else:
+            try:
+                verify_review(
+                    Path(asset["review_path"]),
+                    video=video,
+                    reference_sha256=asset["reference_sha256"],
+                    shot=shot,
+                    plan_fingerprint=plan["fingerprint"],
+                    previous_video_sha256=previous_video_sha256,
+                    review_sha256=asset["review_sha256"],
+                )
+            except (CreativeReviewError, TypeError, ValueError) as exc:
+                raise AssemblyError(f"shot {shot_id} creative review rejected: {exc}") from exc
         previous_video_sha256 = asset["sha256"]
         preflight.append((video, source_start, end - start, shot_id))
     if previous != output["frames"]:
@@ -233,9 +261,11 @@ def assemble(
     audio_path: Path,
     assets: dict[str, Any],
     output_dir: Path,
+    *,
+    draft_pin: str | None = None,
 ) -> dict[str, Any]:
     """Render a clean master; all audio comes from the verified unmodified WAV."""
-    verified, _ = _prepare(plan, audio_path, assets)
+    verified, _ = _prepare(plan, audio_path, assets, draft_pin=draft_pin)
     output_dir.mkdir(parents=True, exist_ok=True)
     target = output_dir / "clean-master.mp4"
     temporary = output_dir / ".clean-master-incomplete.mp4"

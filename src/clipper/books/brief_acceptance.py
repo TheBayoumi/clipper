@@ -1,15 +1,20 @@
 """Mechanical product-spec acceptance checks for a configured chapter brief.
 
-These checks read only the brief and the frozen source ledger. They never call a
-model and never need a person. Each criterion returns pass/fail plus a short
+The mechanical checks read only the brief and the frozen source ledger. An optional
+private draft assessment separately checks claims with a pinned local classifier.
+Each criterion returns pass/fail plus a short
 detail made of counts and ids, never source text, so results are safe to log.
 """
 
 from __future__ import annotations
 
+import functools
+import importlib
+import math
 import re
 from collections import Counter
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from clipper.books import chapter_hybrid as hybrid
@@ -430,3 +435,147 @@ def report(criteria: list[Criterion]) -> str:
         f"{c.name}: {c.detail}"
         for c in criteria
     )
+
+
+_NLI = "cross-encoder/nli-deberta-v3-base"
+_MIN_SUPPORT = 0.98
+
+
+@functools.lru_cache(maxsize=1)
+def _classifier(revision: str) -> tuple[Any, Any, int, int]:
+    transformers = importlib.import_module("transformers")
+    tokenizer = transformers.AutoTokenizer.from_pretrained(
+        _NLI, revision=revision, local_files_only=True
+    )
+    model = transformers.AutoModelForSequenceClassification.from_pretrained(
+        _NLI, revision=revision, local_files_only=True
+    ).eval()
+    labels = {name.lower(): int(i) for i, name in model.config.id2label.items()}
+    if (
+        set(labels) != {"entailment", "neutral", "contradiction"}
+        or set(labels.values()) != {0, 1, 2}
+        or model.config._commit_hash != revision
+    ):
+        raise ValueError("unverified entailment classifier")
+    return tokenizer, model, labels["entailment"], labels["contradiction"]
+
+
+def _entailment(units: list[str], claim: str, revision: str) -> float:
+    """Keep whole units. Reject overlong qualifiers and contradictory windows."""
+    tokenizer, model, positive, negative = _classifier(revision)
+    limit = min(512, model.config.max_position_embeddings)
+    best = 0.0
+    cursor = 0
+    with importlib.import_module("torch").inference_mode():
+        while cursor < len(units):
+            # Find a complete prefix that fits without re-tokenizing the entire chapter.
+            end = min(len(units), cursor + 16)
+            while True:
+                premise = " ".join(units[cursor:end])
+                encoded = tokenizer(premise, claim, truncation=False, return_tensors="pt")
+                if encoded["input_ids"].shape[-1] <= limit:
+                    break
+                if end == cursor + 1:
+                    return 0.0
+                end = cursor + (end - cursor) // 2
+            scores = model(**encoded).logits.softmax(dim=-1)[0].tolist()
+            if (
+                len(scores) != 3
+                or any(not math.isfinite(v) or not 0 <= v <= 1 for v in scores)
+                or scores[negative] > 1 - _MIN_SUPPORT
+            ):
+                return 0.0
+            best = max(best, scores[positive])
+            cursor = end
+    return best
+
+
+def assess_draft(
+    brief: dict[str, Any], ledger: dict[str, Any], revision: str | None, base: Path
+) -> dict[str, Any]:
+    """Assess every claim only against its own cited source. No human attestation."""
+    from clipper.stage_contracts import content_fingerprint
+
+    from . import evaluation, pipeline_plan, prose_grounding
+
+    entries = ledger["entries"]
+    by_source = {e["source_id"]: e for e in entries}
+    by_id = {e["id"]: e for e in entries}
+    omitted = hybrid._host_omissions(entries)
+    identity = {
+        "schema": "clipper-draft-support-v1",
+        "model": _NLI if revision else None,
+        "revision": revision,
+        "minimum": _MIN_SUPPORT,
+        "brief": content_fingerprint(brief),
+        "ledger": content_fingerprint(ledger),
+        "publish_eligible": False,
+    }
+    hold = {**identity, "decision": "REVIEW_REQUIRED"}
+    if (
+        (revision is not None and re.fullmatch("[a-f0-9]{40}", revision) is None)
+        or any(row["decision"] == "omit" and row["id"] not in omitted for row in brief["coverage"])
+        or any(not entry["text"].strip() for entry in entries)
+    ):
+        return hold
+    claims: list[tuple[list[str], str]] = []
+    sources = []
+    for beat in brief["beats"]:
+        units = []
+        for span in beat["spans"]:
+            entry = by_id.get(span["id"]) or by_source[span["original_source_id"]]
+            if span["quote"] not in entry["text"]:
+                return hold
+            if entry["text"] not in units:
+                units.append(entry["text"])
+        sources.extend(units)
+        claims.extend((units, beat[key]) for key in _PROSE_FIELDS)
+    claims.append((list(dict.fromkeys(sources)), brief["argument"]))
+    records: list[dict[str, Any]] = []
+    for units, claim in claims:
+        # Use whole source units. Never silently cut a qualifier to fit a token budget.
+        prose = " ".join(units)
+        normalized = _BEAT_ID.sub("", claim)
+        if (
+            not units
+            or not claim.strip()
+            or set(_NUMBER.findall(normalized)) - set(_NUMBER.findall(prose))
+            or prose_grounding.ungrounded_terms({"meaning": claim}, prose)
+        ):
+            return hold
+        key = content_fingerprint([identity, units, claim])
+        if any(claim.strip() == text.strip() for text in units):
+            records.append({"key": key, "support": "VERBATIM"})
+            continue
+        if revision is None:
+            return hold
+        path = base / "draft-assessments" / f"{key}.json"
+        if path.exists():
+            cached = pipeline_plan.strict_json(evaluation._read(path, 2048))
+            score = cached.get("score")
+            if cached != {"key": key, "score": score, "digest": content_fingerprint([key, score])}:
+                return hold
+        else:
+            try:
+                score = _entailment(units, claim, revision)
+            except (
+                ImportError,
+                RuntimeError,
+                ValueError,
+                OSError,
+                AttributeError,
+                TypeError,
+                KeyError,
+            ):
+                return hold
+            if type(score) is not float or not math.isfinite(score):
+                return hold
+            evaluation._store(
+                base,
+                path,
+                {"key": key, "score": score, "digest": content_fingerprint([key, score])},
+            )
+        if type(score) is not float or not _MIN_SUPPORT <= score <= 1.0:
+            return hold
+        records.append({"key": key, "support": score})
+    return {**identity, "decision": "SUPPORTED_DRAFT", "claims": records}

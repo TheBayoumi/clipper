@@ -466,7 +466,9 @@ def _pcm(output: Path, samples: bytes) -> None:
         wav.writeframes(samples)
 
 
-def chapter_jobs(board_path: Path, approval_path: Path, target: Path) -> str:
+def chapter_jobs(
+    board_path: Path, approval_path: Path, target: Path, *, draft_pin: str | None = None
+) -> str:
     """Prepare private, audio-locked Wan inputs from approved configured preproduction."""
     from wan_shot_contract import MAX_AUDIO_SECONDS, inspect_image
 
@@ -477,21 +479,41 @@ def chapter_jobs(board_path: Path, approval_path: Path, target: Path) -> str:
     board_id = timeline.digest(board)
     result = board["result"]
     refs = approval.get("reference_sha256")
+    if draft_pin is None:
+        if (
+            not pipeline_plan.is_digest(result.get("script_approval_sha256"))
+            or "draft_policy_sha256" in result
+            or approval.get("schema") != "clipper-private-story-approval-v1"
+            or approval.get("decision") != "APPROVE_PRIVATE_RENDER_INPUTS"
+            or not isinstance(approval.get("reviewer"), str)
+            or not approval["reviewer"].strip()
+            or approval.get("rights_confirmed") is not True
+        ):
+            raise EpisodeTwoError(
+                "approved, unpublished private storyboard and fresh target required"
+            )
+    elif (
+        not pipeline_plan.is_digest(draft_pin)
+        or result.get("schema") != "clipper-chapter-draft-preproduction-v1"
+        or result.get("draft_policy_sha256") != draft_pin
+        or result.get("semantic_intervention") != "AUTOMATED_DRAFT_ONLY"
+        or not pipeline_plan.is_digest(result.get("script_result_identity"))
+        or "script_approval_sha256" in result
+        or "human_review_sha256" in result
+        or approval.get("schema") != "clipper-draft-frames-v1"
+        or approval.get("policy_sha256") != draft_pin
+        or approval.get("publish_eligible") is not False
+    ):
+        raise EpisodeTwoError("draft evidence does not belong to this private policy")
     if (
         board.get("schema") != "clipper-private-chapter-storyboard-v1"
         or board.get("publish_eligible") is not False
         or result.get("publish_eligible") is not False
         or board.get("preproduction_identity") != timeline.digest(result)
-        or not pipeline_plan.is_digest(result.get("script_approval_sha256"))
         or result.get("text_provenances")
         not in (["ACTUAL_CPU_QWEN"] * 5, ["ACTUAL_CUDA_QWEN"] * 4 + ["ACTUAL_CPU_QWEN"])
         or result.get("audio_provenance") != "ACTUAL_CPU_KOKORO"
-        or approval.get("schema") != "clipper-private-story-approval-v1"
-        or approval.get("decision") != "APPROVE_PRIVATE_RENDER_INPUTS"
         or approval.get("storyboard_identity") != board_id
-        or not isinstance(approval.get("reviewer"), str)
-        or not approval["reviewer"].strip()
-        or approval.get("rights_confirmed") is not True
         or not isinstance(refs, dict)
         or set(refs) != {shot["shot_id"] for shot in board["shots"]}
         or board_path.name != f"storyboard-{board_id}.json"
@@ -560,6 +582,8 @@ def chapter_jobs(board_path: Path, approval_path: Path, target: Path) -> str:
                 f"Maintain reference identity and setting. {shot['action']} "
                 f"Camera: {shot['camera']}. No overlays or captions."
             )
+            if draft_pin is not None:
+                prompt += " Offscreen voiceover only. No visible speech or lip movement."
             if len(prompt) > 800:
                 raise EpisodeTwoError("chapter shot prompt exceeds the provider limit")
             pieces = math.ceil((end - start) / (timeline.RATE * MAX_AUDIO_SECONDS))
@@ -614,6 +638,8 @@ def chapter_jobs(board_path: Path, approval_path: Path, target: Path) -> str:
             "shots": shots,
             "plan_sha256": plan["fingerprint"],
         }
+        if draft_pin is not None:
+            edl["draft_policy_sha256"] = draft_pin
         edl["fingerprint"] = timeline.digest(edl)
         write(out / "brief.json", brief)
         write(out / "director-plan.json", plan)

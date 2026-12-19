@@ -709,7 +709,45 @@ def test_private_handoff_requires_every_artifact_and_replays_without_inference(
         )
         assert phase.sha(prepared.read_bytes()) == progress["input_sha256"]
         phase.preflight(manifest, prepared.read_bytes(), (transfers / "brief.bin").read_bytes())
+        from clipper.books import private_modal_detached
+
+        settings = json.loads((transfers / "cfg.json").read_bytes())
+        authorized = {
+            "schema": "clipper-private-controller-v1",
+            "source_rights_confirmed": True,
+            "max_steps": 4,
+            "max_attempts": 2,
+            "budget_seconds": 300,
+            "nli_revision": None,
+            "configurations": [content_fingerprint(settings)],
+            "manifests": [content_fingerprint(manifest)],
+            "draft": False,
+            "poll_seconds": 5,
+            "media": None,
+        }
+        controller = {
+            "policy": authorized,
+            "policy_sha256": content_fingerprint(authorized),
+            "job": content_fingerprint(job),
+            "deadline": 100000,
+            "private_workers": True,
+        }
+        worker = Mock(return_value=(dict(checked), raw))
+        monkeypatch.setattr(private_modal_detached, "manage", worker)
+        path = transfers / "sequence.json"
+        assert (
+            run_sequence(path, transfers, controller=controller)["status"]
+            == "AWAITING_SCRIPT_REVIEW"
+        )
+        assert worker.call_count == 1 and worker.call_args.kwargs["pin"] == content_fingerprint(
+            manifest
+        )
         transfer.update(report="script-report.json", checkpoint="script.bin")
+        path.write_text(json.dumps(job))
+        controller["job"] = content_fingerprint(job)
+        with pytest.raises(chapter.ChapterStop, match="own private worker"):
+            run_sequence(path, transfers, controller=controller)
+        assert worker.call_count == 1
         assert run()["status"] == "AWAITING_SCRIPT_REVIEW"
         row["approval"] = "accept.json"
         assert run()["status"] == "SCRIPTS_ACCEPTED"
@@ -872,6 +910,35 @@ def test_synthetic_chapters_one_then_seven_stop_resume_and_replay(tmp_path, monk
         assert final["status"] == "SCRIPTS_ACCEPTED"
         assert [item["chapter"] for item in final["completed"]] == [1, 7]
         assert run() == final and len(model.calls) == count
+        from clipper.books import configured_replay
+
+        policy = {
+            "schema": "clipper-private-controller-v1",
+            "configurations": [
+                content_fingerprint(json.loads((root / r["config"]).read_bytes())) for r in rows
+            ],
+            "source_rights_confirmed": True,
+            "draft": False,
+            "budget_seconds": 120,
+            "max_steps": 2,
+            "poll_seconds": 2,
+            "max_attempts": 1,
+            "manifests": [],
+            "nli_revision": None,
+            "media": None,
+        }
+        policy_path = root / "policy.json"
+        policy_path.write_text(json.dumps(policy))
+
+        def replay(request, seconds):
+            assert seconds > 0
+            return run_sequence(job, root, controller=request, **request["flags"])
+
+        monkeypatch.setattr(configured_replay, "_invoke", replay)
+        supervised = configured_replay.supervise(
+            job, root, policy_path, content_fingerprint(policy)
+        )
+        assert supervised["completed"] == final["completed"] and len(model.calls) == count
         rows.reverse()
         with pytest.raises(chapter.ChapterStop, match="increasing"):
             run()
@@ -898,3 +965,147 @@ def test_private_media_refuses_unverified_status_and_invalid_targets(tmp_path, m
     response.stdout = b"invalid-json"
     with pytest.raises(chapter.ChapterStop, match="verification failed"):
         flow._media(board, root, "render")
+
+
+def test_automatic_private_script_is_distinct_from_human_acceptance(tmp_path, monkeypatch):
+    from _integration_fixtures import PROFILE, Model, chapter_texts, selected_source
+    from public_book_fixture_support import _hybrid_wav
+
+    from clipper.books import brief_acceptance, configured_replay, model_profile, narration
+
+    for name in ("GITHUB_ACTIONS", "CODESPACES", "CLIPPER_QWEN_DEVICE"):
+        monkeypatch.delenv(name, raising=False)
+    with model_profile.use(PROFILE):
+        texts = chapter_texts()
+        runner, selected, _ = selected_source(tmp_path, texts)
+        model = Model(texts)
+        _inject_model(monkeypatch, model)
+        monkeypatch.setattr(narration, "_kokoro_wav", _hybrid_wav)
+        root = runner.root
+        config = pipeline_plan.template(selected.stem, "script", PROFILE)
+        job = {
+            "schema": "clipper-private-sequence-v1",
+            "chapters": [
+                dict(config="config.json", review=None, brief_identity=None, approval=None)
+            ],
+        }
+        (root / "job.json").write_text(json.dumps(job))
+
+        def advance(revision=None, media=False):
+            (root / "config.json").write_text(json.dumps(config))
+            policy = {
+                "schema": "clipper-private-controller-v1",
+                "source_rights_confirmed": True,
+                "max_steps": 4,
+                "max_attempts": 2,
+                "budget_seconds": 300,
+                "poll_seconds": 5,
+                "configurations": [content_fingerprint(config)],
+                "draft": True,
+                "media": None,
+                "nli_revision": revision,
+                "manifests": [],
+            }
+            controller = {
+                "policy": policy,
+                "policy_sha256": content_fingerprint(policy),
+                "job": content_fingerprint(job),
+            }
+            return configured_replay.run_sequence(
+                root / "job.json",
+                root,
+                controller=controller,
+                allow_local_inference=True,
+                allow_preproduction=media,
+            )
+
+        assert advance()["status"] == "AWAITING_BRIEF_REVIEW"
+        assert all(k not in ("adaptation", "chapter_script") for k, _ in model.calls)
+        scorer = Mock(return_value=0.995)
+        monkeypatch.setattr(brief_acceptance, "_entailment", scorer)
+        result = advance("e" * 40)
+        assert result["status"] == "PRIVATE_DRAFT_READY" and not result["publish_eligible"]
+        assert result["completed"][0]["review"] == "AUTOMATED_DRAFT_ONLY"
+        assert scorer.called
+        count = len(model.calls), scorer.call_count
+        assert advance("e" * 40) == result
+        assert (len(model.calls), scorer.call_count) == count
+        assert not list(root.rglob("human-review-*.json"))
+        assert not list(root.rglob("accepted-*.json"))
+        assert advance()["status"] == "AWAITING_BRIEF_REVIEW"
+        config = pipeline_plan.template(selected.stem, "preproduction", PROFILE)
+        assert advance("e" * 40, True)["status"] == "PRIVATE_DRAFT_READY"
+        (board,) = root.rglob("storyboard-*.json")
+        result = json.loads(board.read_bytes())["result"]
+        assert result["semantic_intervention"] == "AUTOMATED_DRAFT_ONLY"
+        assert "script_approval_sha256" not in result and "human_review_sha256" not in result
+        assert result["text_provenances"] == ["ACTUAL_CPU_QWEN"] * 5
+        config = pipeline_plan.template(selected.stem, "render", PROFILE)
+        (root / "config.json").write_text(json.dumps(config))
+        policy = {
+            "schema": "clipper-private-controller-v1",
+            "configurations": [content_fingerprint(config)],
+            "source_rights_confirmed": True,
+            "draft": True,
+            "budget_seconds": 300,
+            "max_steps": 3,
+            "poll_seconds": 1,
+            "max_attempts": 2,
+            "manifests": [],
+            "nli_revision": "e" * 40,
+            "media": None,
+        }
+        path = root / "policy.json"
+
+        def run():
+            path.write_text(json.dumps(policy))
+            return configured_replay.supervise(
+                root / "job.json",
+                root,
+                path,
+                content_fingerprint(policy),
+                allow_local_inference=True,
+                allow_preproduction=True,
+                allow_private_media=True,
+                allow_local_gpu=True,
+            )
+
+        def local(request, seconds):
+            return configured_replay.run_sequence(
+                root / "job.json", root, controller=request, **request["flags"]
+            )
+
+        monkeypatch.setattr(configured_replay, "_invoke", local)
+        assert run()["reason"] == "MEDIA_AUTHORIZATION_REQUIRED"
+        policy["media"] = {
+            "reference": "image.png",
+            "reference_sha256": "a" * 64,
+            "rights_confirmed": True,
+            "local_gpu": True,
+            "vision_revision": "c" * 40,
+            "asr_revision": "d" * 40,
+            "max_generations": 3,
+        }
+
+        def bridge(argv, **kwargs):
+            request = json.loads(kwargs["input"])
+            assert request["policy"] == policy and argv[-1] == "--draft"
+            storyboard = json.loads(Path(argv[argv.index("--chapter-board") + 1]).read_bytes())
+            assert storyboard["result"]["draft_policy_sha256"] == request["policy_sha256"]
+            return Mock(
+                stdout=json.dumps(
+                    {
+                        "storyboard_identity": content_fingerprint(storyboard),
+                        "status": "DRAFT_MASTER_READY",
+                        "policy_sha256": request["policy_sha256"],
+                        "publish_eligible": False,
+                    }
+                ).encode()
+            )
+
+        monkeypatch.setattr(configured_replay.subprocess, "run", bridge)
+        result = run()
+        assert (
+            result["status"] == "PRIVATE_DRAFT_READY"
+            and result["completed"][0]["media"]["status"] == "DRAFT_MASTER_READY"
+        )

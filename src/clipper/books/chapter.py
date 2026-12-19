@@ -2790,6 +2790,7 @@ def _evaluate_hybrid_chapter(
     pipeline_config: object | None = None,
     script_approval: object | None = None,
     replay_device: str | None = None,
+    draft: dict[str, Any] | None = None,
 ) -> dict[str, object]:
     """One exact-source chapter argument, disjoint audits, reconciliation and human gate.
 
@@ -2806,6 +2807,13 @@ def _evaluate_hybrid_chapter(
         if pipeline_config is not None
         else None
     )
+    if draft is not None and (
+        configured is None
+        or review_file is not None
+        or script_approval is not None
+        or not pipeline_plan.is_digest(draft.get("policy"))
+    ):
+        raise ChapterStop("draft decisions cannot be mixed with human approval")
     configured_lineage: dict[str, str] = {}
     downstream = False
     configured_stages: list[str] = []
@@ -2820,8 +2828,7 @@ def _evaluate_hybrid_chapter(
             audio_needed = targets != ["direction"]
             shots_needed = targets != ["narration"]
             if (
-                script_approval is None
-                or review_file is None
+                (draft is None and (script_approval is None or review_file is None))
                 or expected_brief_identity is None
                 or (limits.kokoro_cpu, limits.direction_cpu) != (audio_needed, shots_needed)
                 or (
@@ -2881,7 +2888,7 @@ def _evaluate_hybrid_chapter(
             if name == "narration":
                 continue
             if name == "human_review":
-                if not entries[name]["enabled"] and review_file is None:
+                if not entries[name]["enabled"] and review_file is None and draft is None:
                     raise ChapterReviewPending(
                         "disabled human review requires existing attestation"
                     )
@@ -2937,7 +2944,7 @@ def _evaluate_hybrid_chapter(
                 raise ChapterStop("configured stage producer provenance differs from argument")
         if review_file is not None and expected_brief_identity is None:
             raise ChapterStop("configured resume requires frozen brief identity")
-        if expected_brief_identity is not None and review_file is None:
+        if expected_brief_identity is not None and review_file is None and draft is None:
             raise ChapterReviewPending("configured resume requires explicit human review")
     if type(script_only) is not bool or (
         script_only
@@ -3596,7 +3603,7 @@ def _evaluate_hybrid_chapter(
         failures = [item.name for item in checks if not item.passed and not item.advisory]
         summary["brief_acceptance_sha256"] = content_fingerprint([asdict(item) for item in checks])
         summary["brief_acceptance_failures"] = failures
-        if (not checks or failures) and review_file is not None:
+        if (not checks or failures) and (review_file is not None or draft is not None):
             raise ChapterStop(
                 "reviewed chapter failed mandatory brief acceptance criteria: "
                 + ", ".join(failures)
@@ -3605,43 +3612,71 @@ def _evaluate_hybrid_chapter(
         summary["status"] = "BRIEF_READY_UNREVIEWED"
         retain_configured_receipt()
         return summary
-    if review_file is None:
-        retain_configured_receipt()
-        return summary
-    try:
-        review_bytes = evaluation._read(review_file, 250_000)
-        review: object = whole_book.load_strict_reply(review_bytes)
-        if not isinstance(review, dict) or review.get("brief_artifact_identity") != brief_key:
-            raise ChapterStop("hybrid human review artifact identity differs from frozen brief")
-        human = chapter_hybrid.validate_human_review(
-            {key: value for key, value in review.items() if key != "brief_artifact_identity"},
-            brief,
-            ledger,
+    if draft is not None:
+        if not replay or configured is None:
+            raise ChapterStop("automated draft needs a replayed brief")
+        assessment = brief_acceptance.assess_draft(brief, ledger, draft["nli_revision"], root)
+        if assessment["decision"] != "SUPPORTED_DRAFT":
+            raise ChapterReviewPending("draft evidence needs independent review")
+        human = {
+            "schema": "clipper-machine-draft-v1",
+            "policy": draft["policy"],
+            "brief_artifact_identity": brief_key,
+            "assessment": content_fingerprint(assessment),
+        }
+        review_sha = content_fingerprint(human)
+        evaluation._store(
+            root,
+            base / f"draft-review-{review_sha}.json",
+            {"binding": human, "assessment": assessment, "publish_eligible": False},
         )
-    except (ValueError, OSError, KeyError, TypeError, RecursionError):
-        if replay:
-            raise ChapterReviewPending("hybrid human semantic review absent or invalid") from None
-        raise
-    review_sha = hashlib.sha256(review_bytes).hexdigest()
-    evaluation._store(
-        root,
-        base / f"human-review-{review_sha}.json",
-        {
-            "schema": chapter_hybrid.REVIEW_SCHEMA,
-            "review": review,
-            # FP-39: the bytes the identity was taken from travel with the
-            # record, so a reader can recompute the digest instead of trusting
-            # the copy of it.
-            "review_bytes": review_bytes.decode("utf-8", "strict"),
-            "semantic_intervention": "HUMAN_ATTESTED_NOT_INDEPENDENTLY_PROVEN",
-            "review_sha256": review_sha,
-            "publish_eligible": False,
-        },
+        configured_results["human_review"] = "NOT_HUMAN_REVIEWED"
+        summary["draft_review_sha256"] = review_sha
+    else:
+        if review_file is None:
+            retain_configured_receipt()
+            return summary
+        try:
+            review_bytes = evaluation._read(review_file, 250_000)
+            review: object = whole_book.load_strict_reply(review_bytes)
+            if not isinstance(review, dict) or review.get("brief_artifact_identity") != brief_key:
+                raise ChapterStop("hybrid human review artifact identity differs from frozen brief")
+            human = chapter_hybrid.validate_human_review(
+                {key: value for key, value in review.items() if key != "brief_artifact_identity"},
+                brief,
+                ledger,
+            )
+        except (ValueError, OSError, KeyError, TypeError, RecursionError):
+            if replay:
+                raise ChapterReviewPending(
+                    "hybrid human semantic review absent or invalid"
+                ) from None
+            raise
+        review_sha = hashlib.sha256(review_bytes).hexdigest()
+        evaluation._store(
+            root,
+            base / f"human-review-{review_sha}.json",
+            {
+                "schema": chapter_hybrid.REVIEW_SCHEMA,
+                "review": review,
+                # FP-39: the bytes the identity was taken from travel with the
+                # record, so a reader can recompute the digest instead of trusting
+                # the copy of it.
+                "review_bytes": review_bytes.decode("utf-8", "strict"),
+                "semantic_intervention": "HUMAN_ATTESTED_NOT_INDEPENDENTLY_PROVEN",
+                "review_sha256": review_sha,
+                "publish_eligible": False,
+            },
+        )
+        if configured is not None:
+            configured_results["human_review"] = "HUMAN_ATTESTED"
+        summary["human_review_sha256"] = review_sha
+        summary["human_attested_beat_count"] = len(human["beat_decisions"])
+    review_field = "human_review_sha256" if draft is None else "draft_review_sha256"
+    review_label = (
+        "HUMAN_ATTESTED_NOT_INDEPENDENTLY_PROVEN" if draft is None else "AUTOMATED_DRAFT_ONLY"
     )
-    if configured is not None:
-        configured_results["human_review"] = "HUMAN_ATTESTED"
-    summary["human_review_sha256"] = review_sha
-    summary["human_attested_beat_count"] = len(human["beat_decisions"])
+    review_input = "human_semantic_review" if draft is None else "machine_draft_assessment"
     if on_resume_verified is not None:
         if not replay:
             raise ChapterStop("hybrid resume claim requires exact journaled brief")
@@ -3666,7 +3701,7 @@ def _evaluate_hybrid_chapter(
     adapt_request: dict[str, Any] = {
         "schema": ADAPT_SCHEMA,
         "brief": brief,
-        "human_semantic_review": human,
+        review_input: human,
         "response_contract": (
             "Existing chapter adaptation JSON with exactly these top-level keys: throughline, "
             "narrative_form, choice_reason, beats, characters, locations, props. "
@@ -3698,7 +3733,7 @@ def _evaluate_hybrid_chapter(
         {
             "schema": SCRIPT_SCHEMA,
             "brief": brief,
-            "human_semantic_review": human,
+            review_input: human,
             "adaptation": treatment,
             **({"reviewed_narration": spoken} if spoken is not None else {}),
             "response_contract": (
@@ -3724,6 +3759,12 @@ def _evaluate_hybrid_chapter(
         ),
         script_completion,
     )
+    if draft is not None and (
+        not spoken
+        or any(s["dialogue"] for s in script["scenes"])
+        or " ".join(s["narration"] for s in script["scenes"]) != " ".join(r["text"] for r in spoken)
+    ):
+        raise ChapterReviewPending("draft narration no longer matches supported beats")
     summary.update(
         {
             "script_identity": script_key,
@@ -3739,7 +3780,11 @@ def _evaluate_hybrid_chapter(
         on_stage_progress("SCRIPT_VERIFIED", script_key)
     if script_only or configured is not None:
         record = {
-            "schema": "clipper-chapter-private-script-result-v1",
+            "schema": (
+                "clipper-chapter-private-script-result-v1"
+                if draft is None
+                else "clipper-chapter-draft-script-v1"
+            ),
             **(
                 {"brief_acceptance_sha256": summary["brief_acceptance_sha256"]}
                 if configured is not None
@@ -3755,8 +3800,8 @@ def _evaluate_hybrid_chapter(
             "argument_key": argument_key,
             "audit_keys": audit_keys,
             "brief_key": brief_key,
-            "human_review_sha256": review_sha,
-            "semantic_intervention": "HUMAN_ATTESTED_NOT_INDEPENDENTLY_PROVEN",
+            review_field: review_sha,
+            "semantic_intervention": review_label,
             "adaptation_key": adapt_key,
             "script_key": script_key,
             "scene_count": len(script["scenes"]),
@@ -3770,27 +3815,32 @@ def _evaluate_hybrid_chapter(
         summary.update(
             {
                 "status": (
-                    "CHAPTER_SCRIPT_READY_UNREVIEWED"
+                    ("CHAPTER_SCRIPT_READY_UNREVIEWED" if draft is None else "PRIVATE_DRAFT_SCRIPT")
                     if argument_origin in {"ACTUAL_CPU_QWEN", "ACTUAL_CUDA_QWEN"}
                     else "TEST_DOUBLE_CHAPTER_SCRIPT_READY_UNREVIEWED"
                 ),
                 "final_result_identity": result_key,
-                "semantic_intervention": "HUMAN_ATTESTED_NOT_INDEPENDENTLY_PROVEN",
+                "semantic_intervention": review_label,
                 "script_review": "UNREVIEWED",
             }
         )
         if not downstream:
             retain_configured_receipt()
             return summary
-        approval_key = verify_script_approval(script_approval, result_key)
-        evaluation._store(root, base / f"script-approval-{approval_key}.json", script_approval)
-        summary.update(
-            {
-                "script_approval_sha256": approval_key,
-                "script_result_identity": result_key,
-                "script_review": "HUMAN_ATTESTED",
-            }
-        )
+        if draft is not None:
+            if draft.get("script_result_identity") != result_key:
+                raise ChapterStop("private draft changed before narration")
+            summary.update(script_result_identity=result_key, script_review="AUTOMATED_DRAFT_ONLY")
+        else:
+            approval_key = verify_script_approval(script_approval, result_key)
+            evaluation._store(root, base / f"script-approval-{approval_key}.json", script_approval)
+            summary.update(
+                {
+                    "script_approval_sha256": approval_key,
+                    "script_result_identity": result_key,
+                    "script_review": "HUMAN_ATTESTED",
+                }
+            )
     audio: list[dict[str, Any]] | None = None
     audio_origin = "NO_AUDIO"
     narration_report_key: str | None = None
@@ -3873,10 +3923,21 @@ def _evaluate_hybrid_chapter(
         else "CHAPTER_TEXT_PLAN_READY_NO_AUDIO_UNREVIEWED"
     )
     record = {
-        "schema": "clipper-chapter-private-preproduction-result-v2",
+        "schema": (
+            "clipper-chapter-private-preproduction-result-v2"
+            if draft is None
+            else "clipper-chapter-draft-preproduction-v1"
+        ),
         **(
             {
-                "script_approval_sha256": summary["script_approval_sha256"],
+                **(
+                    {"script_approval_sha256": summary["script_approval_sha256"]}
+                    if draft is None
+                    else {
+                        "semantic_intervention": review_label,
+                        "draft_policy_sha256": draft["policy"],
+                    }
+                ),
                 "script_result_identity": summary["script_result_identity"],
             }
             if downstream
@@ -3895,7 +3956,7 @@ def _evaluate_hybrid_chapter(
         "brief_key": brief_key,
         "argument_key": argument_key,
         "audit_keys": audit_keys,
-        "human_review_sha256": review_sha,
+        review_field: review_sha,
         "adaptation_key": adapt_key,
         "script_key": script_key,
         "direction_key": direction_key,

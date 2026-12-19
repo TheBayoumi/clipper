@@ -3,8 +3,9 @@
 `pipeline-plan` is offline. `pipeline-replay` cannot invoke a model. The separate
 `pipeline-run` command advances a private CPU sequence through human reviews.
 Local inference, preproduction and private media each require an explicit flag.
-The sequence can prepare and verify private worker packets. It never launches
-a worker, retries an ambiguous job, approves a creative decision or publishes.
+By default the sequence prepares and verifies private packets and waits for
+human reviews. The opt-in controller below supports private draft decisions and
+specifically authorized workers. All execution paths keep publication disabled.
 
 ## Operator commands
 
@@ -137,7 +138,7 @@ retained-source host. Existing reviewed PDF extraction remains available.
 Keep inputs, outputs and the pinned model snapshot private. Install the project
 with the runtime extras for the chosen profile. A GPU-bound profile belongs on
 the separately approved private worker. The local command refuses Codespaces,
-GitHub Actions and CUDA. Use a separate artifact root for each edition.
+GitHub Actions and local CUDA text inference. Use a separate root per edition.
 Export each selected scope to that root and create a script configuration per
 bundle using the command above. A minimal private job file looks like this.
 
@@ -192,6 +193,124 @@ clipper books pipeline-run --job "$PRIVATE/sequence.json" --artifact-root "$PRIV
    cached Kokoro PCM at 24 kHz and validates continuous scene and entity state.
    It returns the storyboard identity and stops for story review. There is no
    automated approval of narration, shots or publication.
+
+## Supervised private drafts
+
+Start on a private POSIX host with a prepared, rights-cleared chapter sequence
+as above. Each config selects exactly one target from `script`, `preproduction`,
+`visuals`, `video` or `render`. Enable every required stage. The controller
+keeps chapter order, respects the target and stops on the first unresolved
+chapter. An operator must review the source boundaries and approve each compute
+path. Neither a model score nor a successful draft grants publication rights.
+
+For a single chapter, start with this private policy. Replace the placeholder
+with the canonical digest of the approved config. For multiple chapters, supply
+one digest per row in order. Confirm source rights before setting the boolean.
+
+```json
+{
+  "schema": "clipper-private-controller-v1",
+  "configurations": ["<config digest>"],
+  "source_rights_confirmed": true,
+  "draft": true,
+  "budget_seconds": 3600,
+  "poll_seconds": 5,
+  "max_steps": 12,
+  "max_attempts": 2,
+  "manifests": [],
+  "nli_revision": null,
+  "media": null
+}
+```
+
+Calculate each config digest and then the policy digest privately, after
+reviewing the files. The pin uses canonical JSON, so whitespace is immaterial.
+
+```sh
+python -c 'from pathlib import Path; import sys; from clipper.books.pipeline_plan import strict_json; from clipper.stage_contracts import content_fingerprint; print(content_fingerprint(strict_json(Path(sys.argv[1]).read_bytes())))' "$PRIVATE/config.json"
+# Repeat with "$PRIVATE/policy.json". Supply the reviewed policy digest independently.
+clipper books pipeline-run --job "$PRIVATE/sequence.json" --artifact-root "$PRIVATE" \
+  --autonomous "$PRIVATE/policy.json" --policy-sha256 "$REVIEWED_POLICY_SHA256" \
+  --allow-local-inference
+```
+
+For automated text, leave the chapter review fields null. The local CPU path
+checks mandatory acceptance, omitted evidence, numbers and named terms. With
+`nli_revision` null, only complete verbatim source units qualify. Paraphrases
+need a locally cached `cross-encoder/nli-deberta-v3-base` revision pinned by its
+40-character commit. The classifier must expose named labels. It must score
+support at least 0.98 for every beat field and the argument. The checker holds
+overlong individual units, conflicting windows and missing models. Scores are
+heuristics. The final narration must equal the ordered, supported spoken text.
+No dialogue or reviewer identity is invented. A separate receipt records
+`AUTOMATED_DRAFT_ONLY`. Script replay must use the same result with no new text
+inference. Human-reviewed rows keep their existing approval requirements.
+
+Add `--allow-preproduction` for CPU Kokoro and direction. To authorize local
+visual inference, additionally pass **both** `--allow-private-media` and
+`--allow-local-gpu` and replace `media` with the following object before pinning.
+The owner confirms rights to the exact reference file and the local GPU budget.
+
+```json
+{
+  "reference": "approved-reference.png",
+  "reference_sha256": "<file SHA-256>",
+  "rights_confirmed": true,
+  "local_gpu": true,
+  "vision_revision": "<40 hexadecimal characters>",
+  "asr_revision": "<40 hexadecimal characters>",
+  "max_generations": 24
+}
+```
+
+Use a source checkout with the runtime dependencies and model snapshots already
+installed. Worker processes set Hugging Face offline mode. This does not isolate
+the host network. Keep private inputs off shared machines. The local media
+provider requires one visible CUDA device with at least 79 GiB of VRAM, a
+compatible Diffusers build exposing `QwenImageEditPlusPipeline`, and a clean
+Wan checkout at `/opt/Wan2.2` on `1ea34ff48f87168174e12956e200b1d908b1c5ff`.
+Qwen Image Edit 2511 and Wan 2.2 S2V 14B use the existing pinned revisions.
+Provide FFmpeg with libx264, ffprobe, faster-whisper and the vision runtime.
+Pin local `Systran/faster-whisper-small` and `Qwen/Qwen3-VL-8B-Instruct`
+snapshots via the ASR and vision fields. Text workers keep their separate CPU
+and private compute permissions. A 24 GiB L4 cannot run this local media path.
+
+Whisper compares normalized narration words before generation. Visual checks
+use the reference, the preceding shot when available and five samples per clip.
+A clear failure can retry that shot with seed increased by 1000, up to
+`max_attempts` including the first attempt. The policy-wide generation cap
+counts images, clips and retries. Unknown checks, confidence below 0.95,
+missing evidence or ambiguous dispatch hold the run. Sampling cannot prove
+every frame is correct or verify lip sync. Assembly uses the full original WAV,
+checks duration, frame coverage, geometry and decode, and rehashes inputs on
+resume. Inspect the output privately at
+`book-candidates/private-media/<storyboard_identity>/final/clean-master.mp4`.
+
+- `PRIVATE_DRAFT_READY` means every requested target completed. A render has
+  nested status `DRAFT_MASTER_READY`. All drafts retain `publish_eligible=false`.
+- `REVIEW_REQUIRED` exits 3. Inspect the private evidence before switching to
+  the manual review path. A human may review the frozen brief and continue
+  through the ordinary review process. Draft receipts cannot serve as approvals.
+- `PRIVATE_SEQUENCE_STOPPED` exits 2. Inspect the private journal. Never delete
+  an unfinished claim or retry unknown work without reconciliation.
+
+Use the same root, flags and pin to resume. A single writer locks the root.
+Under `book-candidates/controllers/<policy digest>`, each claim precedes
+execution, each outcome names the claim and `HEAD` binds the journal tail.
+The time and step limits span restarts. Budgets allow up to 86400 seconds,
+2048 steps, 1–300 seconds between polls, three attempts and 960 generations.
+A policy change starts a different budget and requires new authorization.
+Private storage must be trusted. Local digests detect incidental changes and
+do not authenticate an operator who can replace the entire store.
+
+With `draft` false, leave `media` and `nli_revision` null. The supervisor can
+wait for reviewed job updates or media evidence without repeating inference.
+Write complete reviews first, then atomically replace the job file. Private
+phase transfers retain human brief and script review. An exact approved
+manifest digest in `manifests` plus `--allow-private-workers` enables managed
+start, poll and cleanup for that phase only. All existing live qualification,
+workspace, checkout, merchant and compute checks still apply. Unlisted phases
+remain manual packet handoffs. An unresolved call is never resubmitted.
 
 ## Offline private worker handoff
 

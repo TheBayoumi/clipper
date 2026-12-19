@@ -49,6 +49,18 @@ def configure_books_parser(subparsers: Any) -> None:
     sequence.add_argument("--artifact-root", type=Path, required=True)
     sequence.add_argument("--allow-local-inference", action="store_true")
     sequence.add_argument("--allow-preproduction", action="store_true")
+    sequence.add_argument("--autonomous", type=Path, metavar="PRIVATE_POLICY")
+    sequence.add_argument("--policy-sha256")
+    sequence.add_argument(
+        "--allow-local-gpu",
+        action="store_true",
+        help="allow offline draft media inference only under a pinned policy",
+    )
+    sequence.add_argument(
+        "--allow-private-workers",
+        action="store_true",
+        help="allow only exact approved phase manifests listed in the private policy",
+    )
     sequence.add_argument(
         "--allow-private-media",
         action="store_true",
@@ -245,7 +257,7 @@ def _run_legacy_private_evaluation(
 
 def dispatch_books(args: argparse.Namespace) -> int:
     if args.books_action == "pipeline-run":
-        from .configured_replay import run_sequence
+        from .configured_replay import run_sequence, supervise
 
         try:
             with (
@@ -253,18 +265,34 @@ def dispatch_books(args: argparse.Namespace) -> int:
                 redirect_stdout(sink),
                 redirect_stderr(sink),
             ):
-                progress = run_sequence(
-                    args.job,
-                    args.artifact_root,
+                flags = dict(
                     allow_local_inference=args.allow_local_inference,
                     allow_preproduction=args.allow_preproduction,
                     allow_private_media=args.allow_private_media,
                 )
+                if args.autonomous is not None:
+                    progress = supervise(
+                        args.job,
+                        args.artifact_root,
+                        args.autonomous,
+                        args.policy_sha256,
+                        allow_private_workers=args.allow_private_workers,
+                        allow_local_gpu=args.allow_local_gpu,
+                        **flags,
+                    )
+                else:
+                    if (
+                        args.policy_sha256 is not None
+                        or args.allow_private_workers
+                        or args.allow_local_gpu
+                    ):
+                        raise chapter.ChapterStop("missing private controller policy")
+                    progress = run_sequence(args.job, args.artifact_root, **flags)
         except Exception:
             print(json.dumps({"status": "PRIVATE_SEQUENCE_STOPPED", "publish_eligible": False}))
             return 2
         print(json.dumps(progress, sort_keys=True))
-        return 0
+        return 3 if progress.get("status") == "REVIEW_REQUIRED" else 0
 
     if args.books_action == "pipeline-replay":
         from .configured_replay import replay_configured

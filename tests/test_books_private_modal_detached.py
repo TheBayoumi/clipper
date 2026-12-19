@@ -596,3 +596,100 @@ def test_a_non_boolean_merchant_record_fails_the_manifest_contract(tmp_path: Pat
     manifest["merchant_zero_overage"] = "true"
     with pytest.raises(private_phase.PrivatePhaseError, match="zero-overage"):
         private_phase.validate_manifest(manifest)
+
+
+def test_controller_uses_exact_detached_call_once_and_accepts_only_clean_terminal(
+    tmp_path, monkeypatch
+):
+    import time
+
+    ctx = _setup(tmp_path, monkeypatch)
+    raw = _raw()
+
+    def finish(*, timeout):
+        assert timeout == 0
+        name = private_modal.volume_name(ctx["manifest"])
+        ctx["modal"].store[name]["checkpoint.bin"] = private_modal.compress_checkpoint(raw)
+        return _report(ctx, raw), None
+
+    get = Mock(side_effect=[TimeoutError(), ("unused", None)])
+
+    def poll_once(**kwargs):
+        if not hasattr(poll_once, "seen"):
+            poll_once.seen = True
+            raise TimeoutError
+        return finish(**kwargs)
+
+    get.side_effect = poll_once
+    ctx["modal"].FunctionCall.from_id.return_value = Mock(get=get)
+    wait = Mock()
+    monkeypatch.setattr(det.time, "sleep", wait)
+
+    def run():
+        return det.manage(
+            ctx["manifest"],
+            ctx["packet"],
+            None,
+            pin=ctx["identity"],
+            journal_root=tmp_path,
+            deadline=time.time() + 4000,
+            poll_seconds=4,
+        )
+
+    report, output = run()
+    assert report == private_modal.response(
+        _report(ctx, raw), raw, ctx["manifest"], ctx["identity"]
+    )
+    assert output == raw
+    assert run() == (report, raw)
+    assert get.call_count == 2
+    ctx["function"].spawn.assert_called_once()
+    ctx["cleanup"].assert_called_once_with(APP, ANY)
+    wait.assert_called_once_with(4)
+    assert ctx["modal"].FunctionCall.from_id.call_args.args == (CALL,)
+    next(tmp_path.rglob("verified.bin")).write_bytes(b"corrupt")
+    with pytest.raises(ValueError):
+        run()
+    ctx["function"].spawn.assert_called_once()
+
+
+def test_late_success_is_never_accepted(tmp_path, monkeypatch):
+    ctx = _setup(tmp_path, monkeypatch)
+    _start(tmp_path, ctx, now=lambda: 1000.0)
+    raw = _raw()
+    name = private_modal.volume_name(ctx["manifest"])
+    ctx["modal"].store[name]["checkpoint.bin"] = private_modal.compress_checkpoint(raw)
+    result, output = _poll(
+        tmp_path,
+        ctx,
+        monkeypatch,
+        Mock(return_value=(_report(ctx, raw), None)),
+        now=1001.0 + ctx["manifest"]["timeout_seconds"] + det.DEADLINE_MARGIN_SECONDS,
+    )
+    assert result["status"] == "PRIVATE_PHASE_BLOCKED_NO_RETRY"
+    assert not output.exists()
+    ctx["cleanup"].assert_called_once()
+
+
+def test_controller_detached_budget_and_ambiguous_start_stop_before_dispatch(tmp_path, monkeypatch):
+    import time
+
+    ctx = _setup(tmp_path, monkeypatch)
+
+    def run(seconds):
+        return det.manage(
+            ctx["manifest"],
+            ctx["packet"],
+            None,
+            pin=ctx["identity"],
+            journal_root=tmp_path,
+            deadline=time.time() + seconds,
+            poll_seconds=3,
+        )
+
+    with pytest.raises(ValueError):
+        run(10)
+    private_modal.Journal(tmp_path, ctx["manifest"])
+    with pytest.raises(ValueError):
+        run(5000)
+    ctx["function"].spawn.assert_not_called()

@@ -170,7 +170,9 @@ def _load_attach(journal: private_modal.Journal, approved: str) -> dict[str, Any
         and record.get("volume") == private_modal.volume_name(run)
         and isinstance(record.get("call_id"), str)
         and CALL.fullmatch(record["call_id"]) is not None
-        and isinstance(record.get("started_at"), int | float)
+        and type(record.get("started_at")) in (int, float)
+        and 0 <= record["started_at"] < 1e12
+        and record.get("timeout_seconds") == run["timeout_seconds"]
         and isinstance(record.get("timeout_seconds"), int)
         and 0 < record["timeout_seconds"] <= 86400,
         "attach record does not match the reviewed manifest",
@@ -184,6 +186,7 @@ def poll(
     approved_manifest_sha256: str,
     journal_root: Path,
     output: Path,
+    hard_stop: float | None = None,
     now: Callable[[], float] = time.time,
 ) -> dict[str, object]:
     run_manifest = private_phase.validate_manifest(manifest)
@@ -213,6 +216,8 @@ def poll(
         journal.record("POLL_BEGIN", app_id=app_id)
         call = modal.FunctionCall.from_id(record["call_id"], client=client)
         deadline = record["started_at"] + record["timeout_seconds"] + DEADLINE_MARGIN_SECONDS
+        if hard_stop is not None:
+            deadline = min(deadline, hard_stop)
         try:
             report, _unused = call.get(timeout=0)
         except TimeoutError:
@@ -222,6 +227,7 @@ def poll(
             else:
                 journal.record("DEADLINE_EXCEEDED_NO_RETRY", app_id=app_id)
         else:
+            require(now() <= deadline, "late phase response")
             require(not output.exists() and not output.is_symlink(), "checkpoint output exists")
             raw = None
             if isinstance(report, dict) and report.get("checkpoint_bytes"):
@@ -241,6 +247,7 @@ def poll(
                 result = private_modal.response(report, raw, run, identity)
                 journal.record("RESPONSE_VERIFIED", app_id=app_id, response=result)
             if raw is not None:
+                require(now() <= deadline, "late checkpoint")
                 journal.record("CHECKPOINT_WRITE_BEGIN", app_id=app_id)
                 private_phase.persist_checkpoint(output, raw, result["checkpoint_sha256"])
                 saved = True
@@ -271,7 +278,12 @@ def poll(
             "publish_eligible": False,
         }
     if cleaned:
-        journal.record("DETACHED_FINISHED", app_id=app_id)
+        journal.record(
+            "DETACHED_FINISHED",
+            app_id=app_id,
+            call_id=record["call_id"],
+            complete=saved and result.get("status") == expected,
+        )
     return {
         "status": (
             expected
@@ -287,6 +299,106 @@ def poll(
         "checkpoint_sha256": result.get("checkpoint_sha256"),
         "publish_eligible": False,
     }
+
+
+def manage(
+    manifest: dict[str, Any],
+    packet: bytes,
+    checkpoint: bytes | None,
+    *,
+    pin: str,
+    journal_root: Path,
+    deadline: float,
+    poll_seconds: int,
+) -> tuple[dict[str, Any], bytes]:
+    """Resume an exact approved call. Never issue a second start after an uncertain attempt."""
+    run, _, _ = private_phase.preflight(manifest, packet, checkpoint)
+    require(content_fingerprint(run) == pin, "unapproved private phase")
+    private_phase.require_live_qualification(run)
+    private_modal.verify_checkout(Path(__file__).resolve().parents[3], run["commit"])
+    require(type(poll_seconds) is int and 1 <= poll_seconds <= 300, "invalid polling interval")
+    require(private_modal.private_directory(journal_root), "private journal required")
+    folder = private_modal.Journal.directory_for(journal_root, run)
+    output = folder / "verified.bin"
+    if not folder.exists():
+        require(
+            deadline - time.time() > run["timeout_seconds"] + DEADLINE_MARGIN_SECONDS + 300,
+            "insufficient time for phase and cleanup",
+        )
+        launched = start(
+            run,
+            packet,
+            checkpoint,
+            approved_manifest_sha256=pin,
+            execute=True,
+            checkout=Path(__file__).resolve().parents[3],
+            journal_root=journal_root,
+        )
+        require(launched["status"] == "DETACHED_RUNNING", "unresolved private start")
+    journal = private_modal.Journal.reopen(journal_root, run)
+    require((folder / ATTACH).is_file(), "unresolved phase lacks attach record")
+    attached = _load_attach(journal, pin)
+    app_id = attached["app_id"]
+
+    def records() -> list[dict[str, Any]]:
+        files = sorted(folder.glob("[0-9][0-9][0-9][0-9].json"))
+        rows = []
+        for i, path in enumerate(files, 1):
+            row = pipeline_plan.strict_json(evaluation._read(path, 65536))
+            require(
+                path.stem == f"{i:04d}"
+                and row.get("sequence") == i
+                and row.get("manifest_sha256") == pin
+                and row.get("owner") == run["owner"]
+                and row.get("app_id", app_id) == app_id
+                and row.get("call_id", attached["call_id"]) == attached["call_id"],
+                "inconsistent private dispatch history",
+            )
+            rows.append(row)
+        events = [r["event"] for r in rows]
+        require(
+            events.count("SPAWNED") == 1
+            and events.count("DETACHED_RUNNING") == 1
+            and not any("FAILED" in e or "UNVERIFIED" in e or "NO_RETRY" in e for e in events),
+            "uncertain private phase history",
+        )
+        return rows
+
+    rows = records()
+    if rows[-1]["event"] != "DETACHED_FINISHED":
+        require(
+            rows[-1]["event"] == "CLIENT_CLOSED"
+            and not output.exists()
+            and not any(r["event"] == "DETACHED_FINISHED" for r in rows),
+            "interrupted terminal evidence",
+        )
+        while True:
+            status = poll(
+                run,
+                approved_manifest_sha256=pin,
+                journal_root=journal_root,
+                output=output,
+                hard_stop=deadline - 90,
+            )
+            if status["status"] != "DETACHED_PENDING":
+                require(
+                    status.get("cleanup_verified") is True
+                    and status.get("checkpoint_saved") is True,
+                    "incomplete private worker lifecycle",
+                )
+                break
+            time.sleep(min(poll_seconds, max(0, deadline - 90 - time.time())))
+        rows = records()
+    responses = [r["response"] for r in rows if r["event"] == "RESPONSE_VERIFIED"]
+    require(
+        rows[-1]["event"] == "DETACHED_FINISHED"
+        and rows[-1].get("complete") is True
+        and len(responses) == 1
+        and time.time() < deadline,
+        "private response lacks exact terminal cleanup",
+    )
+    raw = evaluation._read(output, private_phase.MAX_PACKET)
+    return private_modal.response(responses[0], raw, run, pin), raw
 
 
 def main(argv: list[str] | None = None) -> int:
