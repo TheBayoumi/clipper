@@ -78,8 +78,9 @@ def verify_checkout(root: Path, commit: str) -> None:
     )
 
 
-def identify() -> tuple[Any, Any]:
-    """Explicitly injected environment credentials only; never a profile fallback."""
+def identify(expected_workspace: str | None = None) -> tuple[Any, Any]:
+    """Authenticate only the supplied credential pair and explicitly selected workspace."""
+    expected = private_phase.configured_workspace(expected_workspace)
     require(
         bool(os.environ.get("MODAL_TOKEN_ID"))
         and bool(os.environ.get("MODAL_TOKEN_SECRET"))
@@ -95,7 +96,9 @@ def identify() -> tuple[Any, Any]:
         client = modal.Client.from_env()
         workspace = modal.Workspace.from_context(client=client)
         workspace.hydrate(client=client)
-        require(str(workspace.name) == private_phase.WORKSPACE, "workspace mismatch")
+        name = workspace.name
+        actual = name() if callable(name) else name
+        require(isinstance(actual, str) and actual == expected, "workspace mismatch")
         return modal, client
     except Exception:
         if client is not None:
@@ -180,7 +183,7 @@ def _execute_in_container(
         packet,
         checkpoint,
         verified_commit=head,
-        verified_workspace="mahmoud-bayoumi-mm",
+        verified_workspace=private_phase.configured_workspace(manifest["workspace"]),
     )
     return report, raw
 
@@ -306,6 +309,11 @@ def factory(
         .run_commands(*_kernel_prefetch_commands(profile.name))
         .env({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"})
     )
+    if entry is None:
+        # The restricted worker has no client credentials. Bind the authenticated
+        # launch scope separately from the request it will receive.
+        workspace = private_phase.workspace_name(manifest["workspace"])
+        image = image.env({"MODAL_EXPECTED_WORKSPACE": workspace})
     app = modal.App(include_source=False)
     options: dict[str, Any] = {}
     if volume is not None:
@@ -427,7 +435,7 @@ def observe(app_id: str, *, timeout: float = 8.0) -> bool:
 def cleanup(app_id: str, journal: Journal) -> bool:
     try:
         # Recheck credentials/workspace before using the independently invoked CLI.
-        _, observer = identify()
+        _, observer = identify(journal.manifest["workspace"])
         if not close_client(observer):
             raise private_phase.PrivatePhaseError("observer client close failed")
         deadline = time.monotonic() + 45.0
@@ -595,7 +603,7 @@ def _dispatch_qualified(
     scope_exited = False
     try:
         journal.record("IDENTIFY_BEGIN")
-        modal, client = identify()
+        modal, client = identify(run["workspace"])
         journal.record("WORKSPACE_VERIFIED")
         journal.record("BUILD_BEGIN")
         app, function = factory(modal, run, profile=profile)

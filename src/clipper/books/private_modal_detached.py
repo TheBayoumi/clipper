@@ -84,7 +84,7 @@ def start(
     volume_made = False
     try:
         journal.record("IDENTIFY_BEGIN")
-        modal, client = private_modal.identify()
+        modal, client = private_modal.identify(run["workspace"])
         journal.record("WORKSPACE_VERIFIED")
         journal.record("VOLUME_CREATE_BEGIN", volume=name)
         modal.Volume.objects.create(
@@ -200,6 +200,7 @@ def poll(
         return {"status": "ALREADY_FINISHED", "manifest_sha256": approved_manifest_sha256}
     record = _load_attach(journal, approved_manifest_sha256)
     run: dict[str, Any] = record["run"]
+    require(run == run_manifest, "attach scope differs from requested phase")
     app_id: str = record["app_id"]
     name: str = record["volume"]
     identity = approved_manifest_sha256
@@ -212,7 +213,7 @@ def poll(
     cleaned = False
     pending = False
     try:
-        modal, client = private_modal.identify()
+        modal, client = private_modal.identify(run["workspace"])
         journal.record("POLL_BEGIN", app_id=app_id)
         call = modal.FunctionCall.from_id(record["call_id"], client=client)
         deadline = record["started_at"] + record["timeout_seconds"] + DEADLINE_MARGIN_SECONDS

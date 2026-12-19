@@ -93,3 +93,178 @@ jobs:
             tests/test_wan_keyframe_contract.py \
             tests/test_book_assembly_trust_boundary.py
           coverage report --rcfile=.coveragerc.scripts --fail-under=60.84
+
+  synthetic-brief:
+    name: Single approved synthetic Qwen brief
+    needs: quality
+    if: >-
+      github.event_name == 'push' &&
+      github.repository == 'TheBayoumi/clipper' &&
+      github.ref == 'refs/heads/review/unified-tts-cleanup' &&
+      github.actor == github.repository_owner &&
+      github.run_attempt == '1' &&
+      github.event.before == 'ec6fa7230e73e81359efc44641c116e229ce4043' &&
+      contains(github.event.head_commit.message, 'Clipper-Trial: ')
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned trial client
+        run: python -m pip install 'PyYAML==6.0.3' 'modal==1.5.5'
+      - name: Verify the approved request and prepare public synthetic input without credentials
+        id: trial
+        env:
+          PYTHONPATH: src:tests
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, pathlib, re, subprocess, yaml
+          from public_book_fixture_support import synthetic_brief_packet
+          from clipper.books import pipeline_plan, private_modal, private_phase
+          from clipper.stage_contracts import content_fingerprint
+
+          commit = os.environ["GITHUB_SHA"]
+          private_modal.verify_checkout(pathlib.Path.cwd(), commit)
+          parent = subprocess.check_output(["git", "show", "-s", "--format=%P", "HEAD"], text=True).strip()
+          message = subprocess.check_output(["git", "show", "-s", "--format=%B", "HEAD"], text=True)
+          raw, = re.findall(r"^Clipper-Trial: (.+)$", message, re.MULTILINE)
+          pin = hashlib.sha256(raw.encode()).hexdigest()
+          if pin != "92bc99f4987328abda6c8afb71d88ec5c8feba96a46d3e39e80dc5a0df272daa":
+              raise SystemExit("Unapproved trial request")
+          request = json.loads(raw)
+          if parent != request["parent"] or request["jobs"] != 1 or request["publish_eligible"] is not False:
+              raise SystemExit("Invalid trial scope")
+          slot = request["slot"]
+          inventory = yaml.safe_load(pathlib.Path(".github/workflows/cleanup-connection-check.yml").read_text())
+          rows = inventory["jobs"]["modal-accounts"]["strategy"]["matrix"]["include"]
+          account, = [row for row in rows if row["token_id"] == f"MODAL_TOKEN_ID_{slot}"
+                      and row["token_secret"] == f"MODAL_TOKEN_SECRET_{slot}"]
+          workspace = private_phase.workspace_name(account["expected_workspace"])
+          os.umask(0o077)
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "clipper-synthetic"
+          root.mkdir(mode=0o700)
+          (root / "state").mkdir(mode=0o700)
+          packet = synthetic_brief_packet(root, request["source_units_sha256"])
+          files = private_phase.unpack(packet)
+          config = pipeline_plan.strict_json(files["config.json"])
+          profile = private_phase.packet_profile(packet)
+          if profile.name != request["model"] or profile.revision != request["revision"]:
+              raise SystemExit("Model pin mismatch")
+          settings = ("accelerator", "cpu", "memory_mib", "timeout_seconds",
+                      "resource_approval", "merchant_zero_overage")
+          manifest = {
+              "schema": private_phase.MANIFEST_SCHEMA, "commit": commit, "workspace": workspace,
+              "phase": "brief", "configuration_sha256": content_fingerprint(config),
+              "bundle_sha256": private_phase.sha(files["selected.json"]),
+              "section_sha256": private_phase.sha(files["section.json"]),
+              "review_sha256": None, "expected_brief_identity": None, "checkpoint_sha256": None,
+              "owner": content_fingerprint([pin, commit]), **{key: request[key] for key in settings},
+          }
+          run, _, _ = private_phase.preflight(manifest, packet)
+          private_phase.require_live_qualification(run)
+          digest = content_fingerprint(run)
+          (root / "packet").write_bytes(packet)
+          (root / "manifest").write_text(json.dumps(run))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
+              print(f"slot={slot}", f"workspace={workspace}", f"pin={digest}", sep="\n", file=stream)
+          print("SYNTHETIC_BRIEF_PREFLIGHT", commit, digest, private_phase.sha(packet), profile.revision)
+          PY
+      - name: Run once and verify CUDA, the source ledger and exact App cleanup
+        env:
+          PYTHONPATH: src
+          MODAL_ENVIRONMENT: main
+          MODAL_EXPECTED_WORKSPACE: ${{ steps.trial.outputs.workspace }}
+          MODAL_TOKEN_ID: ${{ secrets[format('MODAL_TOKEN_ID_{0}', steps.trial.outputs.slot)] }}
+          MODAL_TOKEN_SECRET: ${{ secrets[format('MODAL_TOKEN_SECRET_{0}', steps.trial.outputs.slot)] }}
+          APPROVED_MANIFEST: ${{ steps.trial.outputs.pin }}
+        run: |
+          python - <<'PY'
+          import contextlib, json, os, pathlib, time
+          from clipper.books import brief_acceptance, pipeline_plan, private_modal_detached, private_phase
+          from clipper.stage_contracts import content_fingerprint
+
+          os.umask(0o077)
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "clipper-synthetic"
+          state = root / "state"
+          run = pipeline_plan.strict_json((root / "manifest").read_bytes())
+          pin = os.environ["APPROVED_MANIFEST"]
+          if (content_fingerprint(run) != pin or run["commit"] != os.environ["GITHUB_SHA"]
+                  or run["phase"] != "brief" or any(state.iterdir()) or os.environ["GITHUB_RUN_ATTEMPT"] != "1"):
+              raise SystemExit("Scope mismatch or trial already attempted")
+          private_phase.configured_workspace(run["workspace"])
+          started = time.time()
+          summary = {"status": "BLOCKED_NO_RESUBMISSION", "publish_eligible": False, "pin": pin}
+          try:
+              with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                  report, raw = private_modal_detached.manage(
+                      run, (root / "packet").read_bytes(), None, pin=pin, journal_root=state,
+                      deadline=started + 3600, poll_seconds=10,
+                  )
+              files = private_phase.unpack(raw)
+              decoded = pipeline_plan.strict_json
+              ledger, = [decoded(v) for k, v in files.items() if k.endswith("/source-ledger.json")]
+              stages = [decoded(v) for k, v in files.items() if k.endswith("/validated.json")]
+              brief, = [s["payload"] for s in stages if s["artifact_identity"] == report["brief_identity"]]
+              if any(s["provenance"] != "ACTUAL_CUDA_QWEN"
+                     or s["token_receipt"]["eos_decision"] != "EOS_VERIFIED"
+                     or not 0 < s["token_receipt"]["generated_token_count"] <= 4096 for s in stages):
+                  raise ValueError("Unverified generation")
+              checks = brief_acceptance.check_brief(brief, ledger, require_narrative_flags=False)
+              if not checks:
+                  raise ValueError("Missing acceptance checks")
+              failures = [c.name for c in checks if not c.passed and not c.advisory]
+              summary.update(
+                  status="REVIEW_REQUIRED" if failures else "AWAITING_BRIEF_REVIEW",
+                  mandatory_failures=failures, advisories=[c.name for c in checks if not c.passed and c.advisory],
+                  checkpoint_sha256=report["checkpoint_sha256"], brief_identity=report["brief_identity"],
+                  attempts=[s["attempt"] for s in stages],
+                  tokens=[s["token_receipt"]["generated_token_count"] for s in stages],
+              )
+          except Exception as exc:
+              summary["failure_class"] = type(exc).__name__
+          rows = [json.loads(p.read_bytes()) for p in sorted(state.glob("*/[0-9][0-9][0-9][0-9].json"))]
+          events = [r["event"] for r in rows]
+          summary["elapsed_seconds"] = round(time.time() - started, 1)
+          summary["events"] = list(dict.fromkeys(events))
+          summary["spawns"] = events.count("SPAWNED")
+          summary["zero_tasks"] = "STOPPED_ZERO_TASKS" in events
+          for row in rows:
+              if row["event"] == "RESPONSE_VERIFIED":
+                  result = row["response"]
+                  summary["worker"] = {k: result[k] for k in ("status", "retention", "reason", "next_action")
+                                       if k in result}
+                  if result["retention"] == "PARTIAL_NONRESUMABLE" and "CHECKPOINT_VERIFIED" in events:
+                      # Diagnose only verified failure records. Never print prose or raw responses.
+                      known = {"MISSING_EOS", "PRODUCER_FAILURE", "SCHEMA_OR_SOURCE_REJECTED",
+                               "NON_TEXT_OR_OVERSIZE", "INVALID_ACTUAL_TOKEN_RECEIPT"}
+                      checkpoint, = state.glob("*/verified.bin")
+                      partial = checkpoint.read_bytes()
+                      if private_phase.sha(partial) != result["checkpoint_sha256"]:
+                          raise SystemExit("Failed checkpoint digest mismatch")
+                      errors = []
+                      for name, data in private_phase.unpack(partial).items():
+                          if not private_phase.NATIVE_PATH.fullmatch(name) or "/failed-" not in name:
+                              continue
+                          if name.endswith("/failed-phase.json"):
+                              continue
+                          item = pipeline_plan.strict_json(data)
+                          category = item.get("status")
+                          if category in known:
+                              digest = item.get("validation_evidence", {}).get("failure_sha256")
+                              errors.append([name.split("/")[1], category,
+                                             digest if pipeline_plan.is_digest(digest) else None])
+                      summary["failed_attempts"] = errors
+          if (events.count("SPAWNED") != 1 or not summary["zero_tasks"]
+                  or events.count("CHECKPOINT_VERIFIED") != 1 or rows[-1].get("complete") is not True):
+              summary["status"] = "BLOCKED_NO_RESUBMISSION"
+          print("SYNTHETIC_BRIEF_RESULT", json.dumps(summary, sort_keys=True))
+          raise SystemExit(0 if summary["status"] == "AWAITING_BRIEF_REVIEW" else 1)
+          PY

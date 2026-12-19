@@ -3,6 +3,21 @@
 The private brief and script phases can run detached from the client. The client starts the
 phase, exits, and later short `poll` invocations collect the result.
 
+## Workspace selection
+
+For a live call, inject one token pair as `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`,
+set `MODAL_ENVIRONMENT=main` and provide an independent `MODAL_EXPECTED_WORKSPACE`.
+Leave `MODAL_PROFILE` unset. The approved manifest must name the same workspace.
+Authentication, polling and cleanup verify it against the SDK. The restricted worker
+receives the verified workspace name separately from the packet and no token pair.
+A mismatch stops execution. No other account is tried, even if quota is exhausted.
+
+Private hosts with numbered credentials can use the selector documented in
+[Private workspace durability](PRIVATE_WORKSPACE_DURABILITY.md).
+Offline validation accepts a well-formed workspace without SDK access and checks
+any explicitly configured workspace. It does not establish authentication, compute
+approval or zero-overage terms. Keep private book inputs and journals out of Actions.
+
 Commands (`python -m clipper.books.private_modal_detached`):
 
 - `start`: verifies the reviewed manifest digest and the pinned checkout, creates a dedicated

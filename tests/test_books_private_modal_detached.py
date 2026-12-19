@@ -77,7 +77,7 @@ def _setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, spawn_ok: bool = 
         yield
 
     app.run.side_effect = scope
-    monkeypatch.setattr(private_modal, "identify", lambda: (modal, client))
+    monkeypatch.setattr(private_modal, "identify", lambda expected: (modal, client))
     monkeypatch.setattr(private_modal, "verify_checkout", lambda *_: None)
 
     def factory(_modal, _run, **kw):
@@ -405,6 +405,7 @@ def test_container_sets_qwen_device_from_manifest(l4, monkeypatch):
     from clipper.books import private_phase as phase
 
     monkeypatch.setattr(phase, "execute_private_phase", lambda *a, **k: ({"s": 1}, None))
+    monkeypatch.setenv("MODAL_EXPECTED_WORKSPACE", manifest["workspace"])
     monkeypatch.setenv("CLIPPER_QWEN_DEVICE", "unset")
     private_modal._execute_in_container(manifest, b"", None)
     assert os.environ["CLIPPER_QWEN_DEVICE"] == ("cuda" if l4 else "cpu")
@@ -693,3 +694,67 @@ def test_controller_detached_budget_and_ambiguous_start_stop_before_dispatch(tmp
     with pytest.raises(ValueError):
         run(5000)
     ctx["function"].spawn.assert_not_called()
+
+
+def test_detached_workspace_bound_through_resume(tmp_path, monkeypatch):
+    ctx = _setup(tmp_path, monkeypatch)
+    selected = "isolated-runner"
+    ctx["manifest"]["workspace"] = selected
+    ctx["identity"] = content_fingerprint(ctx["manifest"])
+    identity = Mock(return_value=(ctx["modal"], ctx["client"]))
+    monkeypatch.setattr(private_modal, "identify", identity)
+    monkeypatch.setenv("MODAL_EXPECTED_WORKSPACE", selected)
+    _start(tmp_path, ctx, now=lambda: 1000.0)
+    identity.assert_called_once_with(selected)
+    identity.reset_mock()
+    monkeypatch.setenv("MODAL_EXPECTED_WORKSPACE", "different-runner")
+    with pytest.raises(private_phase.PrivatePhaseError, match="workspace"):
+        _poll(tmp_path, ctx, monkeypatch, Mock())
+    identity.assert_not_called()
+    ctx["modal"].FunctionCall.from_id.assert_not_called()
+    ctx["cleanup"].assert_not_called()
+    monkeypatch.setenv("MODAL_EXPECTED_WORKSPACE", selected)
+    result, _ = _poll(tmp_path, ctx, monkeypatch, Mock(side_effect=TimeoutError()))
+    assert result["status"] == "DETACHED_PENDING"
+    identity.assert_called_once_with(selected)
+    ctx["function"].spawn.assert_called_once()
+
+
+def test_foreign_attach_cannot_choose_workspace_for_cleanup(tmp_path, monkeypatch):
+    ctx = _setup(tmp_path, monkeypatch)
+    _start(tmp_path, ctx, now=lambda: 1000.0)
+    path = next(tmp_path.glob("*/ATTACH.json"))
+    row = json.loads(path.read_bytes())
+    row["run"]["workspace"] = "different-runner"
+    row["manifest_sha256"] = content_fingerprint(row["run"])
+    row["volume"] = private_modal.volume_name(row["run"])
+    path.write_text(json.dumps(row))
+    with pytest.raises(private_phase.PrivatePhaseError):
+        _poll(tmp_path, ctx, monkeypatch, Mock(), identity=row["manifest_sha256"])
+    ctx["modal"].FunctionCall.from_id.assert_not_called()
+    ctx["cleanup"].assert_not_called()
+
+
+def test_trial_uses_the_reviewed_public_text_and_only_brief_stages(tmp_path):
+    from public_book_fixture_support import synthetic_brief_packet
+
+    from clipper.books import pipeline_plan
+
+    reviewed = "d47fd8f041fffa8ada054644d8f538d0961170133a38a17b33f1b1645c0fc97d"
+    packet = synthetic_brief_packet(tmp_path, reviewed)
+    files = private_phase.unpack(packet)
+    assert set(files) == {"config.json", "selected.json", "section.json"}
+    config = pipeline_plan.strict_json(files["config.json"])
+    assert config["source_sha256"] == private_phase.sha(files["selected.json"])
+    assert config["targets"] == ["brief"]
+    assert {k for k, v in config["stages"].items() if v["enabled"]} == {
+        "source",
+        "argument",
+        "audits",
+        "reconcile",
+    }
+    assert private_phase.packet_profile(packet).name == "qwen3-1.7b"
+    other = tmp_path / "other"
+    other.mkdir()
+    with pytest.raises(ValueError, match="synthetic text changed"):
+        synthetic_brief_packet(other, "0" * 64)

@@ -32,7 +32,7 @@ MAX_PACKET = 32_000_000
 MAX_HEADER = 128_000
 MAX_FILES = 512
 MAX_MEMBER = 2_000_000
-WORKSPACE = "mahmoud-bayoumi-mm"
+WORKSPACE_SLUG = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 HEX40 = re.compile(r"[0-9a-f]{40}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 NATIVE_PATH = re.compile(
@@ -71,6 +71,20 @@ def _mapping(value: object) -> dict[str, Any]:
 def require(condition: bool, reason: str) -> None:
     if not condition:
         raise PrivatePhaseError(reason)
+
+
+def workspace_name(value: object) -> str:
+    """A single workspace slug. No profile lookup, trimming or implicit default."""
+    if not isinstance(value, str) or WORKSPACE_SLUG.fullmatch(value) is None:
+        raise PrivatePhaseError("invalid or missing workspace")
+    return value
+
+
+def configured_workspace(expected: str | None = None) -> str:
+    """Resolve the independently supplied workspace before any SDK call."""
+    selected = workspace_name(os.environ.get("MODAL_EXPECTED_WORKSPACE"))
+    require(expected is None or selected == expected, "workspace mismatch")
+    return selected
 
 
 def sha(raw: bytes) -> str:
@@ -202,7 +216,12 @@ def validate_manifest(raw: object) -> dict[str, Any]:
     # FP-40: the zero-overage record is part of the manifest contract and must
     # be an explicit boolean, never inferred from its absence.
     require(type(raw[ZERO_OVERAGE_FIELD]) is bool, "manifest zero-overage record")
-    require(raw["schema"] == MANIFEST_SCHEMA and raw["workspace"] == WORKSPACE, "manifest scope")
+    require(raw["schema"] == MANIFEST_SCHEMA, "manifest scope")
+    workspace = workspace_name(raw["workspace"])
+    # Offline packet validation needs no SDK or account. Respect any configured
+    # restriction here too. Live entry points always require an explicit binding.
+    if "MODAL_EXPECTED_WORKSPACE" in os.environ:
+        configured_workspace(workspace)
     require(
         isinstance(raw["commit"], str) and HEX40.fullmatch(raw["commit"]) is not None,
         "manifest commit",

@@ -202,6 +202,52 @@ def _selected_hybrid_source(
     return runner, selected, path
 
 
+def synthetic_brief_packet(root: Path, source_units_sha256: str) -> bytes:
+    """Build the public test input through the standard EPUB and scope importers."""
+    from clipper.books import pipeline_plan, private_phase
+
+    blocks = (
+        [
+            "A brass latch held a paper vane above the bench. The team wanted to know why "
+            "the vane sometimes failed to turn when the fan started.",
+            "The first operator doubled the speed of the fan. The paper shook, yet the "
+            "pointer stayed on its mark. The team could hear the latch scraping the frame.",
+            "A second operator wondered if the latch had caught on a bent guide. She "
+            "proposed changing only the guide while keeping the fan at its original speed.",
+            "Before changing the guide, they recorded the position of the pointer in three "
+            "trials. Each time the latch caught and the pointer stayed still.",
+            "They straightened the guide and repeated the three trials at the same speed. "
+            "The latch now opened and the pointer moved in each trial.",
+            "To check the explanation, the operators put the bent guide back in place. The "
+            "paper shook again and the pointer stayed still.",
+            "The comparison supported a narrow conclusion. In this setup, a straight guide "
+            "let the latch release the vane even at the original fan speed.",
+            "The result did not establish whether a different hinge or a damp paper vane "
+            "would behave the same way. Those conditions remained untested.",
+            "The team added a guide inspection to the checklist. On the next shift the "
+            "operator checked the latch before reaching for the speed control.",
+            "They agreed to record the next failure before making any change. Changing one "
+            "condition at a time had helped them separate a plausible explanation from an "
+            "observed effect.",
+        ],
+        ["* The fan and the vane were fixed to the same dry bench throughout this comparison."],
+        ["This separate invented chapter is outside the experiment."],
+    )
+    runner, selected, section = _selected_hybrid_source(root, chapter_blocks=blocks)
+    source = selected_scope.import_chapter(runner.root, selected)
+    material = evaluation._json_bytes([unit.text for unit in source.work.units])
+    if source.work.skipped or private_phase.sha(material) != source_units_sha256:
+        raise ValueError("public synthetic text changed")
+    config = pipeline_plan.template(selected.stem, "brief", "qwen3-1.7b")
+    return private_phase.pack(
+        {
+            "selected.json": selected.read_bytes(),
+            "section.json": section.read_bytes(),
+            "config.json": evaluation._json_bytes(config),
+        }
+    )
+
+
 def _injected_hybrid_response(kind: str, request: dict[str, object]) -> str:
     context = chapter_hybrid.input_payload(request["messages"])  # type: ignore[arg-type]
     if kind == "argument":

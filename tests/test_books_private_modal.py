@@ -134,7 +134,7 @@ def test_dispatch_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fau
                 raise RuntimeError("context exit failure")
 
     app.run.side_effect = scope
-    monkeypatch.setattr(private_modal, "identify", lambda: (Mock(), client))
+    monkeypatch.setattr(private_modal, "identify", lambda expected: (Mock(), client))
     monkeypatch.setattr(private_modal, "verify_checkout", lambda *_: None)
     monkeypatch.setattr(private_modal, "factory", lambda *_, **__: (app, function))
     monkeypatch.setattr(private_modal, "cleanup", lambda *_: fault != "cleanup")
@@ -202,7 +202,7 @@ def test_cleanup_one_stop_without_terminal_state(
     journal = private_modal.Journal(tmp_path, manifest)
     app_id = "ap-" + "a" * 22
     client = MagicMock()
-    monkeypatch.setattr(private_modal, "identify", lambda: (Mock(), client))
+    monkeypatch.setattr(private_modal, "identify", lambda expected: (Mock(), client))
     run = Mock(
         return_value=Mock(
             returncode=0,
@@ -227,7 +227,7 @@ def test_stop_timeout_reobserves_exact_app(
     manifest, _ = _brief()
     journal = private_modal.Journal(tmp_path, manifest)
     app_id = "ap-" + "a" * 22
-    monkeypatch.setattr(private_modal, "identify", lambda: (Mock(), MagicMock()))
+    monkeypatch.setattr(private_modal, "identify", lambda expected: (Mock(), MagicMock()))
     clock = [0.0]
     commands = []
 

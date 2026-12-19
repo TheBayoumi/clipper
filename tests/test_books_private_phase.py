@@ -12,6 +12,8 @@ from clipper.books import chapter, chapter_hybrid, pipeline_plan, private_modal
 from clipper.books import private_phase as phase
 from clipper.stage_contracts import content_fingerprint
 
+TEST_WORKSPACE = "offline-trial"
+
 
 def _brief(profile: str | None = None):
     source = b"selected fixture"
@@ -20,7 +22,7 @@ def _brief(profile: str | None = None):
     manifest = {
         "schema": phase.MANIFEST_SCHEMA,
         "commit": "a" * 40,
-        "workspace": phase.WORKSPACE,
+        "workspace": TEST_WORKSPACE,
         "phase": "brief",
         "configuration_sha256": content_fingerprint(config),
         "bundle_sha256": phase.sha(source),
@@ -111,7 +113,8 @@ def test_packet_corruption_and_trailing_bytes() -> None:
         ("configuration_sha256", "c" * 64),
     ],
 )
-def test_manifest_preflight_rejects(field, value) -> None:
+def test_manifest_preflight_rejects(field, value, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MODAL_EXPECTED_WORKSPACE", TEST_WORKSPACE)
     manifest, packet = _brief()
     manifest[field] = value
     with pytest.raises(phase.PrivatePhaseError):
@@ -128,7 +131,7 @@ def test_worker_identity_precedes_evaluator(monkeypatch: pytest.MonkeyPatch) -> 
             packet,
             None,
             verified_commit="0" * 40,
-            verified_workspace=phase.WORKSPACE,
+            verified_workspace=TEST_WORKSPACE,
         )
     forbidden.assert_not_called()
 
@@ -149,7 +152,7 @@ def test_worker_passes_same_config_and_rejects_synthetic_result(
         packet,
         None,
         verified_commit=manifest["commit"],
-        verified_workspace=phase.WORKSPACE,
+        verified_workspace=TEST_WORKSPACE,
     )
     assert report["status"] == "PRIVATE_PHASE_FAILED_NO_RETRY"
     assert report["checkpoint_sha256"] == phase.sha(output)
@@ -188,7 +191,7 @@ def test_worker_returns_only_sanitized_operator_diagnostics(
         packet,
         None,
         verified_commit=manifest["commit"],
-        verified_workspace=phase.WORKSPACE,
+        verified_workspace=TEST_WORKSPACE,
     )
     assert report["status"] == "PRIVATE_PHASE_FAILED_NO_RETRY"
     safe = private_modal.response(report, output, manifest, content_fingerprint(manifest))
@@ -223,7 +226,7 @@ def test_finalization_failure_retains_partial(
         packet,
         None,
         verified_commit=manifest["commit"],
-        verified_workspace=phase.WORKSPACE,
+        verified_workspace=TEST_WORKSPACE,
     )
     assert report["status"] == "PRIVATE_PHASE_FAILED_NO_RETRY"
     assert report["retention"] == "PARTIAL_NONRESUMABLE"

@@ -13,10 +13,35 @@ artifact and no script exists only in the working directory.
 - Run identity (commit, digests, counts): `run-records/run-NNN.json`, committed, non-private.
 
 ## Rebuild in one go
-1. (tools) Fetch credential files from the vault: `tools vault write-file --key password --name "GitHub token instinct_harness 7d"`, and the Modal mm item (`--key username`, `--key password`).
+1. Fetch the GitHub credential from the private vault. Select the intended Modal account
+   using the procedure below. Keep all credentials on the host.
 2. (tools) Download `clipper-source-recovery-20261126.tar.gz` from the Drive folder; check sha256 against `source-backup-index-20261126.json` in the same folder; extract into `~/w/restore`.
 3. Run `scripts/private_workspace_bootstrap.sh [COMMIT]`. It clones, installs, writes `env10.sh`, runs the guard and integration tests, and checks the credential files exist.
 4. Rebuild the chapter packet from the extracted bundle with the strict importer (`selected_scope.import_chapter`) and compare bundle sha256, section manifest sha256 and unit counts with the run record before any paid run.
+
+## Select one numbered Modal account
+
+Set `MODAL_ACCOUNT_SLOT` on the private host to the approved backup slot. For a slot
+number N supply `MODAL_EXPECTED_WORKSPACE_N` independently from its reviewed configuration.
+Use either `MODAL_TOKEN_ID_N` and `MODAL_TOKEN_SECRET_N` injected by the secret manager, or
+`CLIPPER_MODAL_CREDENTIAL_DIR_N` pointing to an owner-only vault directory containing
+`username` and `password`. Substitute the slot number for N in each variable name.
+The selector rejects a missing or incomplete pair, competing sources, an active profile,
+shell tracing or an unnumbered account. It never tries another slot.
+
+To refresh only the selector on a prepared Linux host, run the following in Bash.
+
+```sh
+set -eu
+scripts/private_workspace_bootstrap.sh --modal-env-only
+source "${CLIPPER_W:-$HOME/w}/env10.sh"
+```
+
+The selector contains no credentials or account names. Source it again in a fresh shell
+before polling. Keep the original slot, manifest digest and journal for the entire run.
+Changing the slot cannot transfer a running job to another workspace. The live launcher
+checks the provider identity before creating a Volume or sending input. Compute approval
+and confirmed zero paid overage remain separate requirements.
 
 ## Mirror routine (every run)
 Before launch: upload manifest and digest. After each poll that returns a checkpoint or output:
