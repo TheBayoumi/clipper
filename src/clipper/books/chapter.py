@@ -1192,6 +1192,7 @@ def _verified_rejected_attempt(
                     # Hybrid validators raise HybridStop (a ValueError subclass); without
                     # it a first rejection could never be followed by the second attempt.
                     "HybridStop",
+                    "ClaimConflict",
                 }
                 or not isinstance(evidence["failure_sha256"], str)
                 or re.fullmatch(r"[0-9a-f]{64}", evidence["failure_sha256"]) is None
@@ -1659,7 +1660,10 @@ def _reconcile_chunk_loop(
         failures.clear()
         chunk = groups[offset : offset + size]
         ids = [group["beat_id"] for group in chunk]
-        chunk_text = " ".join(source_text[sid] for group in chunk for sid in group["unit_ids"])
+        evidence = {
+            group["beat_id"]: [source_text[sid] for sid in group["unit_ids"]] for group in chunk
+        }
+        chunk_text = " ".join(text for units in evidence.values() for text in units)
         payload: dict[str, object] = {
             "argument": prose_grounding.chunk_argument(argument, chunk_text),
             "host_beats": [
@@ -1763,21 +1767,30 @@ def _reconcile_chunk_loop(
                         "hybrid beat prose names terms outside its own units",
                         ungrounded=ungrounded,
                     )
-                # Use the existing retry budget only. A structurally valid last reply
-                # still goes to the independent final check for a possible review hold.
-                if (
-                    model_profile.active().constrain_reconcile_json
-                    and attempt < chapter_hybrid.RECONCILE_CHUNK_ATTEMPTS
-                ):
-                    issues = _chunk_prose_issues(normalized, merged)
+                if model_profile.active().constrain_reconcile_json:
+                    # Source conflicts must never survive the last attempt. Only retry
+                    # this chunk. The previous accepted chunks and proposal stay frozen.
+                    for beat in normalized:
+                        bid = beat["beat_id"]
+                        for field in prose_grounding.PROSE_FIELDS:
+                            for code in prose_grounding.claim_issues(beat[field], evidence[bid]):
+                                issues.append({"beat_id": bid, "field": field, "code": code})
                     if issues:
-                        raise chapter_hybrid.HybridStop("hybrid beat prose is short or repeated")
+                        raise chapter_hybrid.ClaimConflict(issues[0]["code"])
+                    if attempt < chapter_hybrid.RECONCILE_CHUNK_ATTEMPTS:
+                        issues = _chunk_prose_issues(normalized, merged)
+                        if issues:
+                            raise chapter_hybrid.HybridStop(
+                                "hybrid beat prose is short or repeated"
+                            )
             except (ValueError, RecursionError) as error:
                 feedback = chapter_hybrid.retry_feedback(error) or {
                     "message": "The reply was invalid."
                 }
                 if issues:
                     feedback = {"reason": "PROSE_QUALITY", "issues": issues}
+                    if isinstance(error, chapter_hybrid.ClaimConflict):
+                        feedback["message"] = str(error)
                 failures.append(
                     {
                         "chunk": offset // size + 1,
@@ -3290,9 +3303,9 @@ def _evaluate_hybrid_chapter(
         elif request_stage == "reconcile":
             if model_profile.active().constrain_reconcile_json:
                 contract_version = (
-                    "clipper-hybrid-reconcile-structured-v2"
+                    "clipper-hybrid-reconcile-structured-v4"
                     if merged_completion is not None
-                    else "clipper-hybrid-reconcile-structured-v1"
+                    else "clipper-hybrid-reconcile-structured-v3"
                 )
             contract_version += f"/{audit_contract}"
         result = _stage(
@@ -3553,7 +3566,8 @@ def _evaluate_hybrid_chapter(
     proposal_schema = None
     if model_profile.active().constrain_reconcile_json:
         proposal_schema = chapter_hybrid.proposal_schema(ledger_entries, audits)
-        reconcile_payload["response_contract"]["resolutions"] = []
+        if not any(audit["disagreements"] for audit in audits):
+            reconcile_payload["response_contract"]["resolutions"] = []
     brief, brief_key, brief_origin, brief_attempts = stage(
         "hybrid_reconcile",
         "reconcile",

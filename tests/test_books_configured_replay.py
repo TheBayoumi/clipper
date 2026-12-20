@@ -271,6 +271,20 @@ def test_semantic_guard_binds_qualifiers_numbers_and_omitted_evidence(monkeypatc
     assert result["decision"] == "SUPPORTED_DRAFT" and quote not in json.dumps(result)
     count = scorer.call_count
     assert evaluate("d" * 40) == result and scorer.call_count == count
+    scorer.reset_mock()
+    scorer.side_effect = [0.999, 0.24]
+    beat["qualification"] = quote
+    brief["argument"] = "The switch enables the counter. The counter always advances."
+    assert evaluate("e" * 40)["decision"] == "REVIEW_REQUIRED"
+    assert [call.args[1] for call in scorer.call_args_list] == [
+        "The switch enables the counter.",
+        "The counter always advances.",
+    ]
+    scorer.reset_mock()
+    brief["argument"] = "The switch was not the cause."
+    assert evaluate("e" * 40)["decision"] == "REVIEW_REQUIRED"
+    scorer.assert_not_called()
+    brief["argument"] = quote
     brief["coverage"][0]["decision"] = "omit"
     assert evaluate("d" * 40)["decision"] == "REVIEW_REQUIRED"
 

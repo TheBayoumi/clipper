@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from clipper.books import chapter_hybrid as hybrid
+from clipper.books import prose_grounding
 
 MIN_SPAN_CHARS = 8
 MIN_FRAGMENT_SPAN_CHARS = 3
@@ -315,6 +316,28 @@ def check_brief(
     bad += [f"{k[0]} repeated {n}x" for k, n in seen.items() if n > 1]
     add("prose_present_and_distinct", bad)
 
+    # Recompute on the final packet, including historical briefs that predate generation
+    # guards. A source hash proves which text was cited, not what the prose claims.
+    argument = brief.get("argument")
+    if (
+        argument is not None
+        or brief.get("schema") == hybrid.BRIEF_SCHEMA
+        or ("reconciliation_proposal_identity" in brief)
+    ):
+        argument_issues = (
+            prose_grounding.claim_issues(argument, [by_id[u]["text"] for u in kept_order])
+            if isinstance(argument, str) and argument.strip()
+            else ["MISSING_ARGUMENT"]
+        )
+        add("argument_integrity", argument_issues)
+    conflicts = []
+    for b in beats:
+        cited = [by_id[uid(span)]["text"] for span in b["spans"]]
+        for field in _PROSE_FIELDS:
+            for issue in prose_grounding.claim_issues(b[field], cited):
+                conflicts.append(f"{b['beat_id']}.{field} {issue}")
+    add("beat_claim_consistency", conflicts)
+
     source_text = " ".join(e["text"] for e in entries).lower()
     bad = []
     for b in beats:
@@ -496,14 +519,14 @@ def assess_draft(
     """Assess every claim only against its own cited source. No human attestation."""
     from clipper.stage_contracts import content_fingerprint
 
-    from . import evaluation, pipeline_plan, prose_grounding
+    from . import evaluation, pipeline_plan
 
     entries = ledger["entries"]
     by_source = {e["source_id"]: e for e in entries}
     by_id = {e["id"]: e for e in entries}
     omitted = hybrid._host_omissions(entries)
     identity = {
-        "schema": "clipper-draft-support-v1",
+        "schema": "clipper-draft-support-v2",
         "model": _NLI if revision else None,
         "revision": revision,
         "minimum": _MIN_SUPPORT,
@@ -532,7 +555,17 @@ def assess_draft(
         claims.extend((units, beat[key]) for key in _PROSE_FIELDS)
     claims.append((list(dict.fromkeys(sources)), brief["argument"]))
     records: list[dict[str, Any]] = []
+    # A strong score for a paragraph can conceal one reversed sentence. Bind the cache
+    # to each individual claim and keep all cited units as context for every sentence.
+    sentences = []
     for units, claim in claims:
+        if prose_grounding.claim_issues(claim, units):
+            return hold
+        if claim.strip() in units:
+            sentences.append((units, claim))
+        else:
+            sentences.extend((units, part) for part in prose_grounding.sentences(claim))
+    for units, claim in sentences:
         # Use whole source units. Never silently cut a qualifier to fit a token budget.
         prose = " ".join(units)
         normalized = _BEAT_ID.sub("", claim)

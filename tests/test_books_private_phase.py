@@ -1152,3 +1152,21 @@ def test_automatic_private_script_is_distinct_from_human_acceptance(tmp_path, mo
             result["status"] == "PRIVATE_DRAFT_READY"
             and result["completed"][0]["media"]["status"] == "DRAFT_MASTER_READY"
         )
+
+
+def test_synthetic_signals_cover_the_two_outcomes_and_an_untested_limit():
+    from public_book_fixture_support import synthetic_review_signals
+
+    beat = {
+        "meaning": "After straightening the guide, the pointer moved.",
+        "qualification": "The effects of a different hinge remained untested.",
+        "causal_link": "With the bent guide restored, the pointer stayed still.",
+    }
+    brief = {"argument": "The comparison applied to the original setup.", "beats": [beat]}
+    assert all(synthetic_review_signals(brief).values())
+    beat.update(
+        meaning="The pointer moved.",
+        qualification="They tested a different hinge.",
+        causal_link="With the bent guide back in place, the pointer moved again.",
+    )
+    assert not any(synthetic_review_signals(brief).values())

@@ -103,7 +103,7 @@ jobs:
       github.ref == 'refs/heads/review/unified-tts-cleanup' &&
       github.actor == github.repository_owner &&
       github.run_attempt == '1' &&
-      github.event.before == 'ed497e379b8978149cd646ccd279efb81f504f06' &&
+      github.event.before == 'a7b8006f0a2aaa6ceb3ae2ab469b1f0f616edc3f' &&
       contains(github.event.head_commit.message, 'Clipper-Trial: ')
     permissions:
       contents: read
@@ -137,7 +137,7 @@ jobs:
           message = subprocess.check_output(["git", "show", "-s", "--format=%B", "HEAD"], text=True)
           raw, = re.findall(r"^Clipper-Trial: (.+)$", message, re.MULTILINE)
           pin = hashlib.sha256(raw.encode()).hexdigest()
-          if pin != "c33aa388a4c3da9d006e91ca87ef86b426084855fd6978deef3946544bf45540":
+          if pin != "163c3c0a575af9fb66e213afd09a4f97ee1c91406b4c735aa73575f464bcde46":
               raise SystemExit("Unapproved trial request")
           request = json.loads(raw)
           if parent != request["parent"] or request["jobs"] != 1 or request["publish_eligible"] is not False:
@@ -182,7 +182,7 @@ jobs:
           PY
       - name: Run once and verify CUDA, the source ledger and exact App cleanup
         env:
-          PYTHONPATH: src
+          PYTHONPATH: src:tests
           MODAL_ENVIRONMENT: main
           MODAL_EXPECTED_WORKSPACE: ${{ steps.trial.outputs.workspace }}
           MODAL_TOKEN_ID: ${{ secrets[format('MODAL_TOKEN_ID_{0}', steps.trial.outputs.slot)] }}
@@ -191,7 +191,8 @@ jobs:
         run: |
           python - <<'PY'
           import contextlib, json, os, pathlib, time
-          from clipper.books import brief_acceptance, chapter, pipeline_plan, private_modal_detached, private_phase
+          from clipper.books import brief_acceptance, chapter, pipeline_plan, private_modal_detached, private_phase, prose_grounding
+          from public_book_fixture_support import synthetic_review_signals
           from clipper.stage_contracts import content_fingerprint
 
           os.umask(0o077)
@@ -242,8 +243,14 @@ jobs:
               failures = [c.name for c in checks if not c.passed and not c.advisory]
               # Report only aggregate field counts from the final candidate.
               issues = chapter._chunk_prose_issues(brief["beats"], [])
+              signals = synthetic_review_signals(brief)
               summary.update(
-                  status="REVIEW_REQUIRED" if failures else "AWAITING_BRIEF_REVIEW",
+                  status="REVIEW_REQUIRED" if failures or not all(signals.values()) else "AWAITING_BRIEF_REVIEW",
+                  fixture_signals=signals,
+                  argument_chars=len(brief["argument"]),
+                  resolutions=len(brief["resolutions"]),
+                  disagreements=sum(len(s["payload"].get("disagreements", [])) for s in stages),
+                  mandatory_checks=sum(not c.advisory for c in checks),
                   mandatory_failures=failures, advisories=[c.name for c in checks if not c.passed and c.advisory],
                   checkpoint_sha256=report["checkpoint_sha256"], brief_identity=report["brief_identity"],
                   chunk_attempts=chunk_attempts,
@@ -274,10 +281,13 @@ jobs:
                       if private_phase.sha(partial) != result["checkpoint_sha256"]:
                           raise SystemExit("Failed checkpoint digest mismatch")
                       errors = []
+                      summary["checkpoint_sha256"] = result["checkpoint_sha256"]
                       members = private_phase.unpack(partial)
                       summary["validated_records"] = stage_counts(members)
                       # Only fixed categories leave the private checkpoint.
                       reasons = {
+                          **{f"hybrid claim failed source validation: {code}": code
+                             for code in prose_grounding.ISSUE_CODES},
                           "hybrid beat prose names terms outside its own units": "UNGROUNDED_PROSE",
                           "hybrid reconcile chunk omitted expected beats": "MISSING_BEAT",
                           "hybrid reconcile chunk has unexpected beats": "EXTRA_BEAT",

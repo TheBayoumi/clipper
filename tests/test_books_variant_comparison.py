@@ -78,9 +78,15 @@ def test_committed_run_20_baseline_matches_current_criteria(tmp_path: Path) -> N
         source = selected_source(tmp_path, chapter_texts())
         waiting = Model(chapter_texts()).run(source)
         _, ledger, brief = artifacts(source[0].root / "book-candidates", waiting)
-        names = {c.name for c in brief_acceptance.check_brief(brief, ledger)}
+        checks = brief_acceptance.check_brief(brief, ledger)
     recorded = set(accepted["hard_failed"] + accepted["advisory_failed"] + accepted["passed"])
-    assert recorded == names, "criteria were added, removed or renamed since the baseline"
+    # Run 20 predates claim validation. Preserve every recorded result, and require
+    # exactly the two new mandatory checks on the fresh synthetic replay.
+    added = {"argument_integrity", "beat_claim_consistency"}
+    assert recorded.isdisjoint(added)
+    assert {c.name for c in checks} == recorded | added
+    assert len(checks) == len(recorded) + len(added)
+    assert all(c.passed and not c.advisory for c in checks if c.name in added)
     assert accepted["structural_boundary_valid"] is True
     assert set(brief_acceptance.STRUCTURAL_CRITERIA) <= set(accepted["passed"])
     replay = {row["variant"]: row for row in baseline["grouping_variants_replay"]}

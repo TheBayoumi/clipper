@@ -259,3 +259,66 @@ def test_a_producer_reply_subclass_is_refused_before_any_method_runs(monkeypatch
         assert str(error) == "reconcile producer returned an unexpected reply"
     else:
         raise AssertionError("expected the subclass refusal")
+
+
+def test_claim_checks_keep_outcomes_tied_to_their_conditions() -> None:
+    evidence = [
+        "The turbine turned at low pressure.",
+        "After restoring the damaged seal, the turbine stayed still.",
+        "The gauge rose. The relay did not open.",
+    ]
+    check = pg.claim_issues
+    assert "OUTCOME_REVERSED" in check("The gauge fell after the adjustment.", evidence)
+    assert "OUTCOME_REVERSED" in check("The relay opened.", evidence)
+    assert "OUTCOME_REVERSED" in check("The turbine turned.", evidence[1:])
+    assert "OUTCOME_REVERSED" in check(
+        "After restoring the damaged seal, the turbine turned.", evidence
+    )
+    for claim in (*evidence, "The relay remained closed.", "The gauge increased."):
+        assert check(claim, evidence) == []
+    assert check("The pilot stopped the turbine.", evidence) == []
+    assert "UNSUPPORTED_CAUSE" in check("The damaged seal was not the cause.", evidence)
+    assert not check("The seal was not the cause.", ["The seal was not the cause."])
+    assert "UNSUPPORTED_CAUSE" in check(
+        "The seal was not the cause.", [*evidence, "The valve was not the cause."]
+    )
+    assert not check("The valve was not the cause.", ["The valve was ruled out."])
+    assert not check("Might the valve be unrelated to the issue?", evidence)
+    assert "OUTCOME_REVERSED" in check("The dial was moving.", ["The dial didn't move."])
+    assert "OUTCOME_REVERSED" in check("The dial turned.", ["The dial stayed on its mark."])
+    assert not check("The dial might turn.", ["The dial stayed still."])
+    assert not check("The gauge rose.", ["What happens if the gauge fell?"])
+
+
+def test_untested_is_not_tested_and_the_scope_matters() -> None:
+    facts = [
+        "The researchers tested the blue screen.",
+        "They did not establish whether a different lens would work. That remained untested.",
+    ]
+    for claim in (
+        "They tested the different lens.",
+        "They investigated a different lens. They tested both hypotheses.",
+        "A different lens caused the error.",
+    ):
+        assert "UNTESTED_CLAIM" in pg.claim_issues(claim, facts)
+    for claim in (
+        "They tested the blue screen.",
+        "A different lens remained untested.",
+        "They did not test a different lens.",
+        "Would a different lens behave the same way?",
+        "Further testing is needed to assess the different lens.",
+    ):
+        assert not pg.claim_issues(claim, facts)
+    assert not pg.claim_issues("The bulb lit.", ["The bulb lit."])
+
+
+def test_argument_checks_detect_repetition_and_incomplete_text_without_echoes() -> None:
+    repeated = "The operators repeated the same observation in each trial."
+    assert "REPEATED_SENTENCE" in pg.claim_issues(
+        repeated + " Another observation. " + repeated.upper(), []
+    )
+    assert "REPEATED_SENTENCE" in pg.claim_issues("internal private prose " * 8, [])
+    assert "INCOMPLETE_PROSE" in pg.claim_issues("This sentence ends with", [])
+    assert "INCOMPLETE_PROSE" in pg.claim_issues("The device实验 changed.", ["English text."])
+    assert not pg.claim_issues("科学实验取得了成功。", ["科学实验取得了成功。"])
+    assert not pg.claim_issues("The machine closed", ["The machine closed."])

@@ -6523,3 +6523,62 @@ def test_selected_physical_continuation_is_body_even_if_notes_are_longer():
     entries = hybrid.validate_ledger(ledger)
     assert hybrid._host_omissions(entries) == {"s0003": "note", "s0004": "note", "s0005": "note"}
     assert [e["anchor"] for e in entries[:-1]] == [u["anchor"] for u in units]
+
+
+def test_structured_disagreement_requires_resolution_on_its_own_evidence() -> None:
+    ledger = _constrained_ledger(5)
+    (window,) = hybrid.audit_windows(ledger)
+    entries = hybrid.validate_ledger(ledger)
+    reply = _minimal_audit(ledger, window)
+    link = {"id": "s0003", "role": "QUALIFICATION"}
+    row = reply["decisions"][2]
+    row.update(reason="The observed change only held for this sample.", evidence=[link])
+    issue = {
+        "id": "a001-d01",
+        "issue": "The first claim does not include the sample limit.",
+        "proposed_change": "Restrict the finding to the tested sample.",
+        "evidence": [link],
+    }
+    reply["disagreements"] = [issue]
+    resolution = {
+        "id": issue["id"],
+        "resolution": "qualified",
+        "reason": "The narrower claim keeps the sample limit.",
+        "evidence": [link],
+    }
+    proposal = {
+        "argument": "The effect applied only to this sample.",
+        "amendments": [],
+        "resolutions": [resolution],
+    }
+    with model_profile.use("qwen3-1.7b-constrained-brief"):
+        audit = hybrid.validate_audit(copy.deepcopy(reply), ledger, window, constrained_json=True)
+        assert audit["disagreements"][0]["evidence"][0]["end"] == len(entries[2]["text"])
+        schema = hybrid.proposal_schema(entries, [audit])
+        valid = hybrid.reconcile(copy.deepcopy(proposal), ledger, _argument(ledger), [audit])
+        assert valid["proposal"]["resolutions"][0]["id"] == "a001-d01"
+        for wrong in (
+            [],
+            [resolution, resolution],
+            [{**resolution, "evidence": [{**link, "id": "s0004"}]}],
+        ):
+            with pytest.raises(hybrid.HybridStop):
+                hybrid.reconcile(
+                    {**proposal, "resolutions": copy.deepcopy(wrong)},
+                    ledger,
+                    _argument(ledger),
+                    [audit],
+                )
+        with pytest.raises(hybrid.HybridStop):
+            hybrid.validate_audit(
+                {**copy.deepcopy(reply), "disagreements": [{**issue, "id": "other"}]},
+                ledger,
+                window,
+                constrained_json=True,
+            )
+        assert _audit_parser_accepts(hybrid.audit_reply_schema(window), reply)
+        assert _audit_parser_accepts(
+            hybrid.audit_reply_schema(window), {**reply, "disagreements": []}
+        )
+        assert _audit_parser_accepts(schema, proposal)
+        assert not _audit_parser_accepts(schema, {**proposal, "resolutions": []})

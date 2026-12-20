@@ -17,6 +17,13 @@ _CAPITALISED = re.compile(r"(?<![.!?]\s)(?<!^)\b[A-Z][a-z]{2,}\b")
 _QUOTED = re.compile(r'"([^"]{3,60})"|\u201c([^\u201d]{3,60})\u201d')
 
 MAX_TERMS_PER_BEAT = 12
+ISSUE_CODES = (
+    "REPEATED_SENTENCE",
+    "INCOMPLETE_PROSE",
+    "UNSUPPORTED_CAUSE",
+    "UNTESTED_CLAIM",
+    "OUTCOME_REVERSED",
+)
 
 
 def ungrounded_terms(prose: Mapping[str, str], own_text: str) -> list[str]:
@@ -77,3 +84,212 @@ def repair_request(
         "message": "hybrid beat prose names terms outside its own units",
         "beats": {bid: list(words) for bid, words in offending.items()},
     }
+
+
+# Conservative English conflict signals. A match warrants repair or review. Absence of a
+# match is never a semantic attestation. Compare against original text, not generated context.
+_WORDS = re.compile(r"[^\W_]+")
+_UNTESTED = re.compile(
+    r"\b(?:untested|unexamined|unverified|not (?:yet )?(?:test(?:ed)?|establish(?:ed)?|"
+    r"confirm(?:ed)?|examine(?:d)?|evaluat(?:e|ed))|never (?:tested|examined))\b"
+)
+_TENTATIVE = re.compile(
+    r"\b(?:whether|might|may|could|would|if|unclear|unknown|further testing|"
+    r"needed|needs|remains to be|proposed|suggested|not determine|not show)\b"
+)
+_ASSERTED = re.compile(
+    r"\b(?:tested|testing|established|confirmed|demonstrated|proved|caused|evaluated|"
+    r"was responsible for|led to|resulted in|was the cause)\b"
+)
+_DENIAL = re.compile(
+    r"\b(?:not (?:the |a )?(?:cause|reason|responsible)|did not cause|"
+    r"was ruled out|is ruled out|ruled out|unrelated to|had no (?:effect|impact))\b"
+)
+_STOP = frozenset(
+    [
+        "the",
+        "and",
+        "for",
+        "this",
+        "that",
+        "was",
+        "were",
+        "which",
+        "these",
+        "those",
+        "when",
+        "with",
+        "into",
+        "would",
+        "could",
+        "had",
+        "have",
+        "has",
+        "did",
+        "not",
+        "after",
+        "before",
+        "then",
+        "from",
+        "they",
+        "same",
+        "only",
+        "also",
+        "each",
+        "their",
+        "whether",
+        "than",
+        "how",
+        "result",
+        "results",
+        "condition",
+        "conditions",
+        "tested",
+        "untested",
+        "remained",
+        "stayed",
+        "been",
+        "again",
+        "different",
+        "tests",
+        "testing",
+        "test",
+        "establish",
+        "confirm",
+    ]
+)
+_OPPOSITES = (
+    (
+        r"move[ds]?|was moving|started moving|turn(?:ed|s)?|rotat(?:e[ds]?|ing)|spun|spins?",
+        r"(?:remained|stayed|was|is) (?:still|stationary|motionless|on its mark)|stopped",
+    ),
+    (r"open(?:s|ed)?", r"close[ds]?|shut|(?:remained|stayed|was|is) (?:shut|closed)"),
+    (r"rose|rises?|increase[ds]?|grew|went up", r"fell|falls?|decrease[ds]?|dropped|went down"),
+    (r"passed|succeeded|worked", r"failed"),
+    (r"(?:was |is )?(?:enabled|on)", r"(?:was |is )?(?:disabled|off)"),
+)
+_EVENT = re.compile(
+    r"\b(?P<subject>[a-z]{3,})\s+(?P<negative>(?:did|does|do|was|is) not |"
+    r"didn[\x27\u2019]t |never |"
+    r"failed to )?(?:"
+    + "|".join(
+        f"(?P<v{i}{sign}>{verb})"
+        for i, pair in enumerate(_OPPOSITES)
+        for sign, verb in enumerate(pair)
+    )
+    + r")\b"
+)
+_UNFINISHED = re.compile(r"(?:[,;:]|\b(?:and|because|with|which|that|the|to|but|or))\s*$")
+_MIXED_FRAGMENT = re.compile(r"[a-z][\u3400-\u9fff]|[\u3400-\u9fff][a-z]")
+
+
+def _anchors(text: str) -> set[str]:
+    return {w for w in _WORDS.findall(text) if len(w) > 2 and w not in _STOP}
+
+
+def _events(text: str) -> list[tuple[str, bool, set[str]]]:
+    events = []
+    for sentence in _SENTENCE_BREAK.split(text):
+        if sentence.endswith("?"):
+            continue
+        context = _anchors(sentence)
+        for match in _EVENT.finditer(sentence):
+            subject = match["subject"]
+            if subject in _STOP or subject in {
+                "can",
+                "will",
+                "should",
+                "must",
+                "still",
+                "may",
+                "might",
+            }:
+                continue
+            group = str(match.lastgroup)
+            direction = (group[-1] == "0") != bool(match["negative"])
+            events.append((subject + group[:-1], direction, context - _anchors(match[0])))
+    return events
+
+
+def sentences(text: str) -> list[str]:
+    return _SENTENCE_BREAK.split(text.strip())
+
+
+def _repeats(text: str) -> bool:
+    seen: set[tuple[str, ...]] = set()
+    for sentence in _SENTENCE_BREAK.split(text):
+        words = tuple(_WORDS.findall(sentence))
+        if len(words) >= 5 and words in seen:
+            return True
+        seen.add(words)
+    # Catch a decoder looping without sentence breaks.
+    tokens = _WORDS.findall(text)
+    return any(
+        tokens[i : i + size] == tokens[i + size : i + 2 * size]
+        for size in range(3, min(24, len(tokens) // 2) + 1)
+        for i in range(len(tokens) - 2 * size + 1)
+    )
+
+
+def claim_issues(text: str, units: Sequence[str]) -> list[str]:
+    """Return fixed, source-free codes. Match the subject and the closest condition."""
+    claim = text.casefold().strip()
+    sources = [unit.casefold().strip() for unit in units]
+    issues: list[str] = []
+    if _repeats(claim):
+        issues.append("REPEATED_SENTENCE")
+    if _UNFINISHED.search(claim) or (
+        _MIXED_FRAGMENT.search(claim) and not any(_MIXED_FRAGMENT.search(u) for u in sources)
+    ):
+        issues.append("INCOMPLETE_PROSE")
+    if not claim or any(claim == unit for unit in sources):
+        return issues
+    for sentence in sentences(claim):
+        denial = _DENIAL.search(sentence)
+        if not denial or sentence.endswith("?") or _TENTATIVE.search(sentence):
+            continue
+        subject = _anchors(sentence[: denial.start()]) - {"cause", "reason"}
+        if not any(
+            (m := _DENIAL.search(source)) and bool(subject & _anchors(source[: m.start()]))
+            for unit in sources
+            for source in sentences(unit)
+        ):
+            issues.append("UNSUPPORTED_CAUSE")
+            break
+    limits = [_anchors(u) for u in sources if _UNTESTED.search(u)]
+    if limits:
+        # Shared words can describe the control too. Only match distinctive terms.
+        baseline = {w for u in sources if not _UNTESTED.search(u) for w in _anchors(u)}
+        limits = [limit - baseline for limit in limits]
+    parts = sentences(claim)
+    for index, sentence in enumerate(parts):
+        if (
+            not limits
+            or sentence.endswith("?")
+            or not _ASSERTED.search(sentence)
+            or _UNTESTED.search(sentence)
+            or _TENTATIVE.search(sentence)
+        ):
+            continue
+        words = _anchors(sentence)
+        if index and re.search(r"\b(?:these|both|those|them)\b", sentence):
+            words |= _anchors(parts[index - 1])
+        if any(words & limit for limit in limits):
+            issues.append("UNTESTED_CLAIM")
+            break
+    observations = _events(claim)
+    if observations:
+        evidence = [event for u in sources for event in _events(u)]
+        for key, direction, anchors in observations:
+            support = reverse = -1
+            for kind, positive, context in evidence:
+                if kind == key:
+                    similarity = len(anchors & context)
+                    if positive == direction:
+                        support = max(support, similarity)
+                    else:
+                        reverse = max(reverse, similarity)
+            if reverse > support:
+                issues.append("OUTCOME_REVERSED")
+                break
+    return issues

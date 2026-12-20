@@ -638,3 +638,66 @@ def test_acceptance_catches_seeded_defects(tmp_path: Path) -> None:
         "narrative_flags_consistent",
         "prose_present_and_distinct",
     } <= names
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_structured_claim_repair_stops_or_replays_without_new_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, persistent: bool
+) -> None:
+    import _integration_fixtures as fixtures
+
+    monkeypatch.setattr(fixtures, "PROFILE", "qwen3-1.7b-constrained-brief")
+    texts = chapter_texts(24, shape="plain")
+    texts[0] = "During the first test the gauge rose sharply. The sealed chamber remained untested."
+    source = selected_source(tmp_path, texts)
+    calls: Counter[str] = Counter()
+    link = {"id": "s0001", "role": "QUALIFICATION"}
+
+    def fault(stage: str, data: dict[str, Any], reply: dict[str, Any]) -> None:
+        calls[stage] += 1
+        if stage == "argument" and calls[stage] == 1:
+            reply["hypothesis"] = "The engineers tested the sealed chamber."
+        if stage == "audit" and calls[stage] == 1:
+            reply["disagreements"] = [
+                {
+                    "id": reply["audit_id"] + "-d01",
+                    "issue": "The hypothesis overstates the scope of the test.",
+                    "proposed_change": "Exclude the sealed chamber from the finding.",
+                    "evidence": [link],
+                }
+            ]
+        if stage == "proposal":
+            reply["resolutions"] = [
+                {
+                    "id": "a001-d01",
+                    "resolution": "qualified",
+                    "reason": "The chamber was not tested.",
+                    "evidence": [link],
+                }
+            ]
+            reply["argument"] = "The gauge rose sharply in the first test."
+            if calls[stage] == 1:
+                reply["argument"] = (reply["argument"] + " ") * 3
+        if stage == "chunk" and (calls[stage] == 1 or persistent):
+            reply["beats"][0]["meaning"] = "The gauge fell sharply during the first test."
+
+    model = Model(texts, roles="incomplete", fault=fault)
+    with model_profile.use(fixtures.PROFILE):
+        if persistent:
+            with pytest.raises(hybrid.HybridStop, match=r"chunk exhausted.*OUTCOME_REVERSED"):
+                model.run(source)
+            assert calls["chunk"] == hybrid.RECONCILE_CHUNK_ATTEMPTS
+        else:
+            waiting = model.run(source)
+            assert waiting["status"] == "BRIEF_READY_UNREVIEWED"
+            _, ledger, brief = artifacts(source[0].root / "book-candidates", waiting)
+            assert brief["resolutions"][0]["evidence"][0]["start"] == 0
+            checks = brief_acceptance.check_brief(brief, ledger)
+            assert not [c for c in checks if not c.passed and not c.advisory]
+            before = calls.copy()
+            assert model.run(source)["brief_identity"] == waiting["brief_identity"]
+            assert calls == before
+    assert calls["argument"] == calls["proposal"] == 2
+    assert calls["audit"] == 3
+    for reason in ("UNTESTED_CLAIM", "REPEATED_SENTENCE", "OUTCOME_REVERSED"):
+        assert any(reason in prompt for prompt in model.prompts)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import wave
 import zipfile
 from dataclasses import replace
@@ -200,6 +201,49 @@ def _selected_hybrid_source(
     path = runner.root / "book-candidates" / "section-scopes" / "chapter.json"
     evaluation._store(runner.root / "book-candidates", path, section)
     return runner, selected, path
+
+
+def synthetic_review_signals(brief: dict) -> dict[str, bool]:
+    """Post-generation smoke checks for the public fixture, never sent to the model.
+
+    Require both comparisons in beat prose. A mention in the chapter summary alone
+    cannot rescue missing evidence. An unmatched paraphrase requires private review.
+    """
+    from clipper.books.prose_grounding import PROSE_FIELDS, sentences
+
+    lines = [
+        line
+        for beat in brief["beats"]
+        for field in PROSE_FIELDS
+        for line in sentences(beat[field].casefold())
+    ]
+    release = r"\blatch (?:now )?(?:open(?:ed|s)?|release[ds]?)\b|\bpointer (?:now )?move[ds]?\b"
+    stopped = (
+        r"\bpointer (?:again )?(?:(?:stayed|remained|was|is) (?:still|stationary|motionless|"
+        r"on its mark)|(?:did not|didn't|never|failed to) move|stopped)\b"
+    )
+    return {
+        "release_after_change": any(
+            re.search(r"\bstraight\w*\b", line)
+            and "guide" in line
+            and re.search(release, line)
+            and not re.search(r"\b(?:never|not|no)\b", line)
+            for line in lines
+        ),
+        "reversal_after_restore": any(
+            re.search(r"\b(?:bent|restor\w*|reinstall\w*|replac\w*|back)\b", line)
+            and "guide" in line
+            and re.search(stopped, line)
+            for line in lines
+        ),
+        "untested_limit": any(
+            re.search(r"\b(?:hinge|damp)\b", line)
+            and re.search(
+                r"\b(?:untested|unknown|unclear|not (?:test\w*|establish\w*|determine\w*))\b", line
+            )
+            for line in [*lines, *sentences(brief["argument"].casefold())]
+        ),
+    }
 
 
 def synthetic_brief_packet(
