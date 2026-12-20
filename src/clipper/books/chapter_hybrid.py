@@ -491,6 +491,19 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
                 "opening idea. Keep each field to a short sentence. "
                 "The host owns beat membership, span roles, and essential flags."
             )
+            if model_profile.active().constrain_reconcile_json:
+                from . import brief_acceptance
+
+                guidance += (
+                    f" Give each field at least {brief_acceptance.MIN_PROSE_CHARS} characters "
+                    "after trimming spaces. Use a different sentence for each beat's meaning, "
+                    "qualification and causal_link. Ground each in that beat's own evidence."
+                )
+                if isinstance(feedback, dict) and feedback.get("reason") == "PROSE_QUALITY":
+                    guidance += (
+                        " For TOO_SHORT, explain the point in a complete sentence. For REPEATED, "
+                        "replace the repeated sentence with a detail specific to the listed beat."
+                    )
         else:
             if model_profile.active().constrain_reconcile_json:
                 guidance += (

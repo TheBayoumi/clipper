@@ -1613,6 +1613,29 @@ def _store_chunk_replies(
         )
 
 
+def _chunk_prose_issues(
+    rows: list[dict[str, Any]], prior: list[dict[str, Any]]
+) -> list[dict[str, str]]:
+    """Match the final prose check, reporting only host IDs, fields and fixed codes."""
+    from . import brief_acceptance
+
+    seen = {
+        (field, beat[field].strip().lower())
+        for beat in prior
+        for field in prose_grounding.PROSE_FIELDS
+    }
+    issues = []
+    for beat in rows:
+        for field in prose_grounding.PROSE_FIELDS:
+            value = beat[field].strip()
+            key = (field, value.lower())
+            if len(value) < brief_acceptance.MIN_PROSE_CHARS or key in seen:
+                code = "TOO_SHORT" if len(value) < brief_acceptance.MIN_PROSE_CHARS else "REPEATED"
+                issues.append({"beat_id": beat["beat_id"], "field": field, "code": code})
+            seen.add(key)
+    return issues
+
+
 def _reconcile_chunk_loop(
     groups: list[dict[str, Any]],
     argument: str,
@@ -1694,6 +1717,7 @@ def _reconcile_chunk_loop(
             missing = list(ids)
             extras = 0
             extra_ids: set[str] = set()
+            issues: list[dict[str, str]] = []
             try:
                 if not isinstance(response, str) or len(response.encode("utf-8")) > MAX_RAW_BYTES:
                     raise chapter_hybrid.HybridStop("chapter chunk output is invalid or oversized")
@@ -1739,10 +1763,21 @@ def _reconcile_chunk_loop(
                         "hybrid beat prose names terms outside its own units",
                         ungrounded=ungrounded,
                     )
+                # Use the existing retry budget only. A structurally valid last reply
+                # still goes to the independent final check for a possible review hold.
+                if (
+                    model_profile.active().constrain_reconcile_json
+                    and attempt < chapter_hybrid.RECONCILE_CHUNK_ATTEMPTS
+                ):
+                    issues = _chunk_prose_issues(normalized, merged)
+                    if issues:
+                        raise chapter_hybrid.HybridStop("hybrid beat prose is short or repeated")
             except (ValueError, RecursionError) as error:
                 feedback = chapter_hybrid.retry_feedback(error) or {
                     "message": "The reply was invalid."
                 }
+                if issues:
+                    feedback = {"reason": "PROSE_QUALITY", "issues": issues}
                 failures.append(
                     {
                         "chunk": offset // size + 1,
@@ -3254,7 +3289,11 @@ def _evaluate_hybrid_chapter(
             contract_version = audit_contract
         elif request_stage == "reconcile":
             if model_profile.active().constrain_reconcile_json:
-                contract_version = "clipper-hybrid-reconcile-structured-v1"
+                contract_version = (
+                    "clipper-hybrid-reconcile-structured-v2"
+                    if merged_completion is not None
+                    else "clipper-hybrid-reconcile-structured-v1"
+                )
             contract_version += f"/{audit_contract}"
         result = _stage(
             root,

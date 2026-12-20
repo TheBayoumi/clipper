@@ -471,6 +471,74 @@ def test_a_recovered_chunk_leaves_no_diagnostic_file(tmp_path: Path) -> None:
     assert stages(model).count("chunk") == 5
 
 
+@pytest.mark.parametrize(
+    ("case", "field", "code"),
+    [
+        ("short", "meaning", "TOO_SHORT"),
+        ("repeat", "qualification", "REPEATED"),
+        ("previous", "causal_link", "REPEATED"),
+        ("persistent", "qualification", "REPEATED"),
+        ("valid", "meaning", ""),
+        ("legacy", "meaning", ""),
+    ],
+)
+def test_prose_repair_respects_review_and_chunk_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, field: str, code: str
+) -> None:
+    import _integration_fixtures as fixtures
+
+    if case != "legacy":
+        monkeypatch.setattr(fixtures, "PROFILE", "qwen3-1.7b-constrained-brief")
+    marker = "private detail"
+    assert len(marker) == brief_acceptance.MIN_PROSE_CHARS - 1
+    calls: Counter[str] = Counter()
+
+    def fault(stage: str, data: dict[str, Any], reply: dict[str, Any]) -> None:
+        if stage != "chunk":
+            return
+        rows = reply["beats"]
+        first = rows[0]["beat_id"]
+        calls[first] += 1
+        if case == "previous" and first == "beat-001":
+            rows[0][field] = marker + " applies here."
+        if first != "beat-004" or (calls[first] > 1 and case != "persistent"):
+            return
+        if case == "valid":
+            # Exactly 15 characters. Identical text in a different field is allowed.
+            rows[1]["meaning"] = rows[0]["qualification"] = marker + "."
+        elif case in ("short", "legacy"):
+            rows[1][field] = "   " + marker + "   "
+        else:
+            if case != "previous":
+                rows[0][field] = marker + " applies here."
+            rows[1][field] = "  " + marker.upper() + " APPLIES HERE.  "
+
+    texts = chapter_texts()
+    source = selected_source(tmp_path, texts)
+    model = Model(texts, fault=fault)
+    result = model.run(source)
+    held = case in ("persistent", "legacy")
+    retries = hybrid.RECONCILE_CHUNK_ATTEMPTS - 1 if case == "persistent" else int(bool(code))
+    assert calls == {"beat-001": 1, "beat-004": 1 + retries, "beat-007": 1, "beat-010": 1}
+    assert stages(model).count("proposal") == 1
+    prompts = [p for p in model.prompts if '"reason":"PROSE_QUALITY"' in p]
+    assert len(prompts) == retries
+    for index, prompt in enumerate(prompts, 2):
+        assert f'"next_attempt":{index}' in prompt
+        assert "beat-005" in prompt and field in prompt and code in prompt
+        assert marker not in prompt.lower()
+    assert result["status"] == "BRIEF_READY_UNREVIEWED"
+    _, ledger, brief = artifacts(source[0].root / "book-candidates", result)
+    checks = brief_acceptance.check_brief(brief, ledger)
+    (criterion,) = [c for c in checks if c.name == "prose_present_and_distinct"]
+    assert criterion.passed is not held
+    assert (criterion.name in result["brief_acceptance_failures"]) is held
+    assert brief["publish_eligible"] is False
+    before = len(model.calls)
+    assert model.run(source)["brief_identity"] == result["brief_identity"]
+    assert len(model.calls) == before
+
+
 def test_a_later_chunk_records_its_own_number(tmp_path: Path) -> None:
     seen = {"chunk": 0}
 

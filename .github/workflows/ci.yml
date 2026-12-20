@@ -103,7 +103,7 @@ jobs:
       github.ref == 'refs/heads/review/unified-tts-cleanup' &&
       github.actor == github.repository_owner &&
       github.run_attempt == '1' &&
-      github.event.before == '8c49873b4a3d3d59fe30304ec4285d6a543fa7ff' &&
+      github.event.before == 'ed497e379b8978149cd646ccd279efb81f504f06' &&
       contains(github.event.head_commit.message, 'Clipper-Trial: ')
     permissions:
       contents: read
@@ -137,7 +137,7 @@ jobs:
           message = subprocess.check_output(["git", "show", "-s", "--format=%B", "HEAD"], text=True)
           raw, = re.findall(r"^Clipper-Trial: (.+)$", message, re.MULTILINE)
           pin = hashlib.sha256(raw.encode()).hexdigest()
-          if pin != "a6088097222dbe28bea3a75050ee3469622f2c38be1ecbaf26177cdd2a73e051":
+          if pin != "c33aa388a4c3da9d006e91ca87ef86b426084855fd6978deef3946544bf45540":
               raise SystemExit("Unapproved trial request")
           request = json.loads(raw)
           if parent != request["parent"] or request["jobs"] != 1 or request["publish_eligible"] is not False:
@@ -177,6 +177,7 @@ jobs:
           (root / "manifest").write_text(json.dumps(run))
           with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
               print(f"slot={slot}", f"workspace={workspace}", f"pin={digest}", sep="\n", file=stream)
+          print("SYNTHETIC_BRIEF_SLOT", slot)
           print("SYNTHETIC_BRIEF_PREFLIGHT", commit, digest, private_phase.sha(packet), profile.revision, profile.name)
           PY
       - name: Run once and verify CUDA, the source ledger and exact App cleanup
@@ -190,7 +191,7 @@ jobs:
         run: |
           python - <<'PY'
           import contextlib, json, os, pathlib, time
-          from clipper.books import brief_acceptance, pipeline_plan, private_modal_detached, private_phase
+          from clipper.books import brief_acceptance, chapter, pipeline_plan, private_modal_detached, private_phase
           from clipper.stage_contracts import content_fingerprint
 
           os.umask(0o077)
@@ -228,17 +229,26 @@ jobs:
               stages = [decoded(v) for k, v in files.items() if k.endswith("/validated.json")]
               brief, = [s["payload"] for s in stages if s["artifact_identity"] == report["brief_identity"]]
               generations = []
+              chunk_attempts = []
               for stage in stages:
                   merged = constrained and stage["artifact_identity"] == report["brief_identity"]
-                  generations.extend(private_phase.cuda_generation_counts(stage, merged=merged, budget=4096))
+                  counts = private_phase.cuda_generation_counts(stage, merged=merged, budget=4096)
+                  generations.extend(counts)
+                  if merged:
+                      chunk_attempts.extend(attempt for attempt, _ in counts)
               checks = brief_acceptance.check_brief(brief, ledger, require_narrative_flags=constrained)
               if not checks:
                   raise ValueError("Missing acceptance checks")
               failures = [c.name for c in checks if not c.passed and not c.advisory]
+              # Report only aggregate field counts from the final candidate.
+              issues = chapter._chunk_prose_issues(brief["beats"], [])
               summary.update(
                   status="REVIEW_REQUIRED" if failures else "AWAITING_BRIEF_REVIEW",
                   mandatory_failures=failures, advisories=[c.name for c in checks if not c.passed and c.advisory],
                   checkpoint_sha256=report["checkpoint_sha256"], brief_identity=report["brief_identity"],
+                  chunk_attempts=chunk_attempts,
+                  final_prose_issues={code: sum(issue["code"] == code for issue in issues)
+                                      for code in ("TOO_SHORT", "REPEATED")},
                   attempts=[attempt for attempt, _ in generations],
                   tokens=[count for _, count in generations],
               )
