@@ -36,6 +36,19 @@ The profile has its own identity. Build a fresh packet and obtain approval
 for its exact manifest before any live run. A partial checkpoint from the
 default profile cannot resume under this profile.
 
+## Structured reconciliation
+
+The opt-in `qwen3-1.7b-constrained-brief` profile keeps the structured audit
+and applies a separate JSON grammar to the reconciliation proposal and each
+beat description request. It leaves the initial argument generation unchanged.
+The proposal allows grounded amendments to retained, narratable units. Its
+resolutions list stays empty because these audits cannot emit disagreements.
+The host fixes the IDs and order of each chunk of at most three beats.
+
+The same source, coverage and prose checks still decide whether to stop for
+review. A fresh profile identity prevents reuse of the previous proposal.
+Selecting this profile grants no compute or publication permission.
+
 ## Adding or swapping a model
 
 1. Add a `ModelProfile` entry and register it. Take the revision, tokenizer hash,

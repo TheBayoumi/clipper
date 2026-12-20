@@ -492,6 +492,13 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
                 "The host owns beat membership, span roles, and essential flags."
             )
         else:
+            if model_profile.active().constrain_reconcile_json:
+                guidance += (
+                    "Write argument, amendments, resolutions in that order. "
+                    "Leave resolutions empty because the audits contain no disputes. "
+                    "Each amendment needs id, from, to, reason, evidence in that order. "
+                    "Use only id and role for evidence. Do not write beats in the proposal. "
+                )
             guidance += (
                 "Reconcile the argument using the complete original source and local audits. "
                 "The local audit decisions are final unless changed by an amendment or "
@@ -738,6 +745,15 @@ def _audit_text_can_be_cited(text: str) -> bool:
     return len(text) <= MAX_SPAN_CHARS and bool(text.strip())
 
 
+def _reply_object(**properties: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+        "additionalProperties": False,
+    }
+
+
 def audit_reply_schema(window: dict[str, object]) -> dict[str, Any]:
     """Draft 7 tuple schemas bind every position to the ledger-derived window."""
     core = window["core_ids"]
@@ -759,14 +775,6 @@ def audit_reply_schema(window: dict[str, object]) -> dict[str, Any]:
     ):
         raise HybridStop("hybrid audit schema window identity malformed")
 
-    def obj(**properties: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": properties,
-            "required": list(properties),
-            "additionalProperties": False,
-        }
-
     def literal(value: str) -> dict[str, Any]:
         return {"type": "string", "enum": [value]}
 
@@ -786,7 +794,7 @@ def audit_reply_schema(window: dict[str, object]) -> dict[str, Any]:
     empty_array = {"type": "array", "maxItems": 0}
     decisions = []
     for sid, row in zip(core, projection_rows, strict=True):
-        omit = obj(
+        omit = _reply_object(
             id=literal(sid),
             decision=literal("omit"),
             reason=literal(GAP_REASON if row[1] == "gap" else OMIT_REASON),
@@ -795,13 +803,13 @@ def audit_reply_schema(window: dict[str, object]) -> dict[str, Any]:
         if sid not in evidence_ids:
             decisions.append(omit)
             continue
-        retain = obj(
+        retain = _reply_object(
             id=literal(sid),
             decision={"type": "string", "enum": ["keep", "compress"]},
             reason={"type": "string", "enum": list(CONSTRAINED_REASONS)},
             evidence={
                 "type": "array",
-                "items": obj(
+                "items": _reply_object(
                     id={"type": "string", "enum": evidence_ids},
                     role={"type": "string", "enum": sorted(SPAN_ROLES)},
                 ),
@@ -814,7 +822,7 @@ def audit_reply_schema(window: dict[str, object]) -> dict[str, Any]:
     decision_array = positions(decisions)
     if evidence_ids and all(row[1] == "text" for row in projection_rows):
         decision_array["not"] = {"items": {"properties": {"decision": literal("omit")}}}
-    schema = obj(
+    schema = _reply_object(
         audit_id=literal(window["audit_id"]),
         core_ids=positions([literal(sid) for sid in core]),
         decisions=decision_array,
@@ -822,6 +830,63 @@ def audit_reply_schema(window: dict[str, object]) -> dict[str, Any]:
     )
 
     return {"$schema": "http://json-schema.org/draft-07/schema#", **schema}
+
+
+def proposal_schema(entries: list[dict[str, Any]], audits: list[dict[str, Any]]) -> dict[str, Any]:
+    """Restrict edits to retained, narratable rows of the validated structured audits."""
+    if any(audit["disagreements"] for audit in audits):
+        raise HybridStop("structured proposal cannot discard audit disagreements")
+    decisions = _indexed_decisions(audits)
+    excluded = _host_omissions(entries)
+    sources = [
+        entry["id"]
+        for entry in entries
+        if entry["kind"] == "CANONICAL_WORK_UNIT" and entry["id"] not in excluded
+    ]
+    editable = [sid for sid in sources if decisions[sid]["decision"] in ("keep", "compress")]
+    if not editable:
+        raise HybridStop(_ALL_TEXT_OMITTED)
+    link = _reply_object(
+        id={"type": "string", "enum": sources},
+        role={"type": "string", "enum": sorted(SPAN_ROLES)},
+    )
+    change = _reply_object(
+        id={"type": "string", "enum": editable},
+        **{"from": {"type": "string", "enum": ["keep", "compress"]}},
+        to={"type": "string", "enum": sorted(DECISIONS)},
+        reason={"type": "string", "minLength": 1, "maxLength": 800},
+        evidence={"type": "array", "items": link, "minItems": 1, "maxItems": 12},
+    )
+    return _reply_object(
+        argument={"type": "string", "minLength": 1, "maxLength": 3500},
+        amendments={"type": "array", "items": change, "maxItems": len(editable)},
+        resolutions={"type": "array", "maxItems": 0},
+    )
+
+
+def beat_chunk_schema(ids: list[str]) -> dict[str, Any]:
+    """Lock each prose slot to its host-assigned beat ID, including the final short chunk."""
+    if not 1 <= len(ids) <= RECONCILE_CHUNK_SIZE or len(set(ids)) != len(ids):
+        raise HybridStop("invalid reconciliation chunk")
+    rows = [
+        _reply_object(
+            beat_id={"type": "string", "enum": [bid]},
+            **{
+                field: {"type": "string", "minLength": 1, "maxLength": 1000}
+                for field in prose_grounding.PROSE_FIELDS
+            },
+        )
+        for bid in ids
+    ]
+    return _reply_object(
+        beats={
+            "type": "array",
+            "items": rows,
+            "minItems": len(ids),
+            "maxItems": len(ids),
+            "additionalItems": False,
+        }
+    )
 
 
 def request(
@@ -833,6 +898,7 @@ def request(
     producer_identity: dict[str, object],
     auto_output: bool = False,
     seed: int = FIRST_ATTEMPT_SEED,
+    reconcile_schema: dict[str, Any] | None = None,
 ) -> tuple[dict[str, object], str, int]:
     """Exact pinned-template preflight supplied by caller, never a byte proxy.
 
@@ -928,6 +994,16 @@ def request(
         if not isinstance(window, dict):
             raise HybridStop("hybrid audit schema requires a window")
         result["audit_json_schema"] = audit_reply_schema(window)
+    # The merged receipt describes a host operation. Only the underlying chunks generate.
+    needs_schema = (
+        stage == "reconcile"
+        and model_profile.active().constrain_reconcile_json
+        and "reconciliation_proposal_identity" not in payload
+    )
+    if needs_schema != (reconcile_schema is not None):
+        raise HybridStop("reconciliation decoder does not match the request")
+    if reconcile_schema is not None:
+        result["reconcile_json_schema"] = reconcile_schema
     key = digest(
         {
             "contract": (

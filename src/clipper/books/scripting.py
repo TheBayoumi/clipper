@@ -907,10 +907,13 @@ def _local_chapter_completion(request: dict[str, object]) -> PinnedQwenRawReceip
     ):
         raise NicheVideoError("chapter final token context differs from preflight")
     kwargs: dict[str, Any] = {}
-    if "audit_json_schema" in request:
+    schemas = [request[k] for k in ("audit_json_schema", "reconcile_json_schema") if k in request]
+    if len(schemas) > 1 or (schemas and not isinstance(schemas[0], dict)):
+        raise NicheVideoError("chapter decoder schema is ambiguous or malformed")
+    if schemas:
         generation_eos = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
         kwargs["prefix_allowed_tokens_fn"] = constrained.audit_prefix_for(
-            cast(dict[str, Any], request["audit_json_schema"]),
+            cast(dict[str, Any], schemas[0]),
             tokenizer,
             model_profile.active().revision,
             tuple(

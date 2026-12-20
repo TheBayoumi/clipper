@@ -104,6 +104,7 @@ class ModelProfile:
     # leaves every existing profile unchanged.
     load_device_map: str = ""
     gpu_count: int = 1
+    constrain_reconcile_json: bool = False
 
     @property
     def modal_accelerator(self) -> str:
@@ -167,6 +168,10 @@ class ModelProfile:
             raise ModelProfileError("profile model class unsupported")
         if type(self.constrain_audit_json) is not bool:
             raise ModelProfileError("profile audit constraint switch must be boolean")
+        if type(self.constrain_reconcile_json) is not bool or (
+            self.constrain_reconcile_json and not self.constrain_audit_json
+        ):
+            raise ModelProfileError("structured reconciliation requires structured audits")
         object.__setattr__(self, "chat_template_kwargs", _freeze(self.chat_template_kwargs))
         object.__setattr__(self, "generation_settings", _freeze(self.generation_settings))
 
@@ -211,6 +216,8 @@ class ModelProfile:
             }
         if self.constrain_audit_json:
             material["constrain_audit_json"] = True
+        if self.constrain_reconcile_json:
+            material["constrain_reconcile_json"] = True
         if (self.load_device_map, self.gpu_count) != ("", 1):
             material["placement"] = {"device_map": self.load_device_map, "gpus": self.gpu_count}
         return hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()
@@ -248,6 +255,9 @@ QWEN3_1_7B = ModelProfile(
 # Opt in explicitly. The structured audit also changes reconciliation and receipt identity.
 QWEN3_1_7B_CONSTRAINED = dataclasses.replace(
     QWEN3_1_7B, name="qwen3-1.7b-constrained-audit", constrain_audit_json=True
+)
+QWEN3_1_7B_BRIEF = dataclasses.replace(
+    QWEN3_1_7B_CONSTRAINED, name="qwen3-1.7b-constrained-brief", constrain_reconcile_json=True
 )
 
 # Qwen3.5-4B is a vision-language checkpoint (Qwen3_5ForConditionalGeneration, model type
@@ -302,6 +312,7 @@ DEFAULT_PROFILE = QWEN3_1_7B.name
 _PROFILES: dict[str, ModelProfile] = {
     QWEN3_1_7B.name: QWEN3_1_7B,
     QWEN3_1_7B_CONSTRAINED.name: QWEN3_1_7B_CONSTRAINED,
+    QWEN3_1_7B_BRIEF.name: QWEN3_1_7B_BRIEF,
     QWEN3_5_4B.name: QWEN3_5_4B,
     QWEN3_5_4B_CONSTRAINED.name: QWEN3_5_4B_CONSTRAINED,
     QWEN3_6_35B_A3B_FP8.name: QWEN3_6_35B_A3B_FP8,

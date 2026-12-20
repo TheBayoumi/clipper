@@ -909,7 +909,26 @@ def audit_parser(schema: dict[str, Any], module: Any, *, config: Any = None) -> 
             after_json = True
 
     append(schema)
-    return module.SequenceParser(parts)
+    if not {"argument", "beats"}.intersection(schema.get("properties", {})):
+        return module.SequenceParser(parts)
+
+    # LMFE 0.11.3 hides the JSON free-text shortcut whenever a sequence has
+    # trailing punctuation. Without it, every prose token scans the vocabulary.
+    class ProseSequence(module.SequenceParser):  # type: ignore[misc]
+        def add_character(self, new_character: str) -> Any:
+            state = super().add_character(new_character)
+            if type(state) is module.SequenceParser:
+                return ProseSequence(state.parsers)
+            return state
+
+        def shortcut_key(self) -> Any:
+            first = self.parsers[0]
+            # Only one child can consume the next character until this one can end.
+            if not first.can_end():
+                return first.shortcut_key()
+            return super().shortcut_key()
+
+    return ProseSequence(parts)
 
 
 def audit_prefix_for(

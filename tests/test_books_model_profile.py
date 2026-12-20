@@ -667,6 +667,18 @@ def test_constrained_audit_profile_differs_only_by_the_switch(name: str) -> None
     assert dataclasses.replace(forced, name=plain.name, constrain_audit_json=False) == plain
 
 
+def test_structured_brief_profile_is_explicit_and_cannot_skip_the_audit() -> None:
+    audit = model_profile.get("qwen3-1.7b-constrained-audit")
+    brief = model_profile.get("qwen3-1.7b-constrained-brief")
+    assert brief.constrain_reconcile_json and brief.constrain_audit_json
+    assert dataclasses.replace(brief, name=audit.name, constrain_reconcile_json=False) == audit
+    assert dataclasses.replace(brief, name=audit.name).fingerprint != audit.fingerprint
+    with pytest.raises(ModelProfileError, match="structured audits"):
+        dataclasses.replace(brief, constrain_audit_json=False)
+    with pytest.raises(ModelProfileError, match="structured audits"):
+        dataclasses.replace(brief, constrain_reconcile_json=1)
+
+
 @pytest.mark.parametrize("name", list(model_profile.profiles()))
 def test_plan_uses_config_profile_without_ambient_scope(tmp_path, name):
     config = pipeline_plan.template("0" * 64, "script", profile=name)

@@ -520,10 +520,10 @@ def test_constrained_reconcile_prompt_guides_changes_without_a_schema(retry: boo
     assert ("Your previous answer contained an invalid amendment" in prompt) is retry
 
 
-@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("schema_key", [None, "audit_json_schema", "reconcile_json_schema"])
 @pytest.mark.parametrize("terminal", [7, 8])
 def test_local_chapter_audit_prefix_preserves_eos_check(
-    monkeypatch: pytest.MonkeyPatch, enabled: bool, terminal: int
+    monkeypatch: pytest.MonkeyPatch, schema_key: str | None, terminal: int
 ) -> None:
     tokenizer = Mock(eos_token_id=7)
     tokenizer.apply_chat_template.return_value = {"input_ids": SimpleNamespace(shape=(1, 1))}
@@ -547,9 +547,11 @@ def test_local_chapter_audit_prefix_preserves_eos_check(
     make_prefix = Mock(return_value=prefix)
     monkeypatch.setattr(constrained, "audit_prefix_for", make_prefix)
     request: dict[str, object] = {"seed": 42, "messages": [], "max_new_tokens": 4096}
-    if enabled:
+    if schema_key == "audit_json_schema":
         (window,) = hybrid.audit_windows(_ledger(2))
-        request["audit_json_schema"] = hybrid.audit_reply_schema(window)
+        request[schema_key] = hybrid.audit_reply_schema(window)
+    elif schema_key:
+        request[schema_key] = hybrid.beat_chunk_schema(["beat-001"])
 
     if terminal == 7:
         receipt = scripting._local_chapter_completion(request)
@@ -559,14 +561,19 @@ def test_local_chapter_audit_prefix_preserves_eos_check(
         with pytest.raises(scripting.IncompleteConstrainedResponse):
             scripting._local_chapter_completion(request)
     used_kwargs = model.generate.call_args.kwargs
-    if enabled:
+    if schema_key:
         make_prefix.assert_called_once_with(
-            request["audit_json_schema"], tokenizer, model_profile.active().revision, (7, 9)
+            request[schema_key], tokenizer, model_profile.active().revision, (7, 9)
         )
         assert used_kwargs["prefix_allowed_tokens_fn"] is prefix
     else:
         make_prefix.assert_not_called()
         assert "prefix_allowed_tokens_fn" not in used_kwargs
+    with pytest.raises(scripting.NicheVideoError, match="ambiguous or malformed"):
+        scripting._local_chapter_completion(
+            {**request, "audit_json_schema": {}, "reconcile_json_schema": {}}
+        )
+    model.generate.assert_called_once()
 
 
 def test_missing_duplicate_and_conflicting_decisions_fail_closed() -> None:
@@ -650,6 +657,144 @@ def _stored_audits(
         assert _audit_parser_accepts(hybrid.audit_reply_schema(window), audit)
         audits.append(hybrid.validate_audit(audit, ledger, window, constrained_json=True))
     return audits
+
+
+def test_structured_proposal_preserves_valid_edits_and_excludes_omissions() -> None:
+    ledger = _constrained_ledger(5)
+    entries = hybrid.validate_ledger(ledger)
+    audits = _stored_audits(ledger, {}, {"s0002"})
+    schema = hybrid.proposal_schema(entries, audits)
+    proposal = {"argument": "Only the narrow claim survived.", "amendments": [], "resolutions": []}
+    assert _audit_parser_accepts(schema, proposal)
+    change = {
+        "id": "s0001",
+        "from": "keep",
+        "to": "compress",
+        "reason": "An adjacent row also establishes this.",
+        "evidence": [{"id": "s0003", "role": "ASSERTION"}],
+    }
+    edited = {**proposal, "amendments": [change]}
+    assert _audit_parser_accepts(schema, edited)
+    with model_profile.use("qwen3-1.7b-constrained-brief"):
+        pending = hybrid.reconcile(copy.deepcopy(edited), ledger, _argument(ledger), audits)
+        assert pending["proposal"]["amendments"][0]["to"] == "compress"
+        with pytest.raises(hybrid.HybridStop, match="placeholder"):
+            hybrid.reconcile(
+                {**proposal, "argument": "<argument>"}, ledger, _argument(ledger), audits
+            )
+    for broken in (
+        {**proposal, "beats": []},
+        {"argument": "Incomplete", "amendments": []},
+        {**proposal, "resolutions": [{}]},
+        {**proposal, "amendments": [{**change, "id": "s0002"}]},
+        {**proposal, "amendments": [{**change, "extra": 1}]},
+        {**proposal, "amendments": [{**change, "evidence": []}]},
+        {
+            **proposal,
+            "amendments": [{**change, "evidence": [{"id": "s0006", "role": "ASSERTION"}]}],
+        },
+    ):
+        assert not _audit_parser_accepts(schema, broken)
+    with pytest.raises(hybrid.HybridStop, match="disagreements"):
+        hybrid.proposal_schema(entries, [{**audits[0], "disagreements": [{"id": "a001-d01"}]}])
+    with pytest.raises(hybrid.HybridStop, match="ALL_TEXT_OMITTED"):
+        hybrid.proposal_schema(
+            entries,
+            [
+                {
+                    **audits[0],
+                    "decisions": [{**row, "decision": "omit"} for row in audits[0]["decisions"]],
+                }
+            ],
+        )
+
+
+def test_structured_chunks_enforce_host_order_and_bounded_prose() -> None:
+    ids = ["beat-004", "beat-005"]
+    reply = {"beats": _prose([{"beat_id": bid} for bid in ids])["beats"]}
+    schema = hybrid.beat_chunk_schema(ids)
+    assert _audit_parser_accepts(schema, reply)
+    first, second = reply["beats"]
+    for broken in ([first], [second, first], [first, {**second, "spans": []}]):
+        assert not _audit_parser_accepts(schema, {"beats": broken})
+    for bad_ids in ([], ids * 2, [ids[0], ids[0]]):
+        with pytest.raises(hybrid.HybridStop, match="invalid reconciliation chunk"):
+            hybrid.beat_chunk_schema(bad_ids)
+
+
+def test_structured_brief_retries_the_same_proposal_then_replays(tmp_path: Path) -> None:
+    from _integration_fixtures import Model, chapter_texts, selected_source
+
+    from clipper.books import pipeline_plan
+
+    texts = chapter_texts(24, shape="plain")
+    source = selected_source(tmp_path, texts)
+    profile = "qwen3-1.7b-constrained-brief"
+    simulator = Model(texts, roles="incomplete")
+    proposals = []
+    chunks = []
+
+    def respond(request: dict[str, Any]) -> str:
+        schema = request["reconcile_json_schema"]
+        assert "audit_json_schema" not in request
+        reply = json.loads(simulator.complete("reconcile", request))
+        assert _audit_parser_accepts(schema, reply)
+        if "argument" in reply:
+            proposals.append(schema)
+            if len(proposals) == 1:
+                # Exercise the independent host validator even if a producer ignores the mask.
+                assert request["seed"] == hybrid.FIRST_ATTEMPT_SEED
+                reply["private-label"] = "private text"
+                assert not _audit_parser_accepts(schema, reply)
+            else:
+                assert request["seed"] == hybrid.RETRY_ATTEMPT_SEED
+                assert "private-label" not in str(request["messages"])
+                assert "unexpected_key_count" in str(request["messages"])
+        else:
+            chunks.append(schema)
+        return json.dumps(reply)
+
+    def evaluate() -> dict[str, Any]:
+        return chapter.evaluate_hybrid_chapter(
+            *source,
+            plan=chapter.ChapterPlan(brief_cpu=True),
+            pipeline_config=pipeline_plan.template(source[1].stem, "brief", profile),
+            argument_completion=lambda req: simulator.complete("argument", req),
+            audit_completion=lambda req: simulator.complete("audit", req),
+            reconcile_completion=respond,
+            token_counter=lambda _: 1000,
+        )
+
+    first = evaluate()
+    assert len(proposals) == 2 and proposals[0] == proposals[1] and chunks
+    assert first["reconciliation_proposal_identity"] != first["brief_identity"]
+    before = len(simulator.calls)
+    assert evaluate()["brief_identity"] == first["brief_identity"]
+    assert len(simulator.calls) == before
+
+
+def test_structured_reconcile_requires_its_decoder_and_uses_the_text_shortcut() -> None:
+    decoder = pytest.importorskip("lmformatenforcer")
+    schema = hybrid.beat_chunk_schema(["beat-001"])
+    parser = constrained.audit_parser(schema, decoder)
+    for char in '{"beats":[{"beat_id":"beat-001","meaning":"The':
+        assert char in parser.get_allowed_characters()
+        parser = parser.add_character(char)
+    assert parser.shortcut_key()[0] == "json_freetext"
+    assert not parser.can_end()
+    parser = parser.add_character('"')
+    assert parser.shortcut_key() is None
+    with (
+        model_profile.use("qwen3-1.7b-constrained-brief"),
+        pytest.raises(hybrid.HybridStop, match="decoder does not match"),
+    ):
+        hybrid.request(
+            "reconcile",
+            {},
+            output_tokens=4096,
+            token_count=lambda _: 100,
+            producer_identity={"test": True},
+        )
 
 
 @pytest.mark.parametrize(

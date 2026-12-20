@@ -103,7 +103,7 @@ jobs:
       github.ref == 'refs/heads/review/unified-tts-cleanup' &&
       github.actor == github.repository_owner &&
       github.run_attempt == '1' &&
-      github.event.before == 'd28eaf88e94940b7cb4fb3737f98769be5cc5dd2' &&
+      github.event.before == '8c49873b4a3d3d59fe30304ec4285d6a543fa7ff' &&
       contains(github.event.head_commit.message, 'Clipper-Trial: ')
     permissions:
       contents: read
@@ -137,7 +137,7 @@ jobs:
           message = subprocess.check_output(["git", "show", "-s", "--format=%B", "HEAD"], text=True)
           raw, = re.findall(r"^Clipper-Trial: (.+)$", message, re.MULTILINE)
           pin = hashlib.sha256(raw.encode()).hexdigest()
-          if pin != "c39f97299828bce47559974cccdc9ce13f7b74f72ecf2289fb9e502523daa3de":
+          if pin != "a6088097222dbe28bea3a75050ee3469622f2c38be1ecbaf26177cdd2a73e051":
               raise SystemExit("Unapproved trial request")
           request = json.loads(raw)
           if parent != request["parent"] or request["jobs"] != 1 or request["publish_eligible"] is not False:
@@ -158,6 +158,8 @@ jobs:
           profile = private_phase.packet_profile(packet)
           if profile.name != request["model"] or profile.revision != request["revision"]:
               raise SystemExit("Model pin mismatch")
+          if not (profile.constrain_audit_json and profile.constrain_reconcile_json):
+              raise SystemExit("This trial requires structured audit and reconciliation decoding")
           settings = ("accelerator", "cpu", "memory_mib", "timeout_seconds",
                       "resource_approval", "merchant_zero_overage")
           manifest = {
@@ -201,9 +203,10 @@ jobs:
               raise SystemExit("Scope mismatch or trial already attempted")
           private_phase.configured_workspace(run["workspace"])
           packet = (root / "packet").read_bytes()
-          constrained = private_phase.packet_profile(packet).constrain_audit_json
+          profile = private_phase.packet_profile(packet)
+          constrained = profile.constrain_audit_json and profile.constrain_reconcile_json
           if not constrained:
-              raise SystemExit("This trial requires structured audit decoding")
+              raise SystemExit("This trial requires structured audit and reconciliation decoding")
           def stage_counts(files):
               return {
                   stage: sum(name.startswith(f"book-candidates/{stage}/") and name.endswith("/validated.json")

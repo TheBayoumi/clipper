@@ -1652,6 +1652,11 @@ def _reconcile_chunk_loop(
             chunk_request, _, _ = chapter_hybrid.request(
                 "reconcile",
                 payload,
+                reconcile_schema=(
+                    chapter_hybrid.beat_chunk_schema(ids)
+                    if model_profile.active().constrain_reconcile_json
+                    else None
+                ),
                 output_tokens=budget,
                 token_count=token_count,
                 producer_identity=producer,
@@ -3163,6 +3168,7 @@ def _evaluate_hybrid_chapter(
         completion: Callable[[dict[str, object]], str | scripting.PinnedQwenRawReceipt] | None,
         *,
         replay_only: bool = False,
+        reconcile_schema: dict[str, Any] | None = None,
         merged_completion: Callable[
             [dict[str, object], bool, Callable[[], None]], tuple[str, list[dict[str, object]], int]
         ]
@@ -3197,6 +3203,7 @@ def _evaluate_hybrid_chapter(
             prepared, request_key, _count = chapter_hybrid.request(
                 request_stage,
                 payload,
+                reconcile_schema=reconcile_schema,
                 output_tokens=effective.max_new_tokens,
                 token_count=tokens,
                 producer_identity=stage_producer,
@@ -3230,6 +3237,7 @@ def _evaluate_hybrid_chapter(
                 retry, key, _n = chapter_hybrid.request(
                     _stage,
                     {**_payload, "retry_feedback": feedback},
+                    reconcile_schema=reconcile_schema,
                     output_tokens=_ceiling,
                     token_count=tokens,
                     producer_identity=_producer,
@@ -3245,6 +3253,8 @@ def _evaluate_hybrid_chapter(
         if request_stage == "audit":
             contract_version = audit_contract
         elif request_stage == "reconcile":
+            if model_profile.active().constrain_reconcile_json:
+                contract_version = "clipper-hybrid-reconcile-structured-v1"
             contract_version += f"/{audit_contract}"
         result = _stage(
             root,
@@ -3441,7 +3451,7 @@ def _evaluate_hybrid_chapter(
 
     def validated_brief(raw: object) -> dict[str, Any]:
         if constrain_audit_json:
-            chapter_hybrid._object(raw, {"argument", "amendments", "resolutions"})
+            chapter_hybrid._object(raw, {"argument", "amendments", "resolutions"}, report_keys=True)
         result = chapter_hybrid.reconcile(
             raw,
             ledger,
@@ -3501,12 +3511,17 @@ def _evaluate_hybrid_chapter(
         for field in ("meaning", "qualification", "causal_link"):
             beat_contract[0][field] = f"<{beat_contract[0][field]}>"
         refresh_contract = {"argument": contract["argument"], "beats": beat_contract}
+    proposal_schema = None
+    if model_profile.active().constrain_reconcile_json:
+        proposal_schema = chapter_hybrid.proposal_schema(ledger_entries, audits)
+        reconcile_payload["response_contract"]["resolutions"] = []
     brief, brief_key, brief_origin, brief_attempts = stage(
         "hybrid_reconcile",
         "reconcile",
         reconcile_payload,
         validated_brief,
         reconcile_completion,
+        reconcile_schema=proposal_schema,
         replay_only=replay,
     )
     if "revised_host_beats" in brief:
