@@ -1170,3 +1170,89 @@ def test_synthetic_signals_cover_the_two_outcomes_and_an_untested_limit():
         causal_link="With the bent guide back in place, the pointer moved again.",
     )
     assert not any(synthetic_review_signals(brief).values())
+
+
+def test_synthetic_signals_recognize_the_actual_reviewed_passages(tmp_path: Path) -> None:
+    from public_book_fixture_support import synthetic_brief_packet, synthetic_review_signals
+
+    packet = synthetic_brief_packet(
+        tmp_path,
+        "d47fd8f041fffa8ada054644d8f538d0961170133a38a17b33f1b1645c0fc97d",
+        profile="qwen3-1.7b-constrained-brief",
+    )
+    blocks = json.loads(phase.unpack(packet)["selected.json"])["reading_blocks"]
+    beat = {
+        "meaning": blocks[4]["text"],
+        "causal_link": blocks[5]["text"],
+        "qualification": blocks[7]["text"],
+    }
+    brief = {"argument": "", "beats": [beat]}
+    assert synthetic_review_signals(brief) == {
+        "release_after_change": True,
+        "reversal_after_restore": True,
+        "untested_limit": True,
+    }
+    # Before any intervention the pointer was also still. That is not a reversal.
+    beat["causal_link"] = blocks[2]["text"] + " " + blocks[3]["text"]
+    assert not synthetic_review_signals(brief)["reversal_after_restore"]
+
+
+@pytest.mark.parametrize(
+    ("prose", "release", "reversal"),
+    [
+        ("They straightened the guide. The pointer moved.", True, False),
+        ("The guide was straightened. The latch opened.", True, False),
+        ("The guide was straightened. The pointer began to move.", True, False),
+        ("Straightening the guide made the pointer move.", True, False),
+        ("Once the bent guide was back, the pointer no longer moved.", False, True),
+        ("They reinstalled the bent guide. The pointer didn\u2019t move.", False, True),
+        ("The bent guide was returned. The pointer was motionless.", False, True),
+        ("They put the bent guide back. The pointer never moved.", False, True),
+        ("The pointer stopped moving when the bent guide was put back.", False, True),
+        ("They put the bent guide back. The pointer remained stationary.", False, True),
+        ("The pointer stayed still with the original bent guide.", False, False),
+        ("They never restored the bent guide. The pointer was still.", False, False),
+        ("If the bent guide were restored, the pointer stayed still.", False, False),
+        ("With the bent guide restored, the pointer stopped?", False, False),
+        ("Before they put the bent guide back, the pointer stayed still.", False, False),
+        ("They put the bent guide back, but the pointer moved.", False, False),
+        ("They put the bent guide back. The pointer never stopped moving.", False, False),
+        ("They restored the bent guide. The pointer was still moving.", False, False),
+        ("They restored the bent guide. The pointer stopped shaking.", False, False),
+        ("They checked the bent guide back at the bench. The pointer stopped.", False, False),
+        ("They restored the bent guide. The pointer moved. It stopped later.", False, False),
+        ("They straightened the guide. The pointer did not move.", False, False),
+        ("They did not straighten the guide. The pointer moved.", False, False),
+        ("They tried to straighten the guide. The pointer moved.", False, False),
+        ("They straightened the guide. The latch release failed.", False, False),
+        ("They straightened the guide. The latch opened but the pointer stopped.", False, False),
+        ("They restored the guide. They turned off the fan. The pointer stopped.", False, False),
+        ("They restored the bent guide. After a fan change, the pointer stopped.", False, False),
+        ("They put the guidebook back. The pointer stopped.", False, False),
+        ("The bent guide was restored. With the straight guide the pointer moved.", True, False),
+    ],
+)
+def test_synthetic_signals_bind_observed_outcomes_to_the_change(
+    prose: str, release: bool, reversal: bool
+) -> None:
+    from public_book_fixture_support import synthetic_review_signals
+
+    beat = {"meaning": prose, "qualification": "", "causal_link": ""}
+    observed = synthetic_review_signals({"argument": "", "beats": [beat]})
+    assert observed["release_after_change"] is release
+    assert observed["reversal_after_restore"] is reversal
+
+
+def test_synthetic_signals_do_not_pool_evidence_or_overlook_a_conflict() -> None:
+    from public_book_fixture_support import synthetic_review_signals
+
+    action = "They put the bent guide back."
+    outcome = "The pointer stayed still."
+    first = {"meaning": action, "qualification": outcome, "causal_link": action}
+    second = {"meaning": outcome, "qualification": "", "causal_link": ""}
+    brief = {"argument": f"{action} {outcome}", "beats": [first, second]}
+    assert not synthetic_review_signals(brief)["reversal_after_restore"]
+    first["meaning"] = f"{action} {outcome}"
+    assert synthetic_review_signals(brief)["reversal_after_restore"]
+    second["meaning"] = "When they put the bent guide back, the pointer moved."
+    assert not synthetic_review_signals(brief)["reversal_after_restore"]

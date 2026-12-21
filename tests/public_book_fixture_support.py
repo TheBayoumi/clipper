@@ -203,45 +203,85 @@ def _selected_hybrid_source(
     return runner, selected, path
 
 
-def synthetic_review_signals(brief: dict) -> dict[str, bool]:
-    """Post-generation smoke checks for the public fixture, never sent to the model.
+# These expressions describe the two interventions in this public fixture only.
+# The original bent guide also held the pointer still *before* either intervention.
+_STRAIGHT = re.compile(
+    r"\b(?:straighten(?:ed|ing|s)? (?:the )?guide|straight(?:ened)? guide|"
+    r"guide (?:was |is |had been )?straightened)\b"
+)
+_RESTORED = re.compile(
+    r"\b(?:(?:restor(?:ed|ing)|reinstall(?:ed|ing)|put(?:ting)? back|return(?:ed|ing)) "
+    r"(?:the )?(?:original )?(?:bent )?guide|"
+    r"(?:put(?:ting)?|placed|with|set) (?:the )?(?:original )?(?:bent )?guide back|"
+    r"guide (?:was |is |had been )back|"
+    r"guide (?:was |is |had been )?(?:restored|reinstalled|returned|put back|bent again))\b"
+)
+_RELEASED = re.compile(
+    r"\b(?:latch (?:now )?(?:open(?:ed|s)|release[ds])|made the pointer move|"
+    r"pointer (?:now |again |still )?(?:moved|moves|was (?:still )?moving|"
+    r"(?:began|started) (?:to move|moving)))\b"
+)
+_STILL = re.compile(
+    r"\bpointer (?:again )?(?:(?:stayed|remained|was|is) (?:still|stationary|motionless|"
+    r"on its mark|in place)|(?:did not|didn't|failed to) move|"
+    r"(?:never|no longer) move[ds]|stopped(?: moving)?)"
+    r"(?=$|[.,;:!]| (?:again|in|during|throughout|for|at|after|when|once|and|with|as|while)\b)"
+)
+_UNCERTAIN = re.compile(
+    r"\?|\b(?:if|whether|before|without|could|might|would|may|should|proposed|planned|"
+    r"expected|tried|attempted|refused|not|no|never|failed to)\b|n't\b"
+)
+# Only carry an intervention into an immediately reported result in the same field.
+_RESULT_PREFIX = re.compile(
+    r"^(?:(?:then|this time|as a result|again),? )?"
+    r"(?:(?:the )?paper shook(?: again)?,? (?:and|but) )?(?:the )?"
+)
 
-    Require both comparisons in beat prose. A mention in the chapter summary alone
-    cannot rescue missing evidence. An unmatched paraphrase requires private review.
-    """
+
+def _fixture_outcomes(lines: list[str], straight: set[str], restored: set[str]) -> None:
+    for i, line in enumerate(lines):
+        changed = bool(_STRAIGHT.search(line))
+        returned = bool(_RESTORED.search(line))
+        if changed == returned:
+            continue
+        observations = straight if changed else restored
+        if i + 1 < len(lines):
+            following = _RESULT_PREFIX.sub("", lines[i + 1])
+            if (_RELEASED.match(following) or _STILL.match(following)) and not re.search(
+                r"\b(?:guide|after|when|because|with|before)\b", following
+            ):
+                line += " " + following
+        # Negation inside "the pointer did not move" is part of the observation.
+        if _UNCERTAIN.search(_STILL.sub("", line)):
+            continue
+        if _RELEASED.search(line):
+            observations.add("released")
+        if _STILL.search(line):
+            observations.add("still")
+
+
+def synthetic_review_signals(brief: dict) -> dict[str, bool]:
+    """Smoke checks after generation. Missing or conflicting evidence needs review."""
     from clipper.books.prose_grounding import PROSE_FIELDS, sentences
 
-    lines = [
-        line
-        for beat in brief["beats"]
-        for field in PROSE_FIELDS
-        for line in sentences(beat[field].casefold())
-    ]
-    release = r"\blatch (?:now )?(?:open(?:ed|s)?|release[ds]?)\b|\bpointer (?:now )?move[ds]?\b"
-    stopped = (
-        r"\bpointer (?:again )?(?:(?:stayed|remained|was|is) (?:still|stationary|motionless|"
-        r"on its mark)|(?:did not|didn't|never|failed to) move|stopped)\b"
-    )
+    straight: set[str] = set()
+    restored: set[str] = set()
+    lines = sentences(brief["argument"].casefold())
+    for beat in brief["beats"]:
+        for field in PROSE_FIELDS:
+            prose = " ".join(beat[field].casefold().replace("\u2019", "'").split())
+            local = sentences(prose)
+            _fixture_outcomes(local, straight, restored)
+            lines.extend(local)
     return {
-        "release_after_change": any(
-            re.search(r"\bstraight\w*\b", line)
-            and "guide" in line
-            and re.search(release, line)
-            and not re.search(r"\b(?:never|not|no)\b", line)
-            for line in lines
-        ),
-        "reversal_after_restore": any(
-            re.search(r"\b(?:bent|restor\w*|reinstall\w*|replac\w*|back)\b", line)
-            and "guide" in line
-            and re.search(stopped, line)
-            for line in lines
-        ),
+        "release_after_change": straight == {"released"},
+        "reversal_after_restore": restored == {"still"},
         "untested_limit": any(
             re.search(r"\b(?:hinge|damp)\b", line)
             and re.search(
                 r"\b(?:untested|unknown|unclear|not (?:test\w*|establish\w*|determine\w*))\b", line
             )
-            for line in [*lines, *sentences(brief["argument"].casefold())]
+            for line in lines
         ),
     }
 
