@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from clipper.books import prose_grounding as pg
 
 
@@ -322,3 +324,82 @@ def test_argument_checks_detect_repetition_and_incomplete_text_without_echoes() 
     assert "INCOMPLETE_PROSE" in pg.claim_issues("The device实验 changed.", ["English text."])
     assert not pg.claim_issues("科学实验取得了成功。", ["科学实验取得了成功。"])
     assert not pg.claim_issues("The machine closed", ["The machine closed."])
+
+
+@pytest.mark.parametrize(
+    "fragment",
+    [
+        "The team also added a ",
+        "They tested an",
+        "The other actuator would",
+        "This would allow the v",
+        "They offered a plausible expla",
+        "The bent fixture could no longer relea",
+    ],
+)
+def test_cutoffs_are_not_complete_claims(fragment: str) -> None:
+    sources = ["The valve would release the latch. They offered a plausible explanation."]
+    assert "INCOMPLETE_PROSE" in pg.claim_issues(fragment, sources)
+
+
+def test_repeated_limits_and_paraphrases_preserve_distinct_conditions() -> None:
+    sources = ["A damp vane and another hinge remained untested."]
+    for repeated in (
+        "They did not test a damp vane or another hinge. "
+        "A different hinge and a damp vane remained untested.",
+        "After the lever was released the pointer moved forward. "
+        "The pointer moved forward after the lever was released.",
+        "When pressure rises, steam escapes. Steam escapes when pressure rises.",
+        "The guide worked at low speed, but a damp vane and another hinge remained untested. "
+        "The operator reset the speed, but a damp vane and another hinge remained untested.",
+    ):
+        assert "REPEATED_SENTENCE" in pg.claim_issues(repeated, sources)
+    for distinct in (
+        "They did not test another hinge. A damp vane remained untested.",
+        "The gauge rose after the switch opened. The gauge fell after the switch closed.",
+        "After the lever was released the pointer moved forward. "
+        "After the lever was released the pointer did not move forward.",
+        "Control group A passed on trial 1. Control group B passed on trial 2.",
+        "A valve opened. The pressure rose.",
+    ):
+        assert "REPEATED_SENTENCE" not in pg.claim_issues(distinct, sources)
+
+
+def test_disputes_need_observations_and_resolutions_need_independent_reasons() -> None:
+    limit = ["The second filter was never tested. Its effect remains untested."]
+    counter = ["The second filter failed the required test."]
+    reason = "The failed test contradicts the filter claim."
+    assert "UNSUPPORTED_CONTRADICTION" in pg.evidence_issues(reason, limit)
+    assert not pg.evidence_issues("The filter result does not contradict the claim.", limit)
+    assert not pg.evidence_issues(reason, counter)
+    assert "UNSUPPORTED_CONTRADICTION" in pg.evidence_issues(
+        "The second filter refuted the conclusion.", limit
+    )
+    assert "UNSUPPORTED_CONTRADICTION" in pg.evidence_issues(
+        "The second filter remained untested.",
+        limit,
+        resolution="accepted",
+        dispute="The original hypothesis was contradicted.",
+    )
+    assert not pg.evidence_issues(
+        "The second filter remains untested.",
+        limit,
+        resolution="qualified",
+        dispute="The hypothesis was contradicted.",
+    )
+    assert "COPIED_DISPUTE" in pg.evidence_issues(
+        reason, counter, resolution="accepted", dispute=reason.upper()
+    )
+    assert "UNSUPPORTED_RESOLUTION" in pg.evidence_issues(
+        "The valve stuck on the return stroke.", counter, resolution="accepted"
+    )
+    assert not pg.evidence_issues(reason, counter, resolution="accepted")
+    assert "UNSUPPORTED_RESOLUTION" in pg.evidence_issues(
+        "A separate valve stuck.", counter, resolution="qualified"
+    )
+    assert "INCOMPLETE_PROSE" in pg.evidence_issues("A colleague claims that adjusting", limit)
+    assert not pg.evidence_issues("They should have tested a second filter.", limit)
+    assert not pg.claim_issues("The wheels turn", ["The wheels turned slowly."])
+    assert "OUTCOME_REVERSED" in pg.evidence_issues(
+        "The gauge fell sharply.", ["The gauge rose sharply."], resolution="accepted"
+    )

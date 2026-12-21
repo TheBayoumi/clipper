@@ -23,6 +23,9 @@ ISSUE_CODES = (
     "UNSUPPORTED_CAUSE",
     "UNTESTED_CLAIM",
     "OUTCOME_REVERSED",
+    "UNSUPPORTED_CONTRADICTION",
+    "UNSUPPORTED_RESOLUTION",
+    "COPIED_DISPUTE",
 )
 
 
@@ -95,7 +98,7 @@ _UNTESTED = re.compile(
 )
 _TENTATIVE = re.compile(
     r"\b(?:whether|might|may|could|would|if|unclear|unknown|further testing|"
-    r"needed|needs|remains to be|proposed|suggested|not determine|not show)\b"
+    r"needed|needs|remains to be|proposed|suggested|should have|not determine|not show)\b"
 )
 _ASSERTED = re.compile(
     r"\b(?:tested|testing|established|confirmed|demonstrated|proved|caused|evaluated|"
@@ -179,7 +182,19 @@ _EVENT = re.compile(
     )
     + r")\b"
 )
-_UNFINISHED = re.compile(r"(?:[,;:]|\b(?:and|because|with|which|that|the|to|but|or))\s*$")
+_UNFINISHED = re.compile(
+    r"(?:[,;:]|\b(?:a|an|and|because|with|which|that|the|to|but|or|would|could|should|"
+    r"must|of|from|into|whether|while|when|whose|their|its|our|without|by|onto))\s*$"
+)
+_CONTRADICTION = re.compile(
+    r"\b(?:contradict(?:s|ed|ing|ion|ory)?|disprov(?:e[ds]?|en|ing)|refut(?:e[ds]?|ing)|"
+    r"falsif(?:y|ied|ies)|inconsistent with|counterexample|ruled out|invalidat(?:e[ds]?|ing)|"
+    r"(?:claim|hypothesis|explanation) (?:is|was|proved) (?:incorrect|false|wrong))\b"
+)
+_NEGATED_CONFLICT = re.compile(
+    r"\b(?:no|not|never|cannot|can't|doesn't|didn't|isn't|wasn't)\s+"
+    r"(?:(?:a|an|directly|been|be|necessarily|itself|actually|evidence of)\s+)*$"
+)
 _MIXED_FRAGMENT = re.compile(r"[a-z][\u3400-\u9fff]|[\u3400-\u9fff][a-z]")
 
 
@@ -215,13 +230,61 @@ def sentences(text: str) -> list[str]:
     return _SENTENCE_BREAK.split(text.strip())
 
 
+def _unfinished(text: str, sources: Sequence[str]) -> bool:
+    if _UNFINISHED.search(text):
+        return True
+    # Detect a partial last source word without requiring punctuation on headings,
+    # symbolic labels, short notes or correctly copied units.
+    if not text or not text[-1].isalpha() or text in sources:
+        return False
+    last = text.split()[-1]
+    if not last.isascii() or not last.isalpha():
+        return False
+    if len(last) == 1 and last not in {"a", "i"} and text.endswith(("the " + last, "a " + last)):
+        return True
+    if len(last) < 3:
+        return False
+    words = {w for source in sources for w in _WORDS.findall(source)}
+    return last not in words and any(
+        w.startswith(last)
+        and len(w) >= len(last) + 2
+        and w[len(last) :] not in {"ed", "ing", "er", "ers", "es", "ly"}
+        for w in words
+    )
+
+
 def _repeats(text: str) -> bool:
     seen: set[tuple[str, ...]] = set()
+    limits: set[frozenset[str]] = set()
     for sentence in _SENTENCE_BREAK.split(text):
-        words = tuple(_WORDS.findall(sentence))
-        if len(words) >= 5 and words in seen:
-            return True
-        seen.add(words)
+        # Normalise a moved introductory condition without sorting subjects and
+        # objects, dropping negation or collapsing a distinct trial number.
+        for clause in re.split(r"(?:;\s+|,\s+(?:but|yet|however|although)\s+)", sentence):
+            words = tuple(_WORDS.findall(clause))
+            if not words:
+                continue
+            # Rotate an unambiguous trailing time clause to the front. Preserve
+            # the order within both clauses, including negation and measurements.
+            markers = [i for i, w in enumerate(words) if w in {"after", "before", "when", "while"}]
+            if len(markers) == 1 and 2 <= markers[0] <= len(words) - 3:
+                pos = markers[0]
+                words = words[pos:] + words[:pos]
+            if len(words) >= 5 and words in seen:
+                return True
+            seen.add(words)
+            if _UNTESTED.search(clause):
+                terms = frozenset(_anchors(clause) | set(_NUMBER.findall(clause))) - {
+                    "another",
+                    "test",
+                    "never",
+                    "unverified",
+                    "unexamined",
+                    "yet",
+                }
+                if len(terms) >= 3:
+                    if terms in limits:
+                        return True
+                    limits.add(terms)
     # Catch a decoder looping without sentence breaks.
     tokens = _WORDS.findall(text)
     return any(
@@ -238,7 +301,7 @@ def claim_issues(text: str, units: Sequence[str]) -> list[str]:
     issues: list[str] = []
     if _repeats(claim):
         issues.append("REPEATED_SENTENCE")
-    if _UNFINISHED.search(claim) or (
+    if _unfinished(claim, sources) or (
         _MIXED_FRAGMENT.search(claim) and not any(_MIXED_FRAGMENT.search(u) for u in sources)
     ):
         issues.append("INCOMPLETE_PROSE")
@@ -292,4 +355,46 @@ def claim_issues(text: str, units: Sequence[str]) -> list[str]:
             if reverse > support:
                 issues.append("OUTCOME_REVERSED")
                 break
+    return issues
+
+
+def _asserts_contradiction(text: str) -> bool:
+    return any(
+        not _NEGATED_CONFLICT.search(text[: m.start()]) for m in _CONTRADICTION.finditer(text)
+    )
+
+
+def evidence_issues(
+    text: str, units: Sequence[str], *, resolution: str = "", dispute: str = ""
+) -> list[str]:
+    """Check the rationale against its actual citations, independent of model role labels."""
+    issues = claim_issues(text, units)
+    claim = text.casefold().strip()
+    challenge = dispute.casefold().strip()
+    evidence = [u.casefold().strip() for u in units]
+    if (
+        claim
+        and claim[-1] not in ".!?\u3002\uff01\uff1f\u061f\u2026\"'\u201d\u2019)]"
+        and claim not in evidence
+        and "INCOMPLETE_PROSE" not in issues
+    ):
+        issues.append("INCOMPLETE_PROSE")
+    if resolution and challenge and _WORDS.findall(claim) == _WORDS.findall(challenge):
+        issues.append("COPIED_DISPUTE")
+    opposing = _asserts_contradiction(claim) or (
+        resolution == "accepted" and _asserts_contradiction(challenge)
+    )
+    if opposing:
+        # Scope limits do not establish the opposite outcome. An unrelated
+        # observation alongside a limitation cannot supply that missing proof.
+        facts = [
+            s
+            for unit in evidence
+            for s in sentences(unit)
+            if not _UNTESTED.search(s) and not _TENTATIVE.search(s) and not s.endswith("?")
+        ]
+        if not any(_anchors(s) & _anchors(claim) for s in facts):
+            issues.append("UNSUPPORTED_CONTRADICTION")
+    if resolution and not any(_anchors(claim) & _anchors(u) for u in evidence):
+        issues.append("UNSUPPORTED_RESOLUTION")
     return issues

@@ -801,7 +801,7 @@ def test_structured_audit_caches_only_free_text_in_nested_choices(indent: int | 
     fixed = {wire.index(hybrid.OMIT_REASON), wire.index("QUALIFICATION")}
     for i, char in enumerate(wire):
         if i in starts:
-            assert parser.shortcut_key() == ("json_freetext", 0, 8, hybrid.MAX_REASON)
+            assert parser.shortcut_key() == ("json_freetext", 0, 8, sys.maxsize)
         if i in fixed:
             assert parser.shortcut_key() is None
         assert char in parser.get_allowed_characters()
@@ -811,7 +811,7 @@ def test_structured_audit_caches_only_free_text_in_nested_choices(indent: int | 
     assert parser.can_end()
 
 
-def test_structured_audit_cache_preserves_length_limits_and_closing_quotes(
+def test_structured_audit_cache_preserves_minimum_and_continues_past_former_caps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     decoder = pytest.importorskip("lmformatenforcer")
@@ -837,17 +837,16 @@ def test_structured_audit_cache_preserves_length_limits_and_closing_quotes(
         enforcer = decoder.TokenEnforcer(data, parser)
         return set(enforcer.get_allowed_tokens([0]).allowed_tokens)
 
-    for n in range(hybrid.MAX_REASON + 1):
-        if n in {0, 6, 7, 8, 9, hybrid.MAX_REASON - 2, hybrid.MAX_REASON - 1, hybrid.MAX_REASON}:
-            assert (parser.shortcut_key() is None) == (n == hybrid.MAX_REASON)
+    for n in range(1002):
+        if n in {0, 6, 7, 8, 9, 138, 139, 140, 141, 900, 1001}:
+            assert parser.shortcut_key() == ("json_freetext", n, 8, sys.maxsize)
             cached = options()
             with monkeypatch.context() as patch:
                 patch.setattr(type(parser), "shortcut_key", lambda self: None)
                 assert options() == cached, n
             assert (tokens.index('"') in cached) == (n >= 8)
-            assert (tokens.index("a") in cached) == (n < hybrid.MAX_REASON)
-        if n < hybrid.MAX_REASON:
-            parser = parser.add_character("a")
+            assert tokens.index("a") in cached
+        parser = parser.add_character("a")
 
 
 def test_structured_audit_adapter_checks_merged_quote_tokens(
@@ -6709,3 +6708,104 @@ def test_structured_disagreement_requires_resolution_on_its_own_evidence() -> No
         )
         assert _audit_parser_accepts(schema, proposal)
         assert not _audit_parser_accepts(schema, {**proposal, "resolutions": []})
+
+
+def test_structured_decoder_accepts_complete_long_fields_without_disabling_structure() -> None:
+    ledger = _constrained_ledger(3)
+    (window,) = hybrid.audit_windows(ledger)
+    words = " ".join(f"observation{i}" for i in range(270)) + "."
+    assert len(words) > 3500
+    link = {"id": "s0001", "role": "QUALIFICATION"}
+    batch = {"points": [words], "source_links": [link]}
+    with model_profile.use("qwen3-1.7b-constrained-audit"), pytest.raises(hybrid.HybridStop):
+        hybrid.validate_argument_batch(copy.deepcopy(batch), ledger, ["s0001"])
+    with model_profile.use("qwen3-1.7b-constrained-brief"):
+        checked = hybrid.validate_argument_batch(copy.deepcopy(batch), ledger, ["s0001"])
+        assert hybrid.merge_argument_batches([checked], quota=1)["points"] == [words]
+        argument = {"hypothesis": words, "questions": [words], "source_links": [link]}
+        result = hybrid.validate_argument(copy.deepcopy(argument), ledger)
+        assert result["hypothesis"] == words and result["questions"] == [words]
+        reply = _minimal_audit(ledger, window)
+        reply["decisions"][0]["reason"] = words
+        reply["disagreements"] = [
+            {"id": "a001-d01", "issue": words, "proposed_change": words, "evidence": [link]}
+        ]
+        audit = hybrid.validate_audit(copy.deepcopy(reply), ledger, window, constrained_json=True)
+        assert audit["decisions"][0]["reason"] == words
+        proposal = {
+            "argument": words,
+            "amendments": [],
+            "resolutions": [
+                {
+                    "id": "a001-d01",
+                    "resolution": "qualified",
+                    "reason": "Retain the example and assertion about choices as " + words,
+                    "evidence": [link],
+                }
+            ],
+        }
+        pending = hybrid.reconcile(copy.deepcopy(proposal), ledger, _argument(ledger), [audit])
+        assert pending["proposal"]["argument"] == words
+        rows = [
+            {"beat_id": "beat-001", "meaning": words, "qualification": words, "causal_link": words}
+        ]
+        assert hybrid._beat_prose(rows, [{"beat_id": "beat-001"}]) == rows
+        schemas = [
+            hybrid.audit_reply_schema(window),
+            hybrid.proposal_schema(hybrid.validate_ledger(ledger), [audit]),
+            hybrid.beat_chunk_schema(["beat-001"]),
+        ]
+        assert all("maxLength" not in json.dumps(schema) for schema in schemas)
+        for schema, response in zip(schemas, (reply, proposal, {"beats": rows}), strict=True):
+            assert _audit_parser_accepts(schema, response)
+            assert not _audit_parser_accepts(schema, {**response, "unexpected": words})
+
+
+def test_qualification_cannot_be_used_as_proof_of_contradiction() -> None:
+    ledger = _constrained_ledger(
+        3,
+        [
+            "The mercury rose.",
+            "The second sensor remained untested.",
+            "A separate control remained fixed.",
+        ],
+    )
+    (window,) = hybrid.audit_windows(ledger)
+    reply = _minimal_audit(ledger, window)
+    link = {"id": "s0002", "role": "ASSERTION"}
+    reply["disagreements"] = [
+        {
+            "id": "a001-d01",
+            "issue": "The rising mercury was contradicted by the sensor.",
+            "proposed_change": "Reverse the reported outcome.",
+            "evidence": [link],
+        }
+    ]
+    with model_profile.use("qwen3-1.7b-constrained-brief"):
+        with pytest.raises(hybrid.ClaimConflict, match="UNSUPPORTED_CONTRADICTION") as caught:
+            hybrid.validate_audit(copy.deepcopy(reply), ledger, window, constrained_json=True)
+        feedback = json.dumps(hybrid.retry_feedback(caught.value))
+        assert "disagreements[0].issue" in feedback and "mercury" not in feedback
+        reply["disagreements"][0].update(
+            issue="The second sensor is a limitation.",
+            proposed_change="The operator should use the",
+        )
+        with pytest.raises(hybrid.ClaimConflict, match="INCOMPLETE_PROSE"):
+            hybrid.validate_audit(copy.deepcopy(reply), ledger, window, constrained_json=True)
+        reply["disagreements"] = []
+        audit = hybrid.validate_audit(reply, ledger, window, constrained_json=True)
+        proposal = {
+            "argument": "The mercury rose during the trial.",
+            "resolutions": [],
+            "amendments": [
+                {
+                    "id": "s0002",
+                    "from": "keep",
+                    "to": "compress",
+                    "reason": "Remove the discussion of an",
+                    "evidence": [link],
+                }
+            ],
+        }
+        with pytest.raises(hybrid.ClaimConflict, match="INCOMPLETE_PROSE"):
+            hybrid.reconcile(proposal, ledger, _argument(ledger), [audit])

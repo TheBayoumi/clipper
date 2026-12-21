@@ -22,11 +22,8 @@ ARGUMENT_SCHEMA = "clipper-chapter-hybrid-argument-v1"
 ARGUMENT_BATCH_SCHEMA = "clipper-chapter-hybrid-argument-batch-v1"
 AUDIT_SCHEMA = "clipper-chapter-hybrid-local-audit-v1"
 CONSTRAINED_AUDIT_CONTRACT = "clipper-hybrid-audit-constrained-v3"
-EVIDENCE_AUDIT_CONTRACT = "clipper-hybrid-audit-constrained-v4"
-MAX_REASON = 140
-MAX_PROPOSAL = 900
+EVIDENCE_AUDIT_CONTRACT = "clipper-hybrid-audit-constrained-v5"
 MAX_AMENDMENTS = 4
-MAX_RESOLUTION = 200
 RESOLUTIONS = ("accepted", "rejected", "qualified")
 BRIEF_SCHEMA = "clipper-chapter-hybrid-brief-v1"
 REVIEW_SCHEMA = "clipper-chapter-hybrid-human-review-v1"
@@ -132,8 +129,18 @@ class HybridStop(ValueError):
 class ClaimConflict(HybridStop):
     """Only fixed feedback may be persisted or inserted into a retry prompt."""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, fields: list[tuple[str, str]] | None = None) -> None:
         self.code = code if code in prose_grounding.ISSUE_CODES else "INVALID_CLAIM"
+        self.fields = [
+            {"field": field, "code": issue}
+            for field, issue in (fields or [])[:MAX_DIAGNOSTICS]
+            if issue in prose_grounding.ISSUE_CODES
+            and re.fullmatch(
+                r"argument|hypothesis|(?:decisions|amendments|resolutions|disagreements)"
+                r"\[[0-9]{1,3}\]\.(?:reason|issue|proposed_change)",
+                field,
+            )
+        ]
         super().__init__(f"hybrid claim failed source validation: {self.code}")
 
 
@@ -203,10 +210,20 @@ def _object(
     return value
 
 
-def _text(value: object, limit: int = 2_000) -> str:
-    if not isinstance(value, str) or not value.strip() or len(value) > limit:
+def _text(value: object, limit: int | None = 2_000) -> str:
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or (limit is not None and len(value) > limit)
+    ):
         raise HybridStop("hybrid response has missing or oversized editorial text")
     return value
+
+
+def _prose(value: object, legacy_limit: int) -> str:
+    # The generation budget and the complete raw response are bounded by the
+    # caller. Never force a quote or discard the tail of a structured sentence.
+    return _text(value, None if model_profile.active().constrain_reconcile_json else legacy_limit)
 
 
 def _list(value: object, maximum: int) -> list[Any]:
@@ -448,13 +465,17 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
         shape = (
             "Copy audit_id and core_ids. Read each core row against the initial hypothesis. "
             "Return one decision per row in order. For keep or compress, explain the actual "
-            "observation or limitation in one short clause. Cite that row itself once using "
+            "observation or limitation in a complete sentence ending in punctuation. "
+            "Prefer a verbatim sentence from this row. Do not restate the hypothesis. "
+            "Cite that row itself once using "
             "id and role. Mark limitations QUALIFICATION and contrary observations "
             "COUNTEREXAMPLE. Use hook only at the chapter opening. Use payoff for the result "
             "and loop only for the actual closing return to the opening. Keep all material "
             "results, comparisons, counterexamples and limits. Omit gaps and notes. "
             "If this window contradicts the hypothesis, report its strongest disagreement "
-            "with issue, proposed_change and original core evidence. Otherwise use []."
+            "with issue, proposed_change and original core evidence. Otherwise use []. "
+            "An untested condition only limits scope. A reversal can support a hypothesis. "
+            "Report a contradiction only for an observed result incompatible with the prediction."
         )
     elif constrained_audit:
         shape = (
@@ -497,7 +518,7 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
     guidance = _STAGE_GUIDANCE.get(stage, "")
     if structured and stage in {"argument", "argument_batch"}:
         guidance += (
-            " State only the narrow finding in one or two complete sentences. Separate "
+            " State the narrow finding in complete sentences. Separate "
             "observed effects from hypotheses. Preserve the condition that produced each "
             "result, including reversals. A condition left untested is a limitation, never "
             "a tested alternative. Ask at most two questions. Use precise, distinct links."
@@ -524,7 +545,7 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
                 "the same listed source units. Do not mix in another beat's content. "
                 "Use each beat's source units to write meaning, preserve author qualifications, "
                 "and connect the beat to the argument. A loop ending should return to the "
-                "opening idea. Keep each field to a short sentence. "
+                "opening idea. Finish each field with a complete sentence. "
                 "The host owns beat membership, span roles, and essential flags."
             )
             if model_profile.active().constrain_reconcile_json:
@@ -554,7 +575,10 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
             if model_profile.active().constrain_reconcile_json:
                 guidance += (
                     "Write argument, amendments, resolutions in that order. "
-                    "Summarize the evidence in two or three complete sentences, each once. "
+                    "Write the evidence in complete sentences. State each finding only once. "
+                    "End the argument after the narrow conclusion and its limitation. "
+                    "Do not copy a dispute into the resolution. Explain the decision using its "
+                    "own evidence. Qualify untested conditions. Never treat them as refutations. "
                     "Report the initial observation, the change and any reversal. Keep "
                     "outcomes with their conditions. State the narrow conclusion and "
                     "what remains untested. Omit footnotes. Reconcile each listed dispute "
@@ -584,7 +608,10 @@ def _messages(stage: str, payload: dict[str, object]) -> list[dict[str, str]]:
         )
     if isinstance(feedback, dict) and feedback.get("reason") == "CLAIM_CONFLICT":
         guidance += (
-            f" Previous answer rejected: {_json(feedback)}. Rewrite the entire answer. "
+            f" Previous answer rejected: {_json(feedback)}. Return the corrected object. "
+            "Repair the indicated fields (indices start at zero) and preserve valid decisions. "
+            "For incomplete text, use a complete sentence from the cited row. An untested "
+            "alternative is a limitation. Remove unsupported disputes and duplicated claims. "
             "Use short, complete source sentences. State each fact once. Distinguish "
             "observations, causes and untested conditions. Preserve negation and direction."
         )
@@ -696,7 +723,12 @@ def retry_feedback(error: BaseException) -> dict[str, object] | None:
     if not isinstance(error, HybridStop):
         return None
     if isinstance(error, ClaimConflict):
-        return {"reason": "CLAIM_CONFLICT", "code": error.code, "message": str(error)}
+        return {
+            "reason": "CLAIM_CONFLICT",
+            "code": error.code,
+            "message": str(error),
+            **({"issues": error.fields} if error.fields else {}),
+        }
     if str(error) == _ALL_TEXT_OMITTED:
         return {"reason": _ALL_TEXT_OMITTED}
     if error.ungrounded:
@@ -878,7 +910,7 @@ def audit_reply_schema(window: dict[str, object]) -> dict[str, Any]:
         retain = _reply_object(
             id=literal(sid),
             decision={"type": "string", "enum": ["keep", "compress"]},
-            reason={"type": "string", "minLength": 8, "maxLength": MAX_REASON}
+            reason={"type": "string", "minLength": 8}
             if structured
             else {"type": "string", "enum": list(CONSTRAINED_REASONS)},
             evidence={
@@ -904,8 +936,8 @@ def audit_reply_schema(window: dict[str, object]) -> dict[str, Any]:
             "maxItems": 1,
             "items": _reply_object(
                 id=literal(f"{window['audit_id']}-d01"),
-                issue={"type": "string", "minLength": 8, "maxLength": MAX_REASON},
-                proposed_change={"type": "string", "minLength": 8, "maxLength": MAX_REASON},
+                issue={"type": "string", "minLength": 8},
+                proposed_change={"type": "string", "minLength": 8},
                 evidence=_evidence_schema(evidence_ids),
             ),
         }
@@ -953,7 +985,7 @@ def proposal_schema(entries: list[dict[str, Any]], audits: list[dict[str, Any]])
                 _reply_object(
                     id={"type": "string", "enum": [dispute["id"]]},
                     resolution={"type": "string", "enum": list(RESOLUTIONS)},
-                    reason={"type": "string", "minLength": 8, "maxLength": MAX_RESOLUTION},
+                    reason={"type": "string", "minLength": 8},
                     evidence=_evidence_schema(ids),
                 )
             )
@@ -961,11 +993,11 @@ def proposal_schema(entries: list[dict[str, Any]], audits: list[dict[str, Any]])
         id={"type": "string", "enum": editable},
         **{"from": {"type": "string", "enum": ["keep", "compress"]}},
         to={"type": "string", "enum": sorted(DECISIONS)},
-        reason={"type": "string", "minLength": 8, "maxLength": MAX_REASON},
+        reason={"type": "string", "minLength": 8},
         evidence=_evidence_schema(sources),
     )
     return _reply_object(
-        argument={"type": "string", "minLength": 15, "maxLength": MAX_PROPOSAL},
+        argument={"type": "string", "minLength": 15},
         amendments={
             "type": "array",
             "items": change,
@@ -990,10 +1022,7 @@ def beat_chunk_schema(ids: list[str]) -> dict[str, Any]:
     rows = [
         _reply_object(
             beat_id={"type": "string", "enum": [bid]},
-            **{
-                field: {"type": "string", "minLength": 1, "maxLength": 1000}
-                for field in prose_grounding.PROSE_FIELDS
-            },
+            **{field: {"type": "string", "minLength": 1} for field in prose_grounding.PROSE_FIELDS},
         )
         for bid in ids
     ]
@@ -1505,7 +1534,7 @@ def validate_argument_batch(
     if not points:
         raise HybridStop("hybrid argument batch has no points")
     for point in points:
-        _text(point, 400)
+        _prose(point, 400)
         if _is_placeholder(point) or point.strip().startswith(POINT_PLACEHOLDER):
             raise HybridStop("hybrid response repeated a contract placeholder")
     source = {entry["id"]: entry for entry in validate_ledger(ledger)}
@@ -1593,10 +1622,10 @@ def validate_argument(
     raw = unwrap_response(raw)
     reject_template_echo(raw)
     data = _object(raw, {"hypothesis", "questions", "source_links"}, report_keys=True)
-    _text(data["hypothesis"], 3000)
+    _prose(data["hypothesis"], 3000)
     _list(data["questions"], 24)
     for question in data["questions"]:
-        _text(question, 500)
+        _prose(question, 500)
     source = {entry["id"]: entry for entry in validate_ledger(ledger)}
     links = _list(data["source_links"], MAX_ENTRIES)
     if not links:
@@ -1622,7 +1651,7 @@ def validate_argument(
             data["hypothesis"], [entry["text"] for entry in source.values()]
         )
         if issues:
-            raise ClaimConflict(issues[0])
+            raise ClaimConflict(issues[0], [("hypothesis", issue) for issue in issues])
     return data
 
 
@@ -1721,6 +1750,24 @@ def audit_decision_rows(ledger: dict[str, Any], window: dict[str, object]) -> li
     return rows
 
 
+def _check_rationale(
+    fields: list[tuple[str, str]],
+    location: str,
+    row: dict[str, Any],
+    source: dict[str, dict[str, Any]],
+    *,
+    field: str = "reason",
+    dispute: str = "",
+) -> None:
+    # Only canonical spans enter here. Use actual evidence, never a model's
+    # asserted role or a sibling row's interpretation as the reference.
+    units = [source[span["id"]]["text"][span["start"] : span["end"]] for span in row["evidence"]]
+    codes = prose_grounding.evidence_issues(
+        row[field], units, resolution=row.get("resolution", ""), dispute=dispute
+    )
+    fields.extend((f"{location}.{field}", code) for code in codes)
+
+
 def validate_audit(
     raw: object,
     ledger: dict[str, Any],
@@ -1756,7 +1803,8 @@ def validate_audit(
                 _object(link, {"id", "start", "end", "role"} if stored_evidence else {"id", "role"})
 
     seen: set[str] = set()
-    for value in decisions:
+    defects: list[tuple[str, str]] = []
+    for position, value in enumerate(decisions):
         retained = (
             constrained_json
             and isinstance(value, dict)
@@ -1777,7 +1825,7 @@ def validate_audit(
         ):
             raise HybridStop("hybrid audit source decision missing or duplicated")
         seen.add(sid)
-        if _text(item["reason"], 800) == REASON_PLACEHOLDER:
+        if _text(item["reason"], None if structured else 800) == REASON_PLACEHOLDER:
             raise HybridStop("hybrid audit reason is the unfilled template text")
         if source[sid]["kind"] != "CANONICAL_WORK_UNIT" and item["decision"] != "omit":
             raise HybridStop("hybrid unresolved original gap cannot be retained")
@@ -1794,7 +1842,7 @@ def validate_audit(
             elif (
                 not 1 <= len(evidence) <= CONSTRAINED_MAX_LINKS
                 or (not structured and item["reason"] not in CONSTRAINED_REASONS)
-                or (structured and not 8 <= len(item["reason"].strip()) <= MAX_REASON)
+                or (structured and len(item["reason"].strip()) < 8)
                 or not _audit_text_can_be_cited(source[sid]["text"])
             ):
                 raise HybridStop(
@@ -1804,6 +1852,8 @@ def validate_audit(
         if structured and retained and (len(evidence) != 1 or evidence[0]["id"] != sid):
             raise HybridStop("cite the retained core row itself exactly once")
         evidence[:] = _canonical_spans(evidence, source, f"decision:{sid}", core=expected)
+        if structured and retained:
+            _check_rationale(defects, f"decisions[{position}]", item, source)
     if seen != expected:
         raise HybridStop("hybrid audit silently omitted original units")
     if decisions and all(
@@ -1817,8 +1867,8 @@ def validate_audit(
         item = _object(value, {"id", "issue", "proposed_change", "evidence"})
         if item["id"] != f"{window['audit_id']}-d{index:02d}":
             raise HybridStop("hybrid disagreement identity changed")
-        _text(item["issue"], MAX_REASON if structured else 800)
-        _text(item["proposed_change"], MAX_REASON if structured else 1000)
+        _text(item["issue"], None if structured else 800)
+        _text(item["proposed_change"], None if structured else 1000)
         if structured and min(len(item["issue"].strip()), len(item["proposed_change"].strip())) < 8:
             raise HybridStop("explain the disagreement and its proposed correction")
         if not _list(item["evidence"], CONSTRAINED_MAX_LINKS if structured else 12):
@@ -1827,6 +1877,11 @@ def validate_audit(
         item["evidence"][:] = _canonical_spans(
             item["evidence"], source, f"disagreement:{index}", core=expected
         )
+        if structured:
+            for field in ("issue", "proposed_change"):
+                _check_rationale(defects, f"disagreements[{index - 1}]", item, source, field=field)
+    if defects:
+        raise ClaimConflict(defects[0][1], defects)
     return data
 
 
@@ -2213,7 +2268,7 @@ def _beat_prose(raw: object, groups: list[dict[str, Any]]) -> list[dict[str, Any
         if beat["beat_id"] != group["beat_id"]:
             raise HybridStop("hybrid reconcile changed host beat order or identity")
         for field in ("meaning", "qualification", "causal_link"):
-            if _is_placeholder(_text(beat[field], 1000)):
+            if _is_placeholder(_prose(beat[field], 1000)):
                 raise HybridStop("hybrid response repeated a contract placeholder")
     return prose
 
@@ -2288,6 +2343,8 @@ def reconcile(
     original: dict[str, dict[str, Any]] = {}
     structured = model_profile.active().constrain_reconcile_json
     disputes: dict[str, set[str]] = {}
+    disputed_claims: dict[str, str] = {}
+    defects: list[tuple[str, str]] = []
     for audit, window in zip(audits, windows, strict=True):
         checked = validate_audit(
             audit,
@@ -2303,6 +2360,7 @@ def reconcile(
             original[sid] = decision
         for disagreement in checked["disagreements"]:
             disputes[disagreement["id"]] = {e["id"] for e in disagreement["evidence"]}
+            disputed_claims[disagreement["id"]] = disagreement["issue"]
     if set(original) != set(source):
         raise HybridStop("hybrid original source decisions incomplete")
     host_omitted: set[str] = set()
@@ -2315,7 +2373,7 @@ def reconcile(
     # Historical proposal and single-stage receipts carried the initial beat prose.
     legacy_prose = not constrained_reconcile or (isinstance(raw, dict) and "beats" in raw)
     data = _object(raw, fields | {"beats"} if legacy_prose else fields)
-    _text(data["argument"], 3500)
+    _prose(data["argument"], 3500)
     if _is_placeholder(data["argument"]):
         raise HybridStop("hybrid response repeated a contract placeholder")
     decisions = {sid: dict(value) for sid, value in original.items()}
@@ -2324,7 +2382,7 @@ def reconcile(
     if constrained_reconcile:
         _reject_unencodable_text(data)
     normalized: list[dict[str, Any]] = []
-    for value in amendments:
+    for position, value in enumerate(amendments):
         amendment = _object(value, {"id", "from", "to", "reason", "evidence"})
         sid = amendment["id"]
         if constrained_reconcile and isinstance(sid, str) and sid in original:
@@ -2353,7 +2411,7 @@ def reconcile(
         if source[sid]["kind"] != "CANONICAL_WORK_UNIT" and amendment["to"] != "omit":
             raise HybridStop("hybrid amendment cannot reintroduce unresolved source")
         edited.add(sid)
-        _text(amendment["reason"], MAX_REASON if structured else 800)
+        _text(amendment["reason"], None if structured else 800)
         if structured and len(amendment["reason"].strip()) < 8:
             raise HybridStop("explain the change to the audited decision")
         if not _list(amendment["evidence"], CONSTRAINED_MAX_LINKS if structured else 12):
@@ -2367,6 +2425,8 @@ def reconcile(
             ]
             if not amendment["evidence"]:
                 raise HybridStop("hybrid amendment has no narratable supporting spans")
+        if structured:
+            _check_rationale(defects, f"amendments[{position}]", amendment, source)
         decisions[sid] = {
             **decisions[sid],
             "decision": amendment["to"],
@@ -2394,7 +2454,7 @@ def reconcile(
         resolved.add(sid)
         if not isinstance(item["resolution"], str) or item["resolution"] not in RESOLUTIONS:
             raise HybridStop("unresolved hybrid argument disagreement")
-        _text(item["reason"], MAX_RESOLUTION if structured else 800)
+        _text(item["reason"], None if structured else 800)
         if not _list(item["evidence"], CONSTRAINED_MAX_LINKS if structured else 12):
             raise HybridStop("hybrid disagreement was resolved without original evidence")
         if structured and (
@@ -2413,6 +2473,14 @@ def reconcile(
             f"resolution:{item['id']}",
             core=disputes[sid] - host_omitted if structured else None,
         )
+        if structured:
+            _check_rationale(
+                defects,
+                f"resolutions[{len(resolutions)}]",
+                item,
+                source,
+                dispute=disputed_claims[sid],
+            )
         resolutions.append(item)
     if resolved != set(disputes):
         raise HybridStop("hybrid global reconciliation left audit disagreements unresolved")
@@ -2423,9 +2491,10 @@ def reconcile(
             source[sid]["text"] for sid, row in decisions.items() if row["decision"] != "omit"
         ]
         issues = prose_grounding.claim_issues(data["argument"], retained_text)
-        if issues:
-            raise ClaimConflict(issues[0])
-        if len(_text(data["argument"], MAX_PROPOSAL).strip()) < 15:
+        defects.extend(("argument", issue) for issue in issues)
+        if defects:
+            raise ClaimConflict(defects[0][1], defects)
+        if len(data["argument"].strip()) < 15:
             raise HybridStop("give a complete reconciled argument")
     beats: list[dict[str, Any]] = []
     linked: set[str] = set()
@@ -2445,7 +2514,7 @@ def reconcile(
         if needs_refresh:
             revised = _object(revised_prose, {"argument", "beats"})
             _reject_unencodable_text(revised)
-            if _is_placeholder(_text(revised["argument"], 3500)):
+            if _is_placeholder(_prose(revised["argument"], 3500)):
                 raise HybridStop("hybrid response repeated a contract placeholder")
             if not legacy_prose and revised["argument"] != data["argument"]:
                 raise HybridStop("hybrid refreshed argument differs from the proposal")

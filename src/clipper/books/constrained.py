@@ -846,7 +846,10 @@ def prefix_for(request: dict[str, object], tokenizer: Any, revision: str) -> Any
     return _BlankSafePrefixFn(base, parser, tokenizer_data)
 
 
-def _audit_has_prose(schema: dict[str, Any]) -> bool:
+def _has_prose(schema: dict[str, Any]) -> bool:
+    properties = schema.get("properties", {})
+    if "argument" in properties or "beats" in properties:
+        return True
     # In the older audit schema every reason is an enum and disagreements are empty.
     disputes = schema.get("properties", {}).get("disagreements", {})
     return bool(disputes.get("maxItems", 0) > 0)
@@ -948,9 +951,7 @@ def audit_parser(schema: dict[str, Any], module: Any, *, config: Any = None) -> 
                 return first.shortcut_key()
             return super().shortcut_key()
 
-    properties = schema.get("properties", {})
-    has_prose = "argument" in properties or "beats" in properties or _audit_has_prose(schema)
-    sequence = ProseSequence if has_prose else module.SequenceParser
+    sequence = ProseSequence if _has_prose(schema) else module.SequenceParser
     append(schema)
     return sequence(parts)
 
@@ -992,7 +993,7 @@ def audit_prefix_for(
     base = integration.build_transformers_prefix_allowed_tokens_fn(tokenizer_data, parser)
     finish = tokenizer.eos_token_id
     crossings = {}
-    if _audit_has_prose(schema):
+    if _has_prose(schema):
         crossings = {
             token: wire
             for token, wire, _ in tokenizer_data.regular_tokens

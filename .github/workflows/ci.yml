@@ -206,12 +206,13 @@ jobs:
       github.ref == 'refs/heads/review/unified-tts-cleanup' &&
       github.actor == github.repository_owner &&
       github.run_attempt == '1' &&
-      github.event.before == 'b13a21cd627e6a8b109c79e501bc5d78fd6fec9c' &&
+      github.event.before == '34e2938507ef40430947a17eafa48991646441ab' &&
       contains(github.event.head_commit.message, 'Clipper-Trial: ')
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    timeout-minutes: 125
+    # Use the hosted runner's full job window. The approved Modal manifest
+    # governs worker time, including the budget checked before any spawn.
     steps:
       - uses: actions/checkout@v4
         with:
@@ -222,7 +223,7 @@ jobs:
         with:
           python-version: '3.11'
       - name: Install pinned trial client
-        run: python -m pip install 'PyYAML==6.0.3' 'modal==1.5.5'
+        run: python -m pip install 'PyYAML==6.0.3' 'modal==1.5.5' 'cryptography==50.0.0'
       - name: Verify the approved request and prepare public synthetic input without credentials
         id: trial
         env:
@@ -240,11 +241,13 @@ jobs:
           message = subprocess.check_output(["git", "show", "-s", "--format=%B", "HEAD"], text=True)
           raw, = re.findall(r"^Clipper-Trial: (.+)$", message, re.MULTILINE)
           pin = hashlib.sha256(raw.encode()).hexdigest()
-          if pin != "1d5454d8293b2e8385b7078ae25c30a44af0f8dc7b5eaa1646cd9df0476f9aff":
+          if pin != "5e97c65cf19a2d8ce9a3fa42f905a715c5f0155770d9dd3afed57a3c1353a02c":
               raise SystemExit("Unapproved trial request")
           request = json.loads(raw)
           if parent != request["parent"] or request["jobs"] != 1 or request["publish_eligible"] is not False:
               raise SystemExit("Invalid trial scope")
+          if request["retention_days"] != 1 or not re.fullmatch(r"[0-9a-f]{64}", request["recipient"]):
+              raise SystemExit("Invalid trial recovery scope")
           slot = request["slot"]
           inventory = yaml.safe_load(pathlib.Path(".github/workflows/cleanup-connection-check.yml").read_text())
           rows = inventory["jobs"]["modal-accounts"]["strategy"]["matrix"]["include"]
@@ -274,12 +277,18 @@ jobs:
               "owner": content_fingerprint([pin, commit]), **{key: request[key] for key in settings},
           }
           run, _, _ = private_phase.preflight(manifest, packet)
+          # A hosted job has six hours including setup, polling and cleanup.
+          from clipper.books import private_modal_detached
+          controller_seconds = run["timeout_seconds"] + private_modal_detached.DEADLINE_MARGIN_SECONDS + 900
+          if controller_seconds + 300 > 6 * 3600:
+              raise SystemExit("Worker exceeds the hosted runner budget")
           private_phase.require_live_qualification(run)
           digest = content_fingerprint(run)
           (root / "packet").write_bytes(packet)
           (root / "manifest").write_text(json.dumps(run))
           with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
               print(f"slot={slot}", f"workspace={workspace}", f"pin={digest}", sep="\n", file=stream)
+              print("recipient=" + request["recipient"], file=stream)
           print("SYNTHETIC_BRIEF_SLOT", slot)
           print("SYNTHETIC_BRIEF_PREFLIGHT", commit, digest, private_phase.sha(packet), profile.revision, profile.name)
           PY
@@ -423,3 +432,64 @@ jobs:
           print("SYNTHETIC_BRIEF_RESULT", json.dumps(summary, sort_keys=True))
           raise SystemExit(0 if summary["status"] == "AWAITING_BRIEF_REVIEW" else 1)
           PY
+      - name: Seal the verified checkpoint even if the brief needs review
+        id: seal
+        if: ${{ !cancelled() && steps.trial.outcome == 'success' }}
+        env:
+          PYTHONPATH: src
+          APPROVED_MANIFEST: ${{ steps.trial.outputs.pin }}
+          RECIPIENT: ${{ steps.trial.outputs.recipient }}
+        run: |
+          python - <<'PY'
+          import os, pathlib
+          from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
+          from cryptography.hazmat.primitives.hpke import AEAD, KDF, KEM, Suite
+          from clipper.books import evaluation, pipeline_plan, private_modal, private_phase
+          from clipper.stage_contracts import content_fingerprint
+
+          os.umask(0o077)
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "clipper-synthetic"
+          pin = os.environ["APPROVED_MANIFEST"]
+          try:
+              run = private_phase.validate_manifest(pipeline_plan.strict_json((root / "manifest").read_bytes()))
+              if (content_fingerprint(run) != pin or run["commit"] != os.environ["GITHUB_SHA"]
+                      or run["phase"] != "brief" or os.environ["GITHUB_RUN_ATTEMPT"] != "1"):
+                  raise ValueError
+              folder = private_modal.Journal.reopen(root / "state", run).directory
+              rows = [pipeline_plan.strict_json(evaluation._read(path, 65536))
+                      for path in sorted(folder.glob("[0-9][0-9][0-9][0-9].json"))]
+              events = [row["event"] for row in rows]
+              required = ("SPAWNED", "RESPONSE_VERIFIED", "CHECKPOINT_VERIFIED",
+                          "STOPPED_ZERO_TASKS", "DETACHED_FINISHED")
+              if (any(events.count(name) != 1 for name in required)
+                      or [name for name in events if name in required] != list(required)
+                      or events[-1] != "DETACHED_FINISHED"):
+                  raise ValueError
+              end = rows[-1]
+              if any(row["sequence"] != i or row["manifest_sha256"] != pin
+                     or row["owner"] != run["owner"] or row.get("app_id", end["app_id"]) != end["app_id"]
+                     or row.get("call_id", end["call_id"]) != end["call_id"]
+                     for i, row in enumerate(rows, 1)):
+                  raise ValueError
+              raw = evaluation._read(folder / "verified.bin", private_phase.MAX_PACKET)
+              report = private_modal.response(rows[events.index("RESPONSE_VERIFIED")]["response"], raw, run, pin)
+              if (rows[events.index("CHECKPOINT_VERIFIED")]["checkpoint_sha256"] != report["checkpoint_sha256"]
+                      or end["complete"] is not (report["retention"] == "COMPLETE")):
+                  raise ValueError
+              recipient = X25519PublicKey.from_public_bytes(bytes.fromhex(os.environ["RECIPIENT"]))
+              suite = Suite(KEM.X25519, KDF.HKDF_SHA256, AEAD.AES_256_GCM)
+              sealed = suite.encrypt(private_modal.compress_checkpoint(raw), recipient, info=bytes.fromhex(pin))
+              with (root / "checkpoint.bin.hpke").open("xb") as output:
+                  output.write(sealed)
+          except Exception:
+              raise SystemExit("No verified trial checkpoint to export. No resubmission.") from None
+          PY
+      - name: Retain only the encrypted synthetic checkpoint for one day
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: synthetic-brief-${{ github.run_id }}
+          path: ${{ runner.temp }}/clipper-synthetic/checkpoint.bin.hpke
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0

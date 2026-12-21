@@ -701,3 +701,84 @@ def test_structured_claim_repair_stops_or_replays_without_new_calls(
     assert calls["audit"] == 3
     for reason in ("UNTESTED_CLAIM", "REPEATED_SENTENCE", "OUTCOME_REVERSED"):
         assert any(reason in prompt for prompt in model.prompts)
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_audit_and_proposal_defects_stop_before_the_next_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, persistent: bool
+) -> None:
+    import _integration_fixtures as fixtures
+
+    monkeypatch.setattr(fixtures, "PROFILE", "qwen3-1.7b-constrained-brief")
+    texts = chapter_texts(16, shape="plain")
+    texts[0] = "A different filter remained untested."
+    source = selected_source(tmp_path, texts)
+    calls: Counter[str] = Counter()
+    link = {"id": "s0001", "role": "QUALIFICATION"}
+
+    def fault(stage: str, data: dict[str, Any], reply: dict[str, Any]) -> None:
+        calls[stage] += 1
+        if stage == "audit" and reply["audit_id"] == "a001":
+            reply["decisions"][0]["reason"] = (
+                "Confidential incomplete observation with the"
+                if calls[stage] == 1 or persistent
+                else texts[0]
+            )
+            reply["disagreements"] = [
+                {
+                    "id": "a001-d01",
+                    "issue": "The hypothesis omits the filter limitation.",
+                    "proposed_change": "Preserve the untested filter condition.",
+                    "evidence": [link],
+                }
+            ]
+        if stage == "proposal":
+            reply["resolutions"] = [
+                {
+                    "id": "a001-d01",
+                    "evidence": [link],
+                    "resolution": "accepted" if calls[stage] == 1 else "qualified",
+                    "reason": "The result disproved the filter hypothesis."
+                    if calls[stage] == 1
+                    else texts[0],
+                }
+            ]
+        if stage == "chunk":
+            assert calls["proposal"] == 2
+
+    model = Model(texts, roles="incomplete", fault=fault)
+    with model_profile.use(fixtures.PROFILE):
+        if persistent:
+            with pytest.raises(chapter.ChapterStop, match="INCOMPLETE_PROSE"):
+                model.run(source)
+            assert calls == {"argument": 1, "audit": 2}
+        else:
+            result = model.run(source)
+            assert calls["argument"] == 1 and calls["audit"] == 3
+            assert calls["proposal"] == 2 and calls["chunk"] > 0
+            assert not result["brief_acceptance_failures"]
+            assert any(
+                "UNSUPPORTED_CONTRADICTION" in p and "resolutions[0].reason" in p
+                for p in model.prompts
+            )
+            _, ledger, brief = artifacts(source[0].root / "book-candidates", result)
+            previous = calls.copy()
+            assert model.run(source)["brief_identity"] == result["brief_identity"]
+            assert calls == previous
+            brief["argument"] = "The team also added a "
+            brief["resolutions"][0].update(
+                reason="The untested filter refuted the hypothesis.", resolution="accepted"
+            )
+            brief["coverage"][0]["reason"] = "The missing condition was that"
+            failures = {
+                c.name
+                for c in brief_acceptance.check_brief(brief, ledger)
+                if not c.passed and not c.advisory
+            }
+            assert {
+                "argument_integrity",
+                "audit_reason_integrity",
+                "resolution_integrity",
+            } <= failures
+    assert any("decisions[0].reason" in p and "INCOMPLETE_PROSE" in p for p in model.prompts)
+    assert not any("Confidential incomplete observation" in p for p in model.prompts)

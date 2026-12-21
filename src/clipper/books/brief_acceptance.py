@@ -145,6 +145,43 @@ def structural_boundary_valid(criteria: list[Criterion]) -> bool:
     return all(name in by_name and by_name[name].passed for name in STRUCTURAL_CRITERIA)
 
 
+def _rationale_failures(
+    rows: object, source: dict[str, dict[str, Any]], *, resolutions: bool = False
+) -> list[str]:
+    """Recheck even old stored prose. Only positions and fixed codes leave the packet."""
+    if not isinstance(rows, list):
+        return ["INVALID_ROWS"]
+    bad = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            bad.append(f"{index} INVALID_ROW")
+            continue
+        if not resolutions and row.get("decision") == "omit" and not row.get("evidence"):
+            continue
+        action = row.get("resolution") if resolutions else ""
+        reason, links = row.get("reason"), row.get("evidence")
+        if (
+            not isinstance(reason, str)
+            or not reason.strip()
+            or not isinstance(links, list)
+            or not links
+            or not isinstance(action, str)
+            or (resolutions and action not in hybrid.RESOLUTIONS)
+        ):
+            bad.append(f"{index} INVALID_REASON")
+            continue
+        try:
+            cited = [hybrid._span(span, source)["quote"] for span in links]
+        except hybrid.HybridStop:
+            bad.append(f"{index} INVALID_EVIDENCE")
+            continue
+        bad.extend(
+            f"{index} {code}"
+            for code in prose_grounding.evidence_issues(reason, cited, resolution=action)
+        )
+    return bad
+
+
 def check_brief(
     brief: dict[str, Any],
     ledger: dict[str, Any],
@@ -330,6 +367,12 @@ def check_brief(
             else ["MISSING_ARGUMENT"]
         )
         add("argument_integrity", argument_issues)
+    if "reconciliation_proposal_identity" in brief:
+        add("audit_reason_integrity", _rationale_failures(coverage, by_id))
+        add(
+            "resolution_integrity",
+            _rationale_failures(brief.get("resolutions"), by_id, resolutions=True),
+        )
     conflicts = []
     for b in beats:
         cited = [by_id[uid(span)]["text"] for span in b["spans"]]

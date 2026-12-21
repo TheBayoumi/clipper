@@ -124,3 +124,14 @@ def test_heading_boundary_and_loop_checks(tmp_path: Path, monkeypatch: pytest.Mo
             by_id[mine[-1]]["text"] = "What comes next?"
             res = {c.name: c for c in brief_acceptance.check_brief(final_loop, ledger)}
             assert res["loop_ending_is_open"].passed
+
+
+def test_stored_resolution_rejects_missing_and_unverifiable_evidence() -> None:
+    check = brief_acceptance._rationale_failures
+    assert check(None, {}, resolutions=True) == ["INVALID_ROWS"]
+    assert check([None], {}, resolutions=True) == ["0 INVALID_ROW"]
+    row = {"resolution": "accepted", "reason": "Protect private text here.", "evidence": []}
+    assert check([row], {}, resolutions=True) == ["0 INVALID_REASON"]
+    row["evidence"] = [{"id": "s0001", "role": "ASSERTION"}]
+    assert check([row], {}, resolutions=True) == ["0 INVALID_EVIDENCE"]
+    assert check([{"decision": "omit", "evidence": []}], {}) == []

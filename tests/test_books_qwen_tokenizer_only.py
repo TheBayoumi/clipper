@@ -249,6 +249,49 @@ def _check_audit_prefix(tokenizer: Any, terminal_ids: tuple[int, ...]) -> None:
         assert not accepts({**row, "extra": True})
         assert not accepts({k: v for k, v in row.items() if k != "reason"})
 
+    # Exercise the same structured adapter used on CUDA. A closing period
+    # can share a single token with a quote and the next JSON separator.
+    with model_profile.use("qwen3-1.7b-constrained-brief"):
+        long_text = "The latch opened after the guide moved. " * 26 + "The pointer moved."
+        assert len(long_text) > 1000
+        audit = {
+            "audit_id": window["audit_id"],
+            "core_ids": window["core_ids"],
+            "decisions": [{**row, "reason": long_text}],
+            "disagreements": [],
+        }
+        entries = [{"id": "s0001", "kind": "CANONICAL_WORK_UNIT", "text": "The latch moved."}]
+        for schema, body in (
+            (chapter_hybrid.audit_reply_schema(window), audit),
+            (
+                chapter_hybrid.proposal_schema(entries, [audit]),
+                {"argument": long_text, "amendments": [], "resolutions": []},
+            ),
+            (
+                chapter_hybrid.beat_chunk_schema(["beat-001"]),
+                {
+                    "beats": [
+                        {
+                            "beat_id": "beat-001",
+                            "meaning": long_text,
+                            "qualification": "Only here.",
+                            "causal_link": "The guide moved.",
+                        }
+                    ]
+                },
+            ),
+        ):
+            decoder = constrained.audit_prefix_for(
+                schema, tokenizer, scripting.SCRIPT_REVISION, terminal_ids
+            )
+            generated = [tokenizer.eos_token_id]
+            encoded = json.dumps(body, separators=(",", ":"))
+            for token in tokenizer.encode(encoded, add_special_tokens=False):
+                choices = decoder(0, torch.tensor(generated))
+                assert token in choices and not set(terminal_ids).intersection(choices)
+                generated.append(token)
+            assert set(decoder(0, torch.tensor(generated))) == set(terminal_ids)
+
 
 def test_real_pinned_qwen_tokenizer_and_prefix_adapter_without_weights(
     monkeypatch: pytest.MonkeyPatch,

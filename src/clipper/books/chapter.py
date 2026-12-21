@@ -3303,9 +3303,9 @@ def _evaluate_hybrid_chapter(
         elif request_stage == "reconcile":
             if model_profile.active().constrain_reconcile_json:
                 contract_version = (
-                    "clipper-hybrid-reconcile-structured-v4"
+                    "clipper-hybrid-reconcile-structured-v6"
                     if merged_completion is not None
-                    else "clipper-hybrid-reconcile-structured-v3"
+                    else "clipper-hybrid-reconcile-structured-v5"
                 )
             contract_version += f"/{audit_contract}"
         result = _stage(

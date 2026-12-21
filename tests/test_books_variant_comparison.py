@@ -80,9 +80,14 @@ def test_committed_run_20_baseline_matches_current_criteria(tmp_path: Path) -> N
         _, ledger, brief = artifacts(source[0].root / "book-candidates", waiting)
         checks = brief_acceptance.check_brief(brief, ledger)
     recorded = set(accepted["hard_failed"] + accepted["advisory_failed"] + accepted["passed"])
-    # Run 20 predates claim validation. Preserve every recorded result, and require
-    # exactly the two new mandatory checks on the fresh synthetic replay.
-    added = {"argument_integrity", "beat_claim_consistency"}
+    # Preserve the historical results and require every new claim and rationale
+    # check to pass on the fresh synthetic replay.
+    added = {
+        "argument_integrity",
+        "beat_claim_consistency",
+        "audit_reason_integrity",
+        "resolution_integrity",
+    }
     assert recorded.isdisjoint(added)
     assert {c.name for c in checks} == recorded | added
     assert len(checks) == len(recorded) + len(added)
