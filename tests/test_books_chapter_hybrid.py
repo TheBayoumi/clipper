@@ -773,6 +773,133 @@ def test_structured_brief_retries_the_same_proposal_then_replays(tmp_path: Path)
     assert len(simulator.calls) == before
 
 
+@pytest.mark.parametrize("indent", [None, 2])
+def test_structured_audit_caches_only_free_text_in_nested_choices(indent: int | None) -> None:
+    decoder = pytest.importorskip("lmformatenforcer")
+    ledger = _constrained_ledger(4)
+    (window,) = hybrid.audit_windows(ledger)
+    reply = _minimal_audit(ledger, window)
+    rows = reply["decisions"]
+    rows[0] = {"id": "s0001", "decision": "omit", "reason": hybrid.OMIT_REASON, "evidence": []}
+    rows[1]["reason"] = "observed change"
+    rows[2].update(decision="compress", reason="short comparison")
+    reply["disagreements"] = [
+        {
+            "id": "a001-d01",
+            "issue": "missing condition",
+            "proposed_change": "restore the caveat",
+            "evidence": [{"id": "s0002", "role": "QUALIFICATION"}],
+        }
+    ]
+    with model_profile.use("qwen3-1.7b-constrained-brief"):
+        parser = constrained.audit_parser(hybrid.audit_reply_schema(window), decoder)
+
+    wire = json.dumps(reply, indent=indent, separators=(",", ":") if indent is None else None)
+    fields = ("observed change", "short comparison", "missing condition", "restore the caveat")
+    starts = {wire.index(text) for text in fields}
+    ends = {wire.index(text) + len(text) for text in fields}
+    fixed = {wire.index(hybrid.OMIT_REASON), wire.index("QUALIFICATION")}
+    for i, char in enumerate(wire):
+        if i in starts:
+            assert parser.shortcut_key() == ("json_freetext", 0, 8, hybrid.MAX_REASON)
+        if i in fixed:
+            assert parser.shortcut_key() is None
+        assert char in parser.get_allowed_characters()
+        parser = parser.add_character(char)
+        if i in ends:
+            assert char == '"' and parser.shortcut_key() is None
+    assert parser.can_end()
+
+
+def test_structured_audit_cache_preserves_length_limits_and_closing_quotes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    decoder = pytest.importorskip("lmformatenforcer")
+    ledger = _constrained_ledger(3)
+    (window,) = hybrid.audit_windows(ledger)
+    reply = _minimal_audit(ledger, window)
+    reply["decisions"][0]["reason"] = "start of free text"
+    with model_profile.use("qwen3-1.7b-constrained-brief"):
+        parser = constrained.audit_parser(hybrid.audit_reply_schema(window), decoder)
+    for char in json.dumps(reply).split("start of free text")[0]:
+        parser = parser.add_character(char)
+
+    tokens = ["a", "aa", "aaa", "word", " ", '"', 'a"', 'aa"', '","', '",', '"x', 'a"b']
+    data = decoder.TokenEnforcerTokenizerData(
+        [(i, token, False) for i, token in enumerate(tokens)],
+        lambda ids: "".join(tokens[i] for i in ids),
+        len(tokens),
+        False,
+        len(tokens) + 1,
+    )
+
+    def options() -> set[int]:
+        enforcer = decoder.TokenEnforcer(data, parser)
+        return set(enforcer.get_allowed_tokens([0]).allowed_tokens)
+
+    for n in range(hybrid.MAX_REASON + 1):
+        if n in {0, 6, 7, 8, 9, hybrid.MAX_REASON - 2, hybrid.MAX_REASON - 1, hybrid.MAX_REASON}:
+            assert (parser.shortcut_key() is None) == (n == hybrid.MAX_REASON)
+            cached = options()
+            with monkeypatch.context() as patch:
+                patch.setattr(type(parser), "shortcut_key", lambda self: None)
+                assert options() == cached, n
+            assert (tokens.index('"') in cached) == (n >= 8)
+            assert (tokens.index("a") in cached) == (n < hybrid.MAX_REASON)
+        if n < hybrid.MAX_REASON:
+            parser = parser.add_character("a")
+
+
+def test_structured_audit_adapter_checks_merged_quote_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    decoder = pytest.importorskip("lmformatenforcer")
+    ledger = _constrained_ledger(2)
+    (window,) = hybrid.audit_windows(ledger)
+    reply = _minimal_audit(ledger, window)
+    reply["decisions"][0]["reason"] = "aaaaaaa."
+    before, after = json.dumps(reply, separators=(",", ":")).split('aaaaaaa.","', 1)
+    vocab = [chr(i) for i in range(128)] + ['.","', '.","wrong', '."]', '..","', '!","']
+    end = len(vocab)
+
+    def decode(ids: list[int]) -> str:
+        # The apparent punctuation of the last token changes in context.
+        return "".join(vocab[token] for token in ids).replace('!","', '!"]')
+
+    data = decoder.TokenEnforcerTokenizerData(
+        [(i, wire, False) for i, wire in enumerate(vocab)], decode, end, False, end + 1
+    )
+
+    def adapter(tokenizer_data: Any, parser: Any) -> Any:
+        enforcer = decoder.TokenEnforcer(tokenizer_data, parser)
+        return lambda batch, ids: enforcer.get_allowed_tokens(ids).allowed_tokens
+
+    integration = SimpleNamespace(build_transformers_prefix_allowed_tokens_fn=adapter)
+    monkeypatch.setattr(constrained, "_decoder", lambda: (decoder, integration))
+    monkeypatch.setattr(constrained, "_tokenizer_data", lambda *_: data)
+    with model_profile.use("qwen3-1.7b-constrained-brief"):
+        schema = hybrid.audit_reply_schema(window)
+        allowed = constrained.audit_prefix_for(schema, SimpleNamespace(eos_token_id=end), "pinned")
+    prefix = [end]
+    for char in before + "aaaaaa":
+        assert ord(char) in allowed(0, prefix)
+        prefix.append(ord(char))
+    merged = vocab.index('.","')
+    assert merged not in allowed(0, prefix)
+    assert vocab.index('..","') in allowed(0, prefix)
+    prefix.append(ord("a"))
+    choices = allowed(0, prefix)
+    assert choices.count(merged) == 1
+    for invalid in ['.","wrong', '."]', '!","']:
+        assert vocab.index(invalid) not in choices
+    prefix.append(merged)
+    for char in after:
+        choices = allowed(0, prefix)
+        assert ord(char) in choices and end not in choices
+        prefix.append(ord(char))
+    assert allowed(0, prefix) == [end]
+
+
 def test_structured_reconcile_requires_its_decoder_and_uses_the_text_shortcut() -> None:
     decoder = pytest.importorskip("lmformatenforcer")
     schema = hybrid.beat_chunk_schema(["beat-001"])

@@ -740,32 +740,21 @@ def _blank_closing_token_ids(tokenizer_data: Any) -> frozenset[int]:
     return frozenset(invalid)
 
 
-class _BlankSafePrefixFn:
-    """Fast public adapter with independent generated-prefix blank-field guard.
+class _GeneratedPrefix:
+    """Follow generated tokens independently using only the public character parser."""
 
-    No LMFE private state access or post-generation JSON modification. A
-    separate CharacterLevelParser follows only decoded generated tokens.
-    """
-
-    def __init__(self, callback: Any, parser: Any, tokenizer_data: Any) -> None:
-        self._callback = callback
+    def __init__(self, parser: Any, decoder: Any) -> None:
         self._parser = parser
-        self._decoder = tokenizer_data.decoder
-        self._blank_closers = _blank_closing_token_ids(tokenizer_data)
-        self._quote_tokens = frozenset(
-            token_id for token_id, wire, _word in tokenizer_data.regular_tokens if '"' in wire
-        )
+        self._decoder = decoder
         self._states: dict[int, tuple[tuple[int, ...], str, Any]] = {}
-        self.token_enforcer = getattr(callback, "token_enforcer", None)
 
-    def __call__(self, batch_id: int, sent: Any) -> list[int]:
+    def advance(self, batch_id: int, sent: Any) -> tuple[Any, list[int], str] | None:
         sequence = sent.tolist() if hasattr(sent, "tolist") else sent
         token_ids = tuple(int(value) for value in sequence)
-        allowed: list[int] = self._callback(batch_id, sent)
         if batch_id not in self._states:
             # Transformers calls with the prompt before the first new token.
             self._states[batch_id] = (token_ids, "", self._parser)
-            return allowed
+            return None
         prompt, previous, state = self._states[batch_id]
         if token_ids[: len(prompt)] != prompt:
             raise ConstraintError("book constrained prompt changed within generation")
@@ -781,6 +770,28 @@ class _BlankSafePrefixFn:
         except (ValueError, KeyError, IndexError, AttributeError) as exc:
             raise ConstraintError("invalid generated book JSON prefix") from exc
         self._states[batch_id] = (prompt, raw, state)
+        return state, generated, raw
+
+
+class _BlankSafePrefixFn:
+    """Fast public adapter with independent generated-prefix blank-field guard."""
+
+    def __init__(self, callback: Any, parser: Any, tokenizer_data: Any) -> None:
+        self._callback = callback
+        self._decoder = tokenizer_data.decoder
+        self._prefix = _GeneratedPrefix(parser, self._decoder)
+        self._blank_closers = _blank_closing_token_ids(tokenizer_data)
+        self._quote_tokens = frozenset(
+            token_id for token_id, wire, _word in tokenizer_data.regular_tokens if '"' in wire
+        )
+        self.token_enforcer = getattr(callback, "token_enforcer", None)
+
+    def __call__(self, batch_id: int, sent: Any) -> list[int]:
+        allowed: list[int] = self._callback(batch_id, sent)
+        progress = self._prefix.advance(batch_id, sent)
+        if progress is None:
+            return allowed
+        state, generated, raw = progress
         if not (
             state.in_candidate
             and state.in_string
@@ -835,6 +846,12 @@ def prefix_for(request: dict[str, object], tokenizer: Any, revision: str) -> Any
     return _BlankSafePrefixFn(base, parser, tokenizer_data)
 
 
+def _audit_has_prose(schema: dict[str, Any]) -> bool:
+    # In the older audit schema every reason is an enum and disagreements are empty.
+    disputes = schema.get("properties", {}).get("disagreements", {})
+    return bool(disputes.get("maxItems", 0) > 0)
+
+
 def audit_parser(schema: dict[str, Any], module: Any, *, config: Any = None) -> Any:
     """Compose fixed arrays around LMFE 0.11.3's homogeneous JSON parsers."""
     if config is None:
@@ -885,7 +902,7 @@ def audit_parser(schema: dict[str, Any], module: Any, *, config: Any = None) -> 
                 start = len(parts)
                 after_json = initial_after_json
                 append(variant)
-                branches.append(module.SequenceParser(parts[start:]))
+                branches.append(sequence(parts[start:]))
                 del parts[start:]
             parts.append(module.UnionParser(branches))
         elif node["type"] == "object":
@@ -908,18 +925,21 @@ def audit_parser(schema: dict[str, Any], module: Any, *, config: Any = None) -> 
             parts.append(module.JsonSchemaParser(node, config=config))
             after_json = True
 
-    append(schema)
-    if not {"argument", "beats"}.intersection(schema.get("properties", {})):
-        return module.SequenceParser(parts)
-
-    # LMFE 0.11.3 hides the JSON free-text shortcut whenever a sequence has
-    # trailing punctuation. Without it, every prose token scans the vocabulary.
+    # Trailing punctuation hides LMFE 0.11.3's free-text shortcut. Carry it through
+    # each sequence, including nested retain/omit choices. UnionParser itself only
+    # forwards a shortcut when all surviving alternatives return the same key.
     class ProseSequence(module.SequenceParser):  # type: ignore[misc]
         def add_character(self, new_character: str) -> Any:
             state = super().add_character(new_character)
             if type(state) is module.SequenceParser:
                 return ProseSequence(state.parsers)
             return state
+
+        def get_allowed_characters(self) -> str:
+            first = self.parsers[0]
+            if not first.can_end():
+                return str(first.get_allowed_characters())
+            return str(super().get_allowed_characters())
 
         def shortcut_key(self) -> Any:
             first = self.parsers[0]
@@ -928,7 +948,24 @@ def audit_parser(schema: dict[str, Any], module: Any, *, config: Any = None) -> 
                 return first.shortcut_key()
             return super().shortcut_key()
 
-    return ProseSequence(parts)
+    properties = schema.get("properties", {})
+    has_prose = "argument" in properties or "beats" in properties or _audit_has_prose(schema)
+    sequence = ProseSequence if has_prose else module.SequenceParser
+    append(schema)
+    return sequence(parts)
+
+
+# LMFE's free-text cache explores tokens beginning with a quote, but can skip
+# punctuation merged with a closing quote and the next JSON separator.
+_CROSSES_QUOTE = re.compile(r'[^"\\\x00-\x1f]+"[,}\] \t\r\n]')
+
+
+def _accepts_wire(parser: Any, wire: str) -> bool:
+    for char in wire:
+        if char not in parser.get_allowed_characters():
+            return False
+        parser = parser.add_character(char)
+    return True
 
 
 def audit_prefix_for(
@@ -954,11 +991,35 @@ def audit_prefix_for(
     parser = audit_parser(schema, module, config=config)
     base = integration.build_transformers_prefix_allowed_tokens_fn(tokenizer_data, parser)
     finish = tokenizer.eos_token_id
+    crossings = {}
+    if _audit_has_prose(schema):
+        crossings = {
+            token: wire
+            for token, wire, _ in tokenizer_data.regular_tokens
+            if _CROSSES_QUOTE.match(wire)
+        }
+    prefix = _GeneratedPrefix(parser, tokenizer_data.decoder) if crossings else None
 
     def allowed(batch_id: int, input_ids: Any) -> list[int]:
         tokens = list(base(batch_id, input_ids))
-        if tokens == [finish] and terminal_ids:
+        if tokens == [finish]:
             return sorted({finish, *terminal_ids})
+        if prefix is None:
+            return tokens
+        progress = prefix.advance(batch_id, input_ids)
+        if progress is None:
+            return tokens
+        state, generated, raw = progress
+        if state.shortcut_key() is None:
+            return tokens
+        # A merged token must fit both the active string and the following grammar.
+        # Check contextual decoding too, without touching LMFE's shared token list.
+        present = crossings.keys() & tokens
+        for token, wire in crossings.items():
+            if token in present or not _accepts_wire(state, wire):
+                continue
+            if tokenizer_data.decoder([*generated, token]) == raw + wire:
+                tokens.append(token)
         return tokens
 
     return allowed

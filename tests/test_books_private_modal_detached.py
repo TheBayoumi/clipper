@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, Mock
 
 import pytest
@@ -51,6 +52,10 @@ class FakeObjects:
         self.store[name] = {}
 
 
+class FakeFunctionTimeoutError(Exception):
+    pass
+
+
 class FakeModal:
     def __init__(self) -> None:
         self.store: dict[str, dict[str, bytes]] = {}
@@ -58,6 +63,7 @@ class FakeModal:
         self.Volume.objects = FakeObjects(self.store)
         self.Volume.from_name.side_effect = lambda n, **_: FakeVolume(self.store, n)
         self.FunctionCall = Mock()
+        self.exception = SimpleNamespace(FunctionTimeoutError=FakeFunctionTimeoutError)
 
 
 def _setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, spawn_ok: bool = True):
@@ -205,16 +211,28 @@ def test_poll_past_deadline_cleans_app_and_retains_volume(tmp_path, monkeypatch)
     assert not out.exists()
 
 
-def test_failed_function_call_cleans_app_and_retains_volume(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("error", "event"),
+    [
+        (RuntimeError, "POLL_FAILED_NO_RETRY"),
+        (FakeFunctionTimeoutError, "WORKER_TIMEOUT_NO_RETRY"),
+    ],
+)
+def test_failed_function_call_cleans_app_and_retains_volume(tmp_path, monkeypatch, error, event):
     ctx = _setup(tmp_path, monkeypatch)
     _start(tmp_path, ctx, now=lambda: 1000.0)
-    get = Mock(side_effect=RuntimeError("function failed"))
+    get = Mock(side_effect=error("private error details"))
     result, out = _poll(tmp_path, ctx, monkeypatch, get)
     assert result["status"] == "PRIVATE_PHASE_BLOCKED_NO_RETRY"
     assert result["cleanup_verified"] is True
     assert not out.exists()
     ctx["cleanup"].assert_called_once_with(APP, ANY)
+    ctx["function"].spawn.assert_called_once()
     _assert_volume_retained(tmp_path, ctx, events_expected=2)
+    records = [p.read_text() for p in tmp_path.glob("*/0*.json")]
+    assert all("private error details" not in row for row in records)
+    events = [json.loads(row)["event"] for row in records]
+    assert [name for name in events if name.endswith("_NO_RETRY")] == [event]
 
 
 def _report(ctx, raw):

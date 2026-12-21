@@ -103,12 +103,12 @@ jobs:
       github.ref == 'refs/heads/review/unified-tts-cleanup' &&
       github.actor == github.repository_owner &&
       github.run_attempt == '1' &&
-      github.event.before == 'a7b8006f0a2aaa6ceb3ae2ab469b1f0f616edc3f' &&
+      github.event.before == 'b13a21cd627e6a8b109c79e501bc5d78fd6fec9c' &&
       contains(github.event.head_commit.message, 'Clipper-Trial: ')
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    timeout-minutes: 65
+    timeout-minutes: 125
     steps:
       - uses: actions/checkout@v4
         with:
@@ -137,7 +137,7 @@ jobs:
           message = subprocess.check_output(["git", "show", "-s", "--format=%B", "HEAD"], text=True)
           raw, = re.findall(r"^Clipper-Trial: (.+)$", message, re.MULTILINE)
           pin = hashlib.sha256(raw.encode()).hexdigest()
-          if pin != "163c3c0a575af9fb66e213afd09a4f97ee1c91406b4c735aa73575f464bcde46":
+          if pin != "1d5454d8293b2e8385b7078ae25c30a44af0f8dc7b5eaa1646cd9df0476f9aff":
               raise SystemExit("Unapproved trial request")
           request = json.loads(raw)
           if parent != request["parent"] or request["jobs"] != 1 or request["publish_eligible"] is not False:
@@ -221,7 +221,8 @@ jobs:
               with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
                   report, raw = private_modal_detached.manage(
                       run, packet, None, pin=pin, journal_root=state,
-                      deadline=started + 3600, poll_seconds=10,
+                      deadline=started + run["timeout_seconds"] + private_modal_detached.DEADLINE_MARGIN_SECONDS + 900,
+                      poll_seconds=10,
                   )
               files = private_phase.unpack(raw)
               summary["validated_records"] = stage_counts(files)

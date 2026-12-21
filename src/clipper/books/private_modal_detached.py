@@ -221,6 +221,9 @@ def poll(
             deadline = min(deadline, hard_stop)
         try:
             report, _unused = call.get(timeout=0)
+        except modal.exception.FunctionTimeoutError:
+            # Modal ended the worker. A built-in TimeoutError only ends this poll.
+            journal.record("WORKER_TIMEOUT_NO_RETRY", app_id=app_id)
         except TimeoutError:
             if now() <= deadline:
                 journal.record("POLL_PENDING", app_id=app_id)
