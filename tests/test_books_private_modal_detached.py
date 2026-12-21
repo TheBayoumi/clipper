@@ -106,6 +106,79 @@ def _setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, spawn_ok: bool = 
     }
 
 
+def test_read_retained_brief_only_fetches_the_pinned_checkpoint(monkeypatch):
+    manifest, _, raw, report = _completed()
+    workspace = manifest["workspace"]
+    name = private_modal.volume_name(manifest)
+    volume = Mock()
+    blob = private_modal.compress_checkpoint(raw)
+    volume.read_file.return_value = iter([blob[:5], blob[5:]])
+    sdk, client = Mock(), MagicMock()
+    sdk.Volume.from_name.return_value = volume
+    identify = Mock(return_value=(sdk, client))
+    monkeypatch.setattr(private_modal, "identify", identify)
+
+    result = det.read_retained_brief(
+        workspace,
+        manifest_sha256=report["manifest_sha256"],
+        checkpoint_sha256=report["checkpoint_sha256"],
+        brief_identity=report["brief_identity"],
+    )
+    assert result == blob
+    identify.assert_called_once_with(workspace)
+    sdk.Volume.from_name.assert_called_once_with(
+        name, environment_name="main", create_if_missing=False, client=client
+    )
+    volume.read_file.assert_called_once_with("checkpoint.bin")
+    assert len(volume.method_calls) == 1
+    assert len(sdk.method_calls) == 1
+    client.__exit__.assert_called_once_with(None, None, None)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["manifest", "workspace", "missing", "oversize", "close", "damaged", "digest", "brief"],
+)
+def test_retained_brief_refuses_unverified_data(monkeypatch, fault):
+    manifest, _, raw, report = _completed()
+    workspace = manifest["workspace"]
+    sdk, client = Mock(), MagicMock()
+    identify = Mock(return_value=(sdk, client))
+    monkeypatch.setattr(private_modal, "identify", identify)
+    volume = sdk.Volume.from_name.return_value
+    blob = private_modal.compress_checkpoint(raw)
+    volume.read_file.return_value = [blob]
+    if fault == "manifest":
+        report["manifest_sha256"] = "a" * 40
+    elif fault == "workspace":
+        workspace = ""
+    elif fault == "missing":
+        volume.read_file.side_effect = FileNotFoundError("private detail")
+    elif fault == "oversize":
+        monkeypatch.setattr(private_modal, "VOLUME_CHECKPOINT_SIZE_LIMIT", len(blob) - 1)
+    elif fault == "close":
+        client.__exit__.side_effect = RuntimeError("private detail")
+    elif fault == "damaged":
+        volume.read_file.return_value = [blob[:-1]]
+    elif fault == "digest":
+        report["checkpoint_sha256"] = "0" * 64
+    else:
+        report["brief_identity"] = "0" * 64
+    with pytest.raises(private_phase.PrivatePhaseError) as exc:
+        det.read_retained_brief(
+            workspace,
+            manifest_sha256=report["manifest_sha256"],
+            checkpoint_sha256=report["checkpoint_sha256"],
+            brief_identity=report["brief_identity"],
+        )
+    assert "private detail" not in str(exc.value)
+    if fault in {"manifest", "workspace"}:
+        identify.assert_not_called()
+    else:
+        volume.read_file.assert_called_once_with("checkpoint.bin")
+        client.__exit__.assert_called_once_with(None, None, None)
+
+
 def _start(tmp_path, ctx, **kw):
     return det.start(
         ctx["manifest"],

@@ -225,7 +225,12 @@ VOLUME_CHECKPOINT_SIZE_LIMIT = 256 * 1024 * 1024
 
 def volume_name(manifest: dict[str, Any]) -> str:
     """Dedicated per-run Volume name derived from the reviewed manifest digest."""
-    return "clipper-private-" + content_fingerprint(manifest)[:40]
+    return volume_name_for_digest(content_fingerprint(manifest))
+
+
+def volume_name_for_digest(manifest_sha256: str) -> str:
+    require(pipeline_plan.is_digest(manifest_sha256), "invalid volume manifest digest")
+    return "clipper-private-" + manifest_sha256[:40]
 
 
 def _remote_phase_volume(manifest: dict[str, Any], volume: str) -> tuple[dict[str, object], None]:

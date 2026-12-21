@@ -94,6 +94,109 @@ jobs:
             tests/test_book_assembly_trust_boundary.py
           coverage report --rcfile=.coveragerc.scripts --fail-under=60.84
 
+  recover-synthetic-brief:
+    name: Recover one encrypted synthetic brief
+    needs: quality
+    if: >-
+      github.event_name == 'push' &&
+      github.repository == 'TheBayoumi/clipper' &&
+      github.ref == 'refs/heads/review/unified-tts-cleanup' &&
+      github.actor == github.repository_owner &&
+      github.run_attempt == '1' &&
+      github.event.before == '17c96df0d50fb1a3d199b70a50d625ab857a8844' &&
+      contains(github.event.head_commit.message, 'Clipper-Recovery: ')
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # Binds the approved parent, account slot, run, checkpoint, brief and public recipient.
+      RECOVERY_PIN: 44afd731300142fc9e10e3a335b60198ce9c5f37283494303817288166a48552
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.11'
+      - name: Install pinned recovery dependencies
+        run: python -m pip install 'PyYAML==6.0.3' 'modal==1.5.5' 'cryptography==50.0.0'
+      - name: Verify the trial receipt and resolve the workspace without credentials
+        id: receipt
+        env:
+          PYTHONPATH: src
+        run: |
+          python - <<'PY'
+          import hashlib, os, pathlib, re, subprocess, yaml
+          from clipper.books import pipeline_plan, private_modal, private_phase
+
+          private_modal.verify_checkout(pathlib.Path.cwd(), os.environ["GITHUB_SHA"])
+          parent = subprocess.check_output(["git", "show", "-s", "--format=%P", "HEAD"], text=True).strip()
+          message = subprocess.check_output(["git", "show", "-s", "--format=%B", "HEAD"], text=True)
+          raw, = re.findall(r"^Clipper-Recovery: (.+)$", message, re.MULTILINE)
+          if hashlib.sha256(raw.encode()).hexdigest() != os.environ["RECOVERY_PIN"]:
+              raise SystemExit("Unapproved recovery request")
+          receipt = pipeline_plan.strict_json(raw.encode())
+          if parent != receipt["parent"] or os.environ["GITHUB_RUN_ATTEMPT"] != "1":
+              raise SystemExit("Wrong recovery parent or attempt")
+          slot = receipt["slot"]
+          inventory = yaml.safe_load(pathlib.Path(".github/workflows/cleanup-connection-check.yml").read_text())
+          rows = inventory["jobs"]["modal-accounts"]["strategy"]["matrix"]["include"]
+          account, = [row for row in rows if row["token_id"] == f"MODAL_TOKEN_ID_{slot}"
+                      and row["token_secret"] == f"MODAL_TOKEN_SECRET_{slot}"]
+          workspace = private_phase.workspace_name(account["expected_workspace"])
+          with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
+              print(f"slot={slot}", f"workspace={workspace}", f"request={raw}", sep="\n", file=stream)
+          PY
+      - name: Read the existing volume and encrypt the verified checkpoint in memory
+        env:
+          PYTHONPATH: src
+          RECOVERY_REQUEST: ${{ steps.receipt.outputs.request }}
+          MODAL_ENVIRONMENT: main
+          MODAL_EXPECTED_WORKSPACE: ${{ steps.receipt.outputs.workspace }}
+          MODAL_TOKEN_ID: ${{ secrets[format('MODAL_TOKEN_ID_{0}', steps.receipt.outputs.slot)] }}
+          MODAL_TOKEN_SECRET: ${{ secrets[format('MODAL_TOKEN_SECRET_{0}', steps.receipt.outputs.slot)] }}
+        run: |
+          python - <<'PY'
+          import contextlib, hashlib, os, pathlib
+          from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
+          from cryptography.hazmat.primitives.hpke import AEAD, KDF, KEM, Suite
+          from clipper.books import pipeline_plan, private_modal_detached
+
+          os.umask(0o077)
+          raw = os.environ["RECOVERY_REQUEST"].encode()
+          if hashlib.sha256(raw).hexdigest() != os.environ["RECOVERY_PIN"] or os.environ["GITHUB_RUN_ATTEMPT"] != "1":
+              raise SystemExit("Recovery scope mismatch")
+          receipt = pipeline_plan.strict_json(raw)
+          recipient = X25519PublicKey.from_public_bytes(bytes.fromhex(receipt["recipient"]))
+          suite = Suite(KEM.X25519, KDF.HKDF_SHA256, AEAD.AES_256_GCM)
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "clipper-recovery"
+          root.mkdir(mode=0o700)
+          try:
+              with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                  checkpoint = private_modal_detached.read_retained_brief(
+                      os.environ["MODAL_EXPECTED_WORKSPACE"],
+                      manifest_sha256=receipt["manifest_sha256"],
+                      checkpoint_sha256=receipt["checkpoint_sha256"],
+                      brief_identity=receipt["brief_identity"],
+                  )
+                  sealed = suite.encrypt(checkpoint, recipient, info=bytes.fromhex(os.environ["RECOVERY_PIN"]))
+              with (root / "checkpoint.bin.hpke").open("xb") as output:
+                  output.write(sealed)
+          except Exception:
+              raise SystemExit("Checkpoint recovery failed. No resubmission.") from None
+          PY
+      - name: Retain only the encrypted file for one day
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: synthetic-brief-50701370953
+          path: ${{ runner.temp }}/clipper-recovery/checkpoint.bin.hpke
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
   synthetic-brief:
     name: Single approved synthetic Qwen brief
     needs: quality

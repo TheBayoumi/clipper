@@ -52,6 +52,41 @@ def _read_volume_file(volume: Any, path: str) -> bytes:
     return b"".join(chunks)
 
 
+def read_retained_brief(
+    workspace: str, *, manifest_sha256: str, checkpoint_sha256: str, brief_identity: str
+) -> bytes:
+    """Fetch one existing compressed checkpoint using a previously verified trial receipt."""
+    name = private_modal.volume_name_for_digest(manifest_sha256)
+    require(
+        pipeline_plan.is_digest(checkpoint_sha256) and pipeline_plan.is_digest(brief_identity),
+        "invalid checkpoint receipt",
+    )
+    modal, client = private_modal.identify(private_phase.workspace_name(workspace))
+    try:
+        volume = modal.Volume.from_name(
+            name, environment_name="main", create_if_missing=False, client=client
+        )
+        blob = _read_volume_file(volume, private_modal.VOLUME_CHECKPOINT)
+    except Exception:
+        raise private_phase.PrivatePhaseError("retained checkpoint unavailable") from None
+    finally:
+        require(private_modal.close_client(client), "checkpoint client did not close")
+    # The trial receipt covers the uncompressed packet. Preserve the original transport bytes.
+    raw = private_modal.decompress_checkpoint(blob)
+    require(private_phase.sha(raw) == checkpoint_sha256, "retained checkpoint digest mismatch")
+    reviews = [
+        data
+        for path, data in private_phase.unpack(raw).items()
+        if path.endswith("-review-packet.json")
+    ]
+    require(
+        len(reviews) == 1
+        and pipeline_plan.strict_json(reviews[0]).get("brief_identity") == brief_identity,
+        "retained brief identity mismatch",
+    )
+    return blob
+
+
 def start(
     manifest: object,
     packet: bytes,
